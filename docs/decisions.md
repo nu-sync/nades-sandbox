@@ -1993,3 +1993,88 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
   trees still the same, a clip's setup 247 → 237 ms with the ranges overlapping (5 of 7), Inferno's report 141 → 133 ms.
   S51 found the same of its own version.
 
+
+## S57 · The collider's trees are kept on disk beside the packs and mapped
+
+- **Decision (2026-11-29):** a map's sight, flight and drawn trees are written once to `<packs>/trees/` (named by the
+  map, the pack's identity and `TREE_VERSION`) and later starts map them instead of building them
+  (`crates/scene/src/collider.rs` `write_to`/`from_mapped`, `crates/sandbox/src/assets.rs`). A file is refused, and the
+  tree rebuilt, unless its header, length, key and nodes check out (every child after its parent and inside the tree,
+  every leaf inside the triangles). `NADES_TREE_CACHE=off` builds every time. Nothing in the pack changes. The cache
+  takes about 2.3 GB for the seven maps.
+- **The same trees:** the digests of all 21 trees equal main's, built, written and read back; `--report` of every scene
+  is the same, cold, warm and with the cache off.
+- **Evidence** (11 alternated pairs against main, the whole climb's build): `--report` Inferno 137 → 10 ms, Anubis smoke
+  86 → 12 ms; a clip's sight wait 81–96 → 0.1 ms. A map's first use builds as before, then writes on a thread that the
+  process waits for at exit.
+- **Not kept (yet):** the drawn tree as nodes and a leaf order rather than triangles (0.68 GB less on disk over three
+  maps, its read cost not measured) and a tree built straight into runs of nodes (not measured): both are on
+  `climb2/trees`.
+
+## S58 · A smoke's surface is found among the triangles near its grid
+
+- **Decision:** `voxels::surface` gathers the triangles whose box meets the smoke's grid once (`triangles_within`) and
+  tests its axis lines against them with an exact line search, instead of a tree query per line.
+- **Evidence:** `--report` Anubis smoke 89 → 55 ms, Inferno 25 smokes 474 → 191 ms; 1080p stills with a smoke in view
+  −15 to −40 ms; 11 of 11 pairs each, controls without smoke unmoved. The same report JSON over 300+ throws. One case is
+  not proven exact (a triangle passing the edge test by rounding while more than a line step outside its box); none
+  was found.
+
+## S59 · A still's start overlaps its parts: throws, effects, a clip's plan
+
+- **Decision:** a scene's throws are simulated on the colliders' thread beside the map going to the GPU, lit from the
+  pack's sun; the effects pack is read and uploaded on its own thread; a clip plans its shot before its sight collider
+  and draws the aim meanwhile; a clip with no lineup move builds no sight collider.
+- **Evidence:** stills −17 to −30 ms (simulation beside the GPU) and −5 to −10 ms (effects), 11 of 11; a lineup clip's
+  first frame 77 ms sooner; a follow-orbit clip 152 ms sooner, 1.1 s less CPU, 266 MB less memory.
+- **Cost:** planning before the sight holds the plan's work beside the map: the renderer's peak +130–145 MB on a lineup
+  clip. The call's 0.095 s gain (23 of 28 pairs) was kept over it.
+
+## S60 · A still's own work: the effects' bytes, the readback, the exit
+
+- **Decision:** the effects pack's byte vectors decode as bytes (26 → 6 ms); a readback converts to RGB a row a task in
+  a tight loop; a still or clip exits without tearing down the GPU; a clip's frames go to standard output's file
+  directly, not through its `LineWriter`.
+- **Evidence:** −18 ms (decode), −7 to −35 ms growing with pixels (RGB), −5 to −9 ms (exit) a still, 10–11 of 11 each;
+  a clip's write stage 126 → 1.7 ms. The MCP's video call does not follow (x264).
+- **Not built:** PNG rows compressed in parallel.
+
+## S61 · `--report` skips what only drawing reads; a grenade's tick asks the collider once
+
+- **Decision:** `--report` leaves out the smoke's light and the result shot; a grenade's tick first asks whether the
+  swept box can hit anything (`may_hit_in`), and only then casts.
+- **Evidence:** a 50-smoke report −25 ms (11 of 11); the flights' own time −45% (11 of 11). Whole reports without
+  smoke do not move outside the noise.
+- **Not kept:** stopping the smoke's flood once its grid is read, and any-hit occlusion queries: exact, but nothing a
+  person waits on moved outside the baseline's range.
+
+## S62 · The window's first frame: its post passes apart, the texture copies a run at a time
+
+- **Decision:** the first warm-up frame submits its exposure and bloom on their own after the map's passes, so the
+  driver no longer takes its large allocation on the first frame; on Metal the textures are created and their copies
+  recorded and submitted a run at a time (32 MB, then 192 MB) while the GPU copies the last.
+- **Evidence:** first frame on screen back to back, Cache 124.5 → 111 ms and Inferno 140.7 → 121 ms (15 pairs);
+  Mirage, bound by the window, unchanged. Map-only stills −6 to −10 ms; every background map open 53 ms sooner.
+
+## S63 · Background maps open without holding wgpu's lock through GPU waits
+
+- **Decision:** a resident load (`Map::new_paced`) submits its copies in about 0.8 ms of GPU at a time, at most two in
+  flight, and waits by polling without blocking, so the window's present is not held behind the loader.
+- **Evidence:** the shown map's frame p95 while the others open 29.2 → 16.7 ms, worst 32.2 → 20.7 ms (11 of 11);
+  under a 3 GB budget a must-load pick 73.7 → 68.4 ms (5 of 6), so the pacing does not slow a pick the person waits
+  on. The cost: every map open and warm 402 → 489 ms, in the background.
+
+## S64 · One GPU texture for identical textures; the baked shadows' first level only; the smoke's targets per frame
+
+- **Decision:** `Map::new` compares textures of one description and binds copies to the first's GPU texture (the
+  packer plans some game files once per name); the lightmaps' baked shadows go up with level 0 only (map.wgsl samples
+  them only there); the smoke's ping-pong targets live with the frame's targets, which also fixes a second smoke on a
+  revisited kept map raymarching against the last visit's depth.
+- **Evidence:** peak footprint −274 MB (dedupe) and −146 MB (shadows) over seven maps, 5 of 5 on every map; timings and
+  the steady frame inside their ranges. The pack's layout does not change.
+
+## S65 · A clip stays on x264: VideoToolbox was measured and left out
+
+- **Decision:** `lineup_render` keeps libx264. `h264_videotoolbox` would take a call to about 3.0 s, but at −1.0 dB
+  PSNR-Y, −0.013 SSIM and VMAF 88.2 against 93.5, with no hard cap on size: outside S52's bounds, as S41 found of its
+  look. What is left for a clip is fewer frames to encode, which changes the video.

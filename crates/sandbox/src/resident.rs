@@ -13,7 +13,7 @@ use anyhow::Result;
 use nades_pack::Pack;
 use nades_pack::scene::Scene;
 use nades_render::View;
-use nades_render::map::{FrameEffects, Map};
+use nades_render::map::{FrameEffects, Map, Targets};
 
 /// The packs opened in this process, kept mapped for as long as it runs: the GPU reads their own pages, and opening a
 /// map again (after it was let go) maps nothing new.
@@ -32,7 +32,9 @@ pub fn open_cached(path: &Path) -> Result<(&'static Pack, Scene)> {
 
 /// Opens `path`'s map on the GPU on a thread of its own, below the window's priority, and answers once its textures
 /// are on the GPU and it has been drawn twice offscreen ([`warm`]) from `camera` (the one it was last shown from), or
-/// from the middle of its draws.
+/// from the middle of its draws. The window draws meanwhile: the textures go up a little at a time
+/// ([`Map::new_paced`]), and the thread waits for the GPU without holding wgpu's device lock, which the window's
+/// present takes ([`nades_render::Submitted`]).
 pub fn load(device: &wgpu::Device, queue: &wgpu::Queue, path: PathBuf, camera: Option<crate::state::Camera>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Receiver<Result<Map>> {
     let (device, queue) = (device.clone(), queue.clone());
     let (send, receive) = std::sync::mpsc::channel();
@@ -41,8 +43,8 @@ pub fn load(device: &wgpu::Device, queue: &wgpu::Queue, path: PathBuf, camera: O
         .spawn(move || {
             background_priority();
             let loaded = open_cached(&path).map(|(pack, scene)| {
-                let map = Map::new(&device, &queue, pack, &scene, crate::SURFACE_FORMAT, &|_| {});
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let map = Map::new_paced(&device, &queue, pack, &scene, crate::SURFACE_FORMAT, &|_| {});
+                nades_render::wait_unlocked(&device, &queue);
                 let view = camera.map_or_else(|| middle(&scene), |(eye, pitch, yaw, fov)| View::from_cs(eye.map(|v| v as f32), pitch as f32, yaw as f32, fov as f32));
                 warm(&device, &queue, &map, &view);
                 map
@@ -64,7 +66,7 @@ pub fn warm(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, view: &View) 
 }
 
 /// Draws `map` `frames` times offscreen from `view` with `effects`, at the window's usual size; `wait` for each on the
-/// GPU (a loader thread does; the window's thread does not).
+/// GPU, without holding wgpu's device lock (a loader thread does; the window's thread does not).
 pub fn draw_offscreen(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, view: &View, effects: &FrameEffects, frames: u32, wait: bool) {
     let (width, height) = crate::app::view_size(crate::WINDOW, crate::EXPECTED_SCALE);
     let targets = map.targets(device, queue, width, height);
@@ -80,21 +82,40 @@ pub fn draw_offscreen(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, vie
     });
     let output = output.create_view(&Default::default());
     for k in 0..frames {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
-        map.render(queue, &mut encoder, &targets, view, k as f32 / 60.0, effects);
-        map.present(
-            &mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("warm-up"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &output, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(crate::CLEAR), store: wgpu::StoreOp::Discard } })],
-                ..Default::default()
-            }),
-            &targets,
-        );
-        let index = queue.submit([encoder.finish()]);
+        warm_frame(device, queue, map, &targets, view, effects, k, &output);
         if wait {
-            let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+            nades_render::Submitted::now(queue).wait(device);
         }
     }
+}
+
+/// Submits warm-up frame `k` of `map` from `view` into `targets`, presented into `output`. The first one's exposure and
+/// bloom are a command buffer of their own, after the map's passes: with the bloom's compute pass (S53) in the map's
+/// command buffer, Apple's driver left the memory it draws the map's triangles in (≈220 MB on de_cache, S20) to the
+/// window's first frame instead of the second warm-up frame, and that frame waited 8–10 ms for the GPU instead of 4–6
+/// (the driver's own choice, undocumented: the first frame's footprint shows where it went).
+#[allow(clippy::too_many_arguments)]
+pub fn warm_frame(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, targets: &Targets, view: &View, effects: &FrameEffects, k: u32, output: &wgpu::TextureView) -> wgpu::SubmissionIndex {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
+    let seconds = k as f32 / 60.0;
+    if k == 0 {
+        map.render_scene(queue, &mut encoder, targets, view, seconds, effects);
+        map.render_composite(queue, &mut encoder, targets, view, effects.accumulated);
+        queue.submit([encoder.finish()]);
+        encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up post") });
+        map.render_post(&mut encoder, targets);
+    } else {
+        map.render(queue, &mut encoder, targets, view, seconds, effects);
+    }
+    map.present(
+        &mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("warm-up"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: output, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(crate::CLEAR), store: wgpu::StoreOp::Discard } })],
+            ..Default::default()
+        }),
+        targets,
+    );
+    queue.submit([encoder.finish()])
 }
 
 /// A camera in the middle of the map's draws, looking across it: where a map with no camera of its own is warmed from.
@@ -108,12 +129,17 @@ fn middle(scene: &Scene) -> View {
     View { eye, rotation: glam::Quat::IDENTITY, fov_y: nades_render::view::VERTICAL_FOV_DEGREES.to_radians(), near: 4.0 * nades_render::view::INCH, far: 30_000.0 * nades_render::view::INCH }
 }
 
-/// Below the window's thread: macOS runs it on what the window leaves (its utility class).
+/// Below the window's thread (user-interactive): the user-initiated class. In the utility class the thread was starved
+/// under load while it held wgpu's device lock for an instant (recording, submitting, polling), and the window's present
+/// waited for it; its sleeps between polls were stretched too ([`nades_render::Submitted`]). Offscreen, with the
+/// window's thread stood in for at a load of ≈40, the window's worst wait for the lock while the six other maps opened
+/// was 80–124 ms in the utility class and 4.5–18 ms in this one (3 runs each), and the opening took 2.6–4.9 s against
+/// 0.52–0.76 s.
 fn background_priority() {
     #[cfg(target_os = "macos")]
     // SAFETY: sets the calling thread's own scheduling class
     unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
 }
 

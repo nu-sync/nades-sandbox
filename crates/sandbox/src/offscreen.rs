@@ -14,7 +14,7 @@ use nades_render::{Gpu, View as Eye};
 use rayon::prelude::*;
 
 use crate::sim::{self, Placed};
-use crate::{app, resident, views};
+use crate::{resident, views};
 
 /// A scene's map on the GPU with the game's effects, and its throws simulated.
 pub struct Staged {
@@ -29,13 +29,29 @@ pub struct Staged {
 
 /// Puts `scene`'s map on the GPU for frames of `size`, and simulates its throws against the map's collider.
 pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usize>>) -> Result<Staged> {
-    // the colliders' trees are most of a start: built beside the map going to the GPU, as a clip's sight collider is
-    // (S48), not after it (S55)
-    let colliders = {
-        let map = scene.map.clone();
-        std::thread::spawn(move || crate::assets::colliders(&map))
+    // the colliders' trees and the throws' simulation against them are most of a start: both on one thread beside the
+    // map going to the GPU, as a clip's sight collider is (S48), not after it (S55). The smoke is lit from the pack's
+    // sun, which is the one the map's composite keeps (`app::toward_sun` reads it from there), sent once the pack is open
+    let (sun, lit) = std::sync::mpsc::channel::<glam::DVec3>();
+    let simulated = {
+        let (map, throws) = (scene.map.clone(), scene.throws.clone());
+        std::thread::spawn(move || {
+            let colliders = crate::assets::colliders(&map).map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
+            // no sun: the pack did not open, and the staging has failed already
+            let built: Vec<sim::Built> = lit.recv().map(|sun| throws.par_iter().map(|t| sim::simulate(t, colliders.as_ref(), sun)).collect()).unwrap_or_default();
+            (colliders, built)
+        })
     };
+    // the effects pack on a thread of its own too: its read (27-35 ms of decoding), then, once there is a device, the
+    // noise's upload and the flipbooks' mips and uploads beside the map's
+    let (device, devised) = std::sync::mpsc::channel::<(wgpu::Device, wgpu::Queue)>();
+    let effects = std::thread::spawn(move || {
+        let (noise, _, books) = crate::assets::effects();
+        let (device, queue) = devised.recv().ok()?;
+        Some((nades_render::smoke::noise_texture(&device, &queue, &noise), books.map(|b| b.upload(&device, &queue))))
+    });
     let (pack, data) = resident::open_cached(&crate::pack_path(Some(&scene.map)))?;
+    let _ = sun.send(nades_render::smoke::SmokeLight::of(data.sun.as_ref()).toward_sun.as_dvec3());
     let gpu = Gpu::new(nades_render::instance(), None)?;
     if !gpu.capabilities.bindless {
         bail!("{} has no texture binding arrays, which the renderer draws every material through", gpu.name());
@@ -43,17 +59,16 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
     if width > gpu.device.limits().max_texture_dimension_2d || height > gpu.device.limits().max_texture_dimension_2d {
         bail!("{width}×{height} is more than the GPU draws");
     }
+    let _ = device.send((gpu.device.clone(), gpu.queue.clone()));
     let mut map = Map::new(&gpu.device, &gpu.queue, pack, &data, crate::OFFSCREEN_FORMAT, &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
-    map.ready_clouds(&gpu.device, &targets);
-    let (noise, _, books) = crate::assets::effects();
-    map.composite.set_noise(&gpu.device, &nades_render::smoke::noise_texture(&gpu.device, &gpu.queue, &noise));
+    let (noise, books) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?.context("the effects' thread had no device")?;
+    map.composite.set_noise(&gpu.device, &noise);
     if let Some(books) = books {
-        map.throw.set_flipbooks(&gpu.device, &books.upload(&gpu.device, &gpu.queue));
+        map.throw.set_flipbooks(&gpu.device, &books);
     }
-    let colliders = colliders.join().map_err(|_| anyhow!("the colliders' thread panicked"))?.map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
-    let sun = app::toward_sun(&map);
-    let placed: Vec<Placed> = scene.throws.par_iter().map(|t| (Arc::new(sim::simulate(t, colliders.as_ref(), sun)), t.start)).collect();
+    let (colliders, built) = simulated.join().map_err(|_| anyhow!("the colliders' thread panicked"))?;
+    let placed: Vec<Placed> = built.into_iter().zip(&scene.throws).map(|(b, t)| (Arc::new(b), t.start)).collect();
     let collider = colliders.map(|c| c.sight);
     if let Some(strong) = arcs {
         let arcs: Vec<_> = placed.iter().enumerate().map(|(k, (b, _))| b.arc(strong == Some(k))).collect();
@@ -73,8 +88,8 @@ pub fn simulate(path: &Path) -> Result<()> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let scene = Scene::parse(&text).map_err(|e| anyhow!("{}: {}", path.display(), e.message))?;
     let colliders = crate::assets::colliders(&scene.map).map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
-    // the smoke's light is drawing's business: straight up will do for the report
-    let built: Vec<_> = scene.throws.par_iter().map(|t| sim::simulate(t, colliders.as_ref(), glam::DVec3::Z)).collect();
+    // the smoke's light and the result shot are drawing's business: the report reads the flight and the stage
+    let built: Vec<_> = scene.throws.par_iter().map(|t| sim::simulate_report(t, colliders.as_ref())).collect();
     for (k, (b, t)) in built.iter().zip(&scene.throws).enumerate() {
         println!("{}", report(k, b, t.start));
     }
@@ -113,6 +128,7 @@ fn draw_into(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: 
     let size = s.targets.size();
     let samples = if sim::smoking(&s.placed, t) { samples.max(1) } else { 1 };
     let effects = sim::show(&s.gpu, &mut s.map, &s.placed, t, eye, size, sim::FrameOptions { accumulated: 0, lineup_flash });
+    s.map.ready_clouds(&s.gpu.device, &mut s.targets);
     let mut encoder = s.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
     s.map.render_scene(&s.gpu.queue, &mut encoder, &s.targets, eye, material_seconds, &effects);
     for k in 0..samples {
@@ -161,6 +177,9 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     let active = sim::active(&s.placed, shot.time);
     crate::write_frame(&s.gpu, &s.map, &s.targets, shot.size, shot.out)?;
     eprintln!("{}: {} at {:.2} s, {} throws, showing {}", shot.out.display(), scene.map, shot.time, s.placed.len(), if active.is_empty() { "no effect".into() } else { active.join(", ") });
+    // the file is written and the process ends when this returns (main): tearing the device, the map and the
+    // colliders down took 10 ms more of every still
+    std::mem::forget(s);
     Ok(())
 }
 
@@ -264,9 +283,9 @@ fn cpu_seconds() -> Option<f64> {
     None
 }
 
-/// Packed RGBA as packed RGB.
-fn rgb_of_rgba(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
+/// Packed RGBA, `width` texels a row, as packed RGB.
+fn rgb_of_rgba(rgba: &[u8], width: u32) -> Vec<u8> {
+    crate::rgb_rows(rgba, width as usize * 4, width as usize, [0, 1, 2])
 }
 
 /// How many frames the video loop keeps in flight, drawn and waiting for the CPU to read them: three or four were no
@@ -285,6 +304,17 @@ pub enum Frames {
     Rgba,
     /// NV12 as FFmpeg would make it of the RGBA, converted on the GPU: 1.5 bytes a pixel, the encoder's own layout (S51).
     Nv12,
+}
+
+/// Standard output as a file, for a clip's frames: Rust's stdout is a LineWriter, which looks through every frame
+/// for a newline before it writes it (0.1 ms of the render thread a 1920×1080 NV12 frame, which never holds one). The
+/// same bytes go out either way, and nothing else writes stdout while a clip renders (its reports go to stderr).
+fn stdout_file() -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let owned = std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let owned = std::os::windows::io::AsHandle::as_handle(&std::io::stdout()).try_clone_to_owned()?;
+    Ok(owned.into())
 }
 
 /// The rows of a readback without their padding: `row` bytes each, of which the first `packed` are the picture's.
@@ -315,8 +345,11 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
         setup.push(StageTime { stage: stage.into(), ms: ms(lap) });
         lap = Instant::now();
     };
-    // what the map draws, as a collider, is two thirds of the setup: built beside the staging, not after it (S48)
-    let sight = (!request.shot.is_empty()).then(|| {
+    // what the map draws, as a collider, is two thirds of the setup: built beside the staging, not after it (S48), and
+    // only for a lineup move, whose chase, pull and turn keep clear of it and are audited against it; the other moves
+    // keep clear of the map's physics alone
+    let lineup = request.shot.iter().any(|m| matches!(m, nades_control::video::ShotMove::Lineup { .. }));
+    let sight = lineup.then(|| {
         let map = request.scene.map.clone();
         std::thread::spawn(move || crate::assets::sight(&map))
     });
@@ -325,16 +358,25 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     for (i, (b, start)) in s.placed.iter().enumerate() {
         eprintln!("{}", report(i, b, *start));
     }
-    if let Some(sight) = sight {
-        s.sight = sight.join().map_err(|_| anyhow!("the sight collider's thread panicked"))?.map_err(|e| eprintln!("sight: {e:#} (the shot keeps clear of the map's physics only)")).ok();
-        mark("sight: what the map draws, as a collider (the wait left after the staging)", &mut setup);
-    }
-    let mut shot = (!request.shot.is_empty()).then(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, s.sight.as_ref().or(s.collider.as_ref())));
-    mark("shot: the moves planned", &mut setup);
-    if let (Some(shot), Some(sight)) = (&shot, &s.sight) {
-        let audit = shot.audit(sight, f64::from(request.fps));
-        eprintln!("{}", serde_json::json!({"event": "camera_audit", "frames": audit.frames, "clipped": audit.clipped, "hidden": audit.hidden}));
-        mark("audit: the camera checked against the map", &mut setup);
+    // the shot's length, its moments and its cameras up to a first lineup's release read no collider
+    // (`Shot::sight_free_until`): planned without one, the clip's plan goes out and its first frames are drawn while the
+    // sight's tree is still building (it ends about 50 ms after the staging, S55). The sight's thread then plans the
+    // shot against it and audits it, and the frames take that plan once it is ready, at the latest from the release on
+    let mut shot = (!request.shot.is_empty()).then(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, None));
+    let mut sighting = sight.map(|sight| {
+        let (moves, placed, start, fps) = (request.shot.clone(), s.placed.clone(), request.start_seconds, f64::from(request.fps));
+        std::thread::spawn(move || -> Sighted {
+            let sight = sight.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)).map_err(|e| eprintln!("sight: {e:#} (the shot keeps clear of the map's physics only)")).ok();
+            let planned = sight.as_ref().map(|sight| crate::shot::Shot::new(&moves, &placed, start, Some(sight)));
+            let audit = planned.as_ref().zip(sight.as_ref()).map(|(shot, sight)| shot.audit(sight, fps));
+            (sight, planned, audit)
+        })
+    });
+    let sight_free_until = shot.as_ref().map_or(0.0, crate::shot::Shot::sight_free_until);
+    mark("shot: the moves planned, without the sight (the aim needs none)", &mut setup);
+    // a shot of no lineup has nothing to audit, which its status says as it always has
+    if shot.is_some() && !lineup {
+        print_audit(&crate::lineup::Audit::default());
     }
     // each still's frame
     let stills: Vec<(u32, &str)> = request
@@ -381,16 +423,20 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     let still_at = |frame: u32| stills.iter().any(|(at, _)| (*at).min(frames - 1) == frame);
     let mut times: [Vec<f64>; 6] = Default::default();
     let [camera_ms, record_ms, wait_ms, convert_ms, stills_ms, write_ms] = &mut times;
-    let stdout = std::io::stdout();
-    let mut stream = stdout.lock();
+    let mut stream = stdout_file().context("standard output")?;
     let view = request.view.unwrap_or(ViewName::Follow);
     // the frames drawn and waiting to be read, oldest first: number, readback, submission, whether it shows the crosshair
     let mut pending: std::collections::VecDeque<(u32, usize, wgpu::SubmissionIndex, bool)> = Default::default();
     let mut writing_stills = Vec::new();
     for frame in 0..frames + AHEAD as u32 - 1 {
         let drawn = (frame < frames).then(|| -> Result<_> {
-            let began = Instant::now();
             let elapsed = f64::from(frame) / f64::from(request.fps);
+            if sighting.as_ref().is_some_and(|thread| thread.is_finished() || elapsed >= sight_free_until) {
+                let waiting = Instant::now();
+                sighted(sighting.take().expect("the sight's thread"), &mut s, &mut shot, &request)?;
+                setup.push(StageTime { stage: "sight: the wait for the shot planned against what the map draws, and audited (on its own thread from the stage on)".into(), ms: ms(waiting) });
+            }
+            let began = Instant::now();
             let t = shot.as_ref().map_or(request.start_seconds + elapsed, |shot| shot.scene_time(elapsed));
             let aiming = shot.as_ref().is_some_and(|shot| shot.crosshair(elapsed));
             let lineup_flash = shot.as_ref().and_then(|shot| shot.lineup_throw(elapsed));
@@ -488,13 +534,13 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
                 let rgba = if nv12.is_some() { still_rgba.clone().context("a still's frame was not read")? } else { bytes.to_vec() };
                 let still = still.to_string();
                 writing_stills.push(std::thread::spawn(move || -> Result<()> {
-                    std::fs::write(&still, crate::png_of(&rgb_of_rgba(&rgba), width, height)?).with_context(|| format!("writing {still}"))
+                    std::fs::write(&still, crate::png_of(&rgb_of_rgba(&rgba, width), width, height)?).with_context(|| format!("writing {still}"))
                 }));
             }
             stills_ms.push(ms(stilling));
             let writing = Instant::now();
             if format == Frames::Png {
-                stream.write_all(&crate::png_of(&rgb_of_rgba(bytes), width, height)?)?;
+                stream.write_all(&crate::png_of(&rgb_of_rgba(bytes, width), width, height)?)?;
             } else {
                 stream.write_all(bytes)?;
             }
@@ -505,6 +551,10 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
         }
     }
     stream.flush()?;
+    // a clip that ends before the release still reports its camera's audit
+    if let Some(thread) = sighting.take() {
+        sighted(thread, &mut s, &mut shot, &request)?;
+    }
     for still in writing_stills {
         still.join().map_err(|_| anyhow!("a still's writer panicked"))??;
     }
@@ -522,5 +572,96 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     let mut event = serde_json::to_value(&timings)?;
     event["event"] = "video_timings".into();
     eprintln!("{event}");
+    // the frames are out, the stills written, and the process ends when this returns (main): the GPU is not torn down
+    std::mem::forget((s, output, nv12, readbacks, still_readbacks));
     Ok(())
+}
+
+/// What a clip's sight thread makes: what the map draws as a collider, the shot planned against it, and its audit.
+type Sighted = (Option<nades_scene::collider::Collider>, Option<crate::shot::Shot>, Option<crate::lineup::Audit>);
+
+/// Takes the sight's thread's work into the clip: the sight, the shot planned against it (or without a sight against the
+/// map's physics, as before), and the audit, a JSON line on stderr for the MCP.
+fn sighted(thread: std::thread::JoinHandle<Sighted>, s: &mut Staged, shot: &mut Option<crate::shot::Shot>, request: &nades_control::video::VideoRequest) -> Result<()> {
+    let (sight, planned, audit) = thread.join().map_err(|_| anyhow!("the sight collider's thread panicked"))?;
+    s.sight = sight;
+    *shot = Some(planned.unwrap_or_else(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, s.collider.as_ref())));
+    if let Some(audit) = audit {
+        print_audit(&audit);
+    }
+    Ok(())
+}
+
+/// A shot's audit as the JSON line on stderr the MCP reads into a video's status.
+fn print_audit(audit: &crate::lineup::Audit) {
+    eprintln!("{}", serde_json::json!({"event": "camera_audit", "frames": audit.frames, "clipped": audit.clipped, "hidden": audit.hidden}));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nades_control::scene::{Grenade, Movement, SceneThrow};
+
+    /// The throws simulated beside the staging, lit from the pack's sun, are the ones simulated after it against the
+    /// map's own (as they were before): every grenade kind's flight, stage, lit volume and result shot.
+    #[test]
+    #[ignore = "needs the packs built and a GPU"]
+    fn throws_simulated_beside_the_staging_are_the_ones_simulated_after_it() {
+        for (map, feet, pitch, yaw) in [("de_anubis", [837.97, -763.97, -11.97], -13.82, 151.83), ("de_mirage", [1296.0, 32.0, -167.97], -28.89, -166.0)] {
+            let mut scene = Scene::new(map);
+            scene.throws = [Grenade::Smoke, Grenade::Molotov, Grenade::Flash, Grenade::He].into_iter().map(|g| SceneThrow { movement: Movement::Jumpthrow, ..SceneThrow::new(g, feet, pitch, yaw) }).collect();
+            let s = stage(&scene, (64, 36), None).unwrap();
+            let colliders = crate::assets::colliders(map).ok();
+            assert!(colliders.is_some(), "{map} has no colliders");
+            let sun = crate::app::toward_sun(&s.map);
+            let of = |b: &sim::Built| format!("{:?}", (&b.path, &b.stage, &b.volume, &b.result, b.id));
+            for ((b, start), t) in s.placed.iter().zip(&scene.throws) {
+                assert_eq!(*start, t.start);
+                assert_eq!(of(b), of(&sim::simulate(t, colliders.as_ref(), sun)), "{map}'s {:?}", t.grenade);
+            }
+            assert!(s.placed.iter().any(|(b, _)| b.volume.is_some()), "{map}: no smoke to compare");
+        }
+    }
+
+    /// Two smokes on Mirage, both up at 10 s: the nearer one's pass reads the farther one's through a target between.
+    const TWO_SMOKES: &str = r#"{"format": "nades-sandbox-scene", "version": 1, "map": "de_mirage", "throws": [
+        {"grenade": "smoke", "feet": [1296.0, 32.0, -167.97], "pitch": -28.89, "yaw": -166.0, "crouch": false, "movement": "jumpthrow", "click": "left", "start": 0.0},
+        {"grenade": "smoke", "feet": [1296.0, 32.0, -167.97], "pitch": -20.0, "yaw": -176.0, "crouch": false, "movement": "jumpthrow", "click": "left", "start": 0.0}]}"#;
+
+    /// A kept map shown again gets new targets (the window makes them when the map it draws changes), and its nearer
+    /// smoke then meets that frame's depth, not the depth its last visit drew: the same picture as the same frames on
+    /// the targets it had. `cargo test --release -p nades-sandbox second_smoke -- --ignored`
+    #[test]
+    #[ignore = "needs the packs"]
+    fn a_second_smoke_meets_its_own_frames_depth_on_new_targets() {
+        let scene = Scene::parse(TWO_SMOKES).unwrap();
+        let (size, t) = ((480, 270), 10.0);
+        let dir = std::env::temp_dir().join(format!("nades-two-smokes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // the map drawn from above, then (after new targets, as a kept map shown again gets) from the orbit
+        let shown = |again: bool| -> Vec<u8> {
+            let mut s = stage(&scene, size, None).unwrap();
+            draw(&mut s, &Eye::from_setpos([0.0, 0.0, 6000.0], 89.0, 0.0, 64.0), t, 0.0);
+            if again {
+                s.targets = s.map.targets(&s.gpu.device, &s.gpu.queue, size.0, size.1);
+            }
+            let orbit = view_camera(&s, ViewName::Orbit, 0, t).unwrap();
+            draw(&mut s, &orbit, t, 0.0);
+            let path = dir.join(if again { "again.png" } else { "kept.png" });
+            crate::write_frame(&s.gpu, &s.map, &s.targets, size, &path).unwrap();
+            let mut png = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
+            let mut rgb = vec![0; png.output_buffer_size().unwrap()];
+            png.next_frame(&mut rgb).unwrap();
+            rgb
+        };
+        // the process's first device draws its first frames unlike the ones after it (the driver's tiled-vertex buffer
+        // starts small and splits passes): one round before the two compared
+        shown(false);
+        let (kept, again) = (shown(false), shown(true));
+        let _ = std::fs::remove_dir_all(&dir);
+        // the old depth moved 22,170 values (5.7%), the smoke's foot and side; the driver's speckles on triangle edges,
+        // which vary from run to run, 0-2,451
+        let differing = kept.iter().zip(&again).filter(|(a, b)| a != b).count();
+        assert!(differing * 100 < kept.len(), "{differing} of {} values differ", kept.len());
+    }
 }

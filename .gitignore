@@ -2,6 +2,9 @@
 **/target
 # Valve's assets and anything derived from them stay on this machine (packs live in ~/.cache/nades/packs)
 *.pack
+# the colliders' trees kept beside the packs (<packs>/trees/)
+*.bvh
+*.bvh.partial.*
 *.glb
 *.vtex_c
 *.duckdb

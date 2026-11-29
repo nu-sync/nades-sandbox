@@ -30,6 +30,7 @@ nades-effects.workspace = true
 serde.workspace = true
 rayon.workspace = true
 base64 = "0.23"
+memmap2.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

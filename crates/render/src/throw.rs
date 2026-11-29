@@ -357,19 +357,27 @@ pub struct GpuBooks {
 }
 
 impl Flipbooks {
-    /// The flipbooks of the shared effects pack (`nades-pack --effects`).
-    pub fn from_effects(effects: &nades_pack::effects::Effects) -> Self {
+    /// The flipbooks of the shared effects pack (`nades-pack --effects`), their atlases moved out of it, not copied.
+    pub fn from_effects(effects: nades_pack::effects::Effects) -> Self {
         let books = effects
             .flipbooks
-            .iter()
-            .map(|f| Book { name: f.name.clone(), pixels: f.rgba.clone(), size: (f.columns * f.cell, f.rows * f.cell), grid: (f.columns, f.rows), sequences: f.sequences.clone() })
+            .into_iter()
+            .map(|f| Book { size: (f.columns * f.cell, f.rows * f.cell), grid: (f.columns, f.rows), name: f.name, pixels: f.rgba, sequences: f.sequences })
             .collect();
-        Self { books, grenades: effects.grenades.clone() }
+        Self { books, grenades: effects.grenades }
     }
 
-    /// The flipbooks on the GPU, with every mip.
+    /// The flipbooks on the GPU, with every mip. Every texture's mips are made at once, a thread each: on one thread
+    /// they were most of the upload (15-17 ms).
     pub fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> GpuBooks {
-        let views = self.books.iter().map(|b| mipmapped(device, queue, &b.name, &b.pixels, b.size, false).create_view(&Default::default())).collect();
+        let parts = self.grenades.iter().flat_map(|g| g.parts.iter().map(move |p| (g.name.as_str(), p.rgba.as_slice(), (p.width, p.height), true)));
+        let sources: Vec<Source> = self.books.iter().map(|b| (b.name.as_str(), b.pixels.as_slice(), b.size, false)).chain(parts).collect();
+        let below: Vec<Vec<Vec<u8>>> = std::thread::scope(|s| {
+            let made: Vec<_> = sources.iter().map(|&(_, pixels, size, repeat)| s.spawn(move || mips_below(pixels, size, repeat))).collect();
+            made.into_iter().map(|m| m.join().expect("a texture's mips")).collect()
+        });
+        let mut textures = sources.iter().zip(&below).map(|(&(label, pixels, size, _), below)| mipmapped(device, queue, label, pixels, size, below).create_view(&Default::default()));
+        let views = textures.by_ref().take(self.books.len()).collect();
         let layout = self.books.iter().map(|b| (b.name.clone(), b.grid, b.sequences.clone())).collect();
         let grenades = self
             .grenades
@@ -383,8 +391,7 @@ impl Flipbooks {
                         let vertices: Vec<ModelVertex> = (0..p.positions.len()).map(|i| ModelVertex { position: p.positions[i], normal: p.normals[i], uv: p.uvs[i] }).collect();
                         let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&g.name), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX });
                         let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(&g.name), contents: bytemuck::cast_slice(&p.indices), usage: wgpu::BufferUsages::INDEX });
-                        let texture = mipmapped(device, queue, &g.name, &p.rgba, (p.width, p.height), true).create_view(&Default::default());
-                        (vertex, index, p.indices.len() as u32, texture)
+                        (vertex, index, p.indices.len() as u32, textures.next().expect("a part's texture"))
                     })
                     .collect(),
             })
@@ -393,46 +400,61 @@ impl Flipbooks {
     }
 }
 
-/// A texture with every mip level, box-filtered from `pixels` (RGBA8).
-fn mipmapped(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, pixels: &[u8], (width, height): (u32, u32), repeat: bool) -> wgpu::Texture {
-    let levels = 32 - width.max(height).leading_zeros();
+/// A texture to make with its mips: its label, its first level's texels (RGBA8), its size, whether its edges wrap.
+type Source<'a> = (&'a str, &'a [u8], (u32, u32), bool);
+
+/// A texture of `pixels` (RGBA8) with every mip level, `below` its first ([`mips_below`]).
+fn mipmapped(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, pixels: &[u8], (width, height): (u32, u32), below: &[Vec<u8>]) -> wgpu::Texture {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        mip_level_count: levels,
+        mip_level_count: below.len() as u32 + 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let mut level = pixels.to_vec();
     let (mut w, mut h) = (width, height);
-    for mip in 0..levels {
+    for (mip, level) in std::iter::once(pixels).chain(below.iter().map(Vec::as_slice)).enumerate() {
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &level,
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            level,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+    }
+    texture
+}
+
+/// The mip levels below `pixels` (RGBA8, `width` × `height`) down to 1×1, each box-filtered from the one above: a texel
+/// is the rounded mean of the four over it, an odd side's last one wrapped round (`repeat`) or clamped. Row by row over
+/// slices, so the compiler keeps the bounds checks out of the inner loop.
+fn mips_below(pixels: &[u8], (width, height): (u32, u32), repeat: bool) -> Vec<Vec<u8>> {
+    let levels = 32 - width.max(height).leading_zeros();
+    let mut below: Vec<Vec<u8>> = Vec::with_capacity(levels.saturating_sub(1) as usize);
+    let (mut w, mut h) = (width as usize, height as usize);
+    for _ in 1..levels {
+        let level = below.last().map_or(pixels, Vec::as_slice);
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
-        for y in 0..nh {
-            for x in 0..nw {
-                for c in 0..4 {
-                    let at = |xx: u32, yy: u32| {
-                        let (xx, yy) = if repeat { (xx % w, yy % h) } else { (xx.min(w - 1), yy.min(h - 1)) };
-                        u32::from(level[((yy * w + xx) * 4 + c) as usize])
-                    };
-                    let sum = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
-                    next[((y * nw + x) * 4 + c) as usize] = ((sum + 2) / 4) as u8;
+        let edge = |v: usize, n: usize| if repeat { v % n } else { v.min(n - 1) };
+        let mut next = vec![0u8; nw * nh * 4];
+        for (y, row) in next.chunks_exact_mut(nw * 4).enumerate() {
+            let line = |yy: usize| &level[yy * w * 4..(yy + 1) * w * 4];
+            let (top, bottom) = (line(edge(2 * y, h)), line(edge(2 * y + 1, h)));
+            for (x, texel) in row.chunks_exact_mut(4).enumerate() {
+                let (left, right) = (edge(2 * x, w) * 4, edge(2 * x + 1, w) * 4);
+                for (c, out) in texel.iter_mut().enumerate() {
+                    let sum = u32::from(top[left + c]) + u32::from(top[right + c]) + u32::from(bottom[left + c]) + u32::from(bottom[right + c]);
+                    *out = ((sum + 2) / 4) as u8;
                 }
             }
         }
-        level = next;
+        below.push(next);
         (w, h) = (nw, nh);
     }
-    texture
+    below
 }
 
 /// The arcs on the GPU: the opaque marks, then the tubes, then their faint copies over everything.
@@ -607,7 +629,8 @@ impl ThrowLayer {
         let glow = pipeline("throw glow", &layout, "glow_vertex", "glow", &glow_buffers, Some(add), (false, GreaterEqual), None);
         let sprite = pipeline("fire sprites", &depth_reading, "sprite_vertex", "sprite", &sprite_buffers, Some(premultiplied), (false, GreaterEqual), None);
         let patch = pipeline("fire ground", &depth_reading, "patch_vertex", "fire_patch", &patch_buffers, Some(premultiplied), (false, GreaterEqual), None);
-        let noise = mipmapped(device, queue, "fire noise", &fire::fire_noise(), (128, 128), true).create_view(&Default::default());
+        let noise = fire::fire_noise();
+        let noise = mipmapped(device, queue, "fire noise", &noise, (128, 128), &mips_below(&noise, (128, 128), true)).create_view(&Default::default());
         let palette = texture_2d(device, queue, "fire palette", &fire::palette(), (fire::PALETTE_WIDTH as u32, 6));
         let repeated = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("throw repeat"),
@@ -985,5 +1008,46 @@ mod tests {
         assert_eq!(meshes.vertices.len(), 10 * 8 * 6);
         // every vertex sits 1.6 from the line
         assert!(meshes.vertices.iter().all(|v| (Vec3::new(0.0, v.position[1], v.position[2]).length() - 1.6).abs() < 1e-3));
+    }
+
+    /// The mips as the texel-by-texel loop made them before `mips_below`, every level from `pixels` down.
+    fn mips_texel_by_texel(pixels: &[u8], (width, height): (u32, u32), repeat: bool) -> Vec<Vec<u8>> {
+        let levels = 32 - width.max(height).leading_zeros();
+        let mut level = pixels.to_vec();
+        let mut all = Vec::new();
+        let (mut w, mut h) = (width, height);
+        for _ in 0..levels {
+            all.push(level.clone());
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let mut next = vec![0u8; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    for c in 0..4 {
+                        let at = |xx: u32, yy: u32| {
+                            let (xx, yy) = if repeat { (xx % w, yy % h) } else { (xx.min(w - 1), yy.min(h - 1)) };
+                            u32::from(level[((yy * w + xx) * 4 + c) as usize])
+                        };
+                        let sum = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
+                        next[((y * nw + x) * 4 + c) as usize] = ((sum + 2) / 4) as u8;
+                    }
+                }
+            }
+            level = next;
+            (w, h) = (nw, nh);
+        }
+        all
+    }
+
+    #[test]
+    fn the_mips_are_the_texel_by_texel_loops_on_odd_sides_wrapped_or_clamped() {
+        for (width, height) in [(1_u32, 1_u32), (2, 1), (1, 7), (5, 3), (64, 64), (37, 100), (255, 2), (300, 129)] {
+            // texels that differ from their neighbours in every channel, so a wrong edge or rounding shows
+            let pixels: Vec<u8> = (0..width * height * 4).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+            for repeat in [false, true] {
+                let mut fast = vec![pixels.clone()];
+                fast.extend(mips_below(&pixels, (width, height), repeat));
+                assert_eq!(fast, mips_texel_by_texel(&pixels, (width, height), repeat), "{width}×{height}, repeat {repeat}");
+            }
+        }
     }
 }

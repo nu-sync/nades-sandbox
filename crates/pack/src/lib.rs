@@ -97,11 +97,14 @@ pub enum PackError {
 pub struct Pack {
     map: Mmap,
     contents: Contents,
+    identity: [u64; 4],
 }
 
 impl Pack {
     pub fn open(path: &Path) -> Result<Self, PackError> {
         let file = File::open(path)?;
+        // the file mapped, not whatever the path names by the time it is looked at again
+        let identity = identity(&file.metadata()?);
         // SAFETY: packs are written once to a temporary name and renamed into place (`write`), and nothing writes to
         // them afterwards, so the mapping does not change under the reader
         let map = unsafe { Mmap::map(&file)? };
@@ -121,11 +124,19 @@ impl Pack {
         if contents.sections.iter().any(|s| s.offset.checked_add(s.len).is_none_or(|end| end > map.len() as u64)) {
             return Err(PackError::Truncated);
         }
-        Ok(Self { map, contents })
+        Ok(Self { map, contents, identity })
     }
 
     pub fn contents(&self) -> &Contents {
         &self.contents
+    }
+
+    /// The mapped file's identity, from the open file itself: its device, inode, size and modification time in
+    /// nanoseconds (elsewhere than Unix: 0, its creation time, size and modification time). Packs are written once and
+    /// renamed into place ([`write`]), so a file of this identity always holds the same bytes, and what is derived from
+    /// it can be kept under it (the sandbox's collider trees).
+    pub fn identity(&self) -> [u64; 4] {
+        self.identity
     }
 
     /// A section's bytes, straight from the mapping.
@@ -170,6 +181,18 @@ impl Pack {
     pub fn textures(&self) -> &[u8] {
         self.section(SectionKind::Textures).unwrap_or_default()
     }
+}
+
+#[cfg(unix)]
+fn identity(file: &std::fs::Metadata) -> [u64; 4] {
+    use std::os::unix::fs::MetadataExt as _;
+    [file.dev(), file.ino(), file.size(), (file.mtime() as u64).wrapping_mul(1_000_000_000).wrapping_add(file.mtime_nsec() as u64)]
+}
+
+#[cfg(not(unix))]
+fn identity(file: &std::fs::Metadata) -> [u64; 4] {
+    let ns = |time: std::io::Result<std::time::SystemTime>| time.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64);
+    [0, ns(file.created()), file.len(), ns(file.modified())]
 }
 
 /// Writes a pack: the header, the table, then each section on an `ALIGN` boundary. It goes to a temporary name first
@@ -237,6 +260,18 @@ mod tests {
         assert_eq!(pack.section(SectionKind::Geometry), Some(&geometry[..]));
         assert_eq!(pack.section(SectionKind::Collider), None);
         assert!(pack.contents().sections.iter().all(|s| s.offset % ALIGN == 0));
+    }
+
+    #[test]
+    fn a_pack_written_again_is_another_file() {
+        let path = scratch("identity");
+        write(&path, source(), &[(SectionKind::Scene, &[1, 2, 3])]).unwrap();
+        let first = Pack::open(&path).unwrap().identity();
+        assert_eq!(Pack::open(&path).unwrap().identity(), first);
+        assert_eq!(first[2], std::fs::metadata(&path).unwrap().len());
+        // the same bytes, renamed into place: a new file
+        write(&path, source(), &[(SectionKind::Scene, &[1, 2, 3])]).unwrap();
+        assert_ne!(Pack::open(&path).unwrap().identity(), first);
     }
 
     #[test]

@@ -90,8 +90,6 @@ pub struct Composite {
     pub light: SmokeLight,
     /// The clouds shown.
     slots: Vec<Slot>,
-    /// The two targets the clouds' passes go through, for one frame size.
-    pong: Option<Pong>,
 }
 
 /// One cloud on the GPU.
@@ -104,10 +102,14 @@ struct Slot {
     frame: Option<SmokeFrame>,
 }
 
-struct Pong {
-    size: (u32, u32),
-    views: [wgpu::TextureView; 2],
-    groups: [wgpu::BindGroup; 2],
+/// The targets the clouds' passes go through before the last, for one frame's targets: each a colour target and its
+/// bind group with that frame's depth. They belong to the frame's targets ([`crate::map::Targets`]) and go with them, so
+/// a pass never reads another frame size's or another visit's depth, and a map kept on the GPU holds none. Made on the
+/// first frame that shows two clouds (one) or three (two); Metal commits a target's pages when it is first written.
+#[derive(Default)]
+pub struct Pong {
+    views: Vec<wgpu::TextureView>,
+    groups: Vec<wgpu::BindGroup>,
 }
 
 /// A cloud's grid corner and box, in Hammer units.
@@ -198,7 +200,7 @@ impl Composite {
             ..Default::default()
         });
         let group = Self::bind(device, &smoke_layout, &uniform, &volume, &placeholder_noise, &clamped, &repeated);
-        Self { pipeline, smoke_layout, scene_layout, uniform, volume, noise: None, clamped, repeated, group, light, slots: Vec::new(), pong: None }
+        Self { pipeline, smoke_layout, scene_layout, uniform, volume, noise: None, clamped, repeated, group, light, slots: Vec::new() }
     }
 
     /// Shows these clouds, each `(key, cloud, volume, frame)`: a key seen before keeps its volume on the GPU.
@@ -242,13 +244,15 @@ impl Composite {
         self.slots.iter().any(|s| s.frame.is_some())
     }
 
-    /// The two targets the clouds' passes go through, for frames of `size` over `depth`.
-    pub fn ready_targets(&mut self, device: &wgpu::Device, size: (u32, u32), depth: &wgpu::TextureView) {
-        if self.pong.as_ref().is_some_and(|p| p.size == size) {
-            return;
-        }
-        let view = |label| {
-            device
+    /// How many targets the shown clouds' passes go through before the last: one for two clouds, two for more.
+    fn between(&self) -> usize {
+        self.slots.iter().filter(|s| s.frame.is_some()).count().saturating_sub(1).min(2)
+    }
+
+    /// Adds to `pong` the targets the shown clouds' passes go through that it lacks, for frames of `size` over `depth`.
+    pub fn ready_targets(&self, device: &wgpu::Device, size: (u32, u32), depth: &wgpu::TextureView, pong: &mut Pong) {
+        for label in ["smoke pass a", "smoke pass b"].into_iter().take(self.between()).skip(pong.views.len()) {
+            let view = device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -259,11 +263,10 @@ impl Composite {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
-                .create_view(&Default::default())
-        };
-        let views = [view("smoke pass a"), view("smoke pass b")];
-        let groups = [self.scene_group(device, &views[0], depth), self.scene_group(device, &views[1], depth)];
-        self.pong = Some(Pong { size, views, groups });
+                .create_view(&Default::default());
+            pong.groups.push(self.scene_group(device, &view, depth));
+            pong.views.push(view);
+        }
     }
 
     fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, volume: &wgpu::Texture, noise: &wgpu::Texture, clamped: &wgpu::Sampler, repeated: &wgpu::Sampler) -> wgpu::BindGroup {
@@ -341,22 +344,23 @@ impl Composite {
     }
 
     /// The pass: `scene` (colour and depth) into `target`, averaged in by `1 / (accumulated + 1)`. The clouds take one
-    /// pass each, the farthest first, through the two targets of [`Composite::ready_targets`].
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, scene: &wgpu::BindGroup, accumulated: u32, view: &View) {
+    /// pass each, the farthest first, through the targets of `pong` ([`Composite::ready_targets`]); without them, as
+    /// without a cloud, the pass is a copy.
+    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, scene: &wgpu::BindGroup, pong: &Pong, accumulated: u32, view: &View) {
         let mut shown: Vec<&Slot> = self.slots.iter().filter(|s| s.frame.is_some()).collect();
-        let Some(pong) = self.pong.as_ref().filter(|_| !shown.is_empty()) else {
+        if shown.is_empty() || pong.views.len() < self.between() {
             return self.pass(encoder, target, &self.group, scene, accumulated, true);
-        };
+        }
         let eye = to_source_dir(view.eye) / INCH;
         let distance = |s: &Slot| ((s.cloud.1 + s.cloud.2) * 0.5).distance(eye);
         shown.sort_by(|a, b| distance(b).total_cmp(&distance(a)));
+        let (nearest, farther) = shown.split_last().expect("a cloud shown");
         let mut from = scene;
-        for (i, slot) in shown.iter().enumerate() {
-            let last = i + 1 == shown.len();
-            let to = if last { target } else { &pong.views[i % 2] };
-            self.pass(encoder, to, &slot.group, from, accumulated, last);
+        for (i, slot) in farther.iter().enumerate() {
+            self.pass(encoder, &pong.views[i % 2], &slot.group, from, accumulated, false);
             from = &pong.groups[i % 2];
         }
+        self.pass(encoder, target, &nearest.group, from, accumulated, true);
     }
 
     /// One composite pass: `scene` through `smoke`'s cloud into `target`, averaged in when `average`, else written.

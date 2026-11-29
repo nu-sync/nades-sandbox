@@ -176,7 +176,10 @@ use assets::pack_path;
 fn main() {
     clock::init();
     clock::mark("main");
-    if let Err(failure) = run() {
+    let ran = run();
+    // the trees this run built are kept on disk for the next (assets::cached)
+    assets::finish_writes();
+    if let Err(failure) = ran {
         eprintln!("nades-sandbox: {failure:#}");
         std::process::exit(1);
     }
@@ -362,6 +365,8 @@ fn render_offscreen(args: &Args, out: &Path) -> Result<()> {
     write_png(&gpu, &buffer, width, height, out, [0, 1, 2])?;
     clock::mark("render:written");
     println!("{}", clock::json());
+    // the file is written and the process ends when this returns (main): the GPU is not torn down (5 ms)
+    std::mem::forget((gpu, map, targets, output, buffer));
     Ok(())
 }
 
@@ -481,10 +486,24 @@ fn map_read(gpu: &Gpu, buffers: &[&wgpu::Buffer]) -> Result<()> {
 /// A mapped frame's rows as packed 8-bit RGB (`order` picks the channels); unmaps it.
 fn rgb_of(buffer: &wgpu::Buffer, width: u32, order: [usize; 3]) -> Result<Vec<u8>> {
     let bytes = buffer.slice(..).get_mapped_range()?;
-    let rgb: Vec<u8> = bytes.chunks_exact(row_bytes(width) as usize).flat_map(|row| row[..width as usize * 4].chunks_exact(4).flat_map(|t| order.map(|k| t[k]))).collect();
+    let rgb = rgb_rows(&bytes, row_bytes(width) as usize, width as usize, order);
     drop(bytes);
     buffer.unmap();
     Ok(rgb)
+}
+
+/// Rows of `row` bytes, four a texel, their first `width` texels as packed 8-bit RGB (`order` picks the channels). A
+/// row a task, each into its place in one allocation: collecting a chain of iterators on one thread took 9.5 ms a
+/// 1920×1080 still and 45 ms at 4K, this about 1 and 3.
+fn rgb_rows(rows: &[u8], row: usize, width: usize, order: [usize; 3]) -> Vec<u8> {
+    use rayon::prelude::*;
+    let mut rgb = vec![0; width * 3 * (rows.len() / row)];
+    rgb.par_chunks_exact_mut(width * 3).zip(rows.par_chunks_exact(row)).for_each(|(out, line)| {
+        for (o, t) in out.chunks_exact_mut(3).zip(line[..width * 4].chunks_exact(4)) {
+            o.copy_from_slice(&order.map(|k| t[k]));
+        }
+    });
+    rgb
 }
 
 /// Packed 8-bit RGB as a PNG.
@@ -543,17 +562,7 @@ fn warm_up(gpu: &Gpu, map: &Map, targets: &Targets, eye: &Eye) {
     let target = target.create_view(&Default::default());
     // twice: a map's second frame still costs the GPU several times a steady one (S21)
     for k in 0..2 {
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
-        map.render(&gpu.queue, &mut encoder, targets, eye, k as f32 / 60.0, &FrameEffects::default());
-        map.present(
-            &mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("warm-up"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(CLEAR), store: wgpu::StoreOp::Discard } })],
-                ..Default::default()
-            }),
-            targets,
-        );
-        gpu.queue.submit([encoder.finish()]);
+        resident::warm_frame(&gpu.device, &gpu.queue, map, targets, eye, &FrameEffects::default(), k, &target);
         gpu.wait_idle();
     }
 }
@@ -1161,11 +1170,11 @@ impl View {
         // a map switching in stays clear, rather than drawn from another map's camera
         let show_map = !self.app.switching() || self.app.bench;
         let eye = self.camera.view();
-        self.map.ready_clouds(&self.gpu.device, &self.targets);
         let Some(effects) = self.app.frame(&self.gpu, &mut self.map, &eye, size, first || capture) else {
             // the picture is final (its smoke averaged): nothing to draw
             return Ok(false);
         };
+        self.map.ready_clouds(&self.gpu.device, &mut self.targets);
         self.refresh_revision();
         let jobs = self.egui.egui_ctx().tessellate(output.shapes, output.pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [width, height], pixels_per_point: output.pixels_per_point };
@@ -1316,6 +1325,38 @@ impl Laps {
 /// A row of BGRA8 texels padded for a texture-to-buffer copy.
 fn row_bytes(width: u32) -> u32 {
     (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+#[cfg(test)]
+mod rgb_tests {
+    /// `height` rows of `row` bytes of noise.
+    fn rows(height: usize, row: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..row * height)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_convert_as_the_iterators_did() {
+        for (width, height) in [(1, 1), (63, 5), (64, 3), (1920, 4), (1137, 7)] {
+            let row = (width as u32 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
+            let bytes = rows(height, row);
+            for order in [[0, 1, 2], [2, 1, 0]] {
+                let before: Vec<u8> = bytes.chunks_exact(row).flat_map(|r| r[..width * 4].chunks_exact(4).flat_map(|t| order.map(|k| t[k]))).collect();
+                assert_eq!(super::rgb_rows(&bytes, row, width, order), before, "{width}×{height}, {order:?}");
+            }
+            // packed RGBA: rows with no padding
+            let packed: Vec<u8> = bytes.chunks_exact(row).flat_map(|r| r[..width * 4].to_vec()).collect();
+            let before: Vec<u8> = packed.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+            assert_eq!(super::rgb_rows(&packed, width * 4, width, [0, 1, 2]), before);
+        }
+    }
 }
 
 #[cfg(test)]

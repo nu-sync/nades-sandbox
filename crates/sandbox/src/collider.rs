@@ -33,10 +33,11 @@ impl SharedCollider {
                 let collider = crate::assets::colliders(&map);
                 match &collider {
                     Ok(c) => eprintln!(
-                        "collider: {map}, {} triangles and the grenade's {} in {:.1} ms",
+                        "collider: {map}, {} triangles and the grenade's {} in {:.1} ms ({})",
                         c.sight.triangles(),
                         c.flight.triangles(),
-                        started.elapsed().as_secs_f64() * 1e3
+                        started.elapsed().as_secs_f64() * 1e3,
+                        if c.sight.mapped() && c.flight.mapped() { "kept on disk" } else { "built" }
                     ),
                     Err(e) => eprintln!("collider: {e:#} (grenades fly through walls, smokes fill nothing, the smoke unlit)"),
                 }

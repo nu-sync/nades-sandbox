@@ -196,6 +196,12 @@ impl Sequence {
         self.end
     }
 
+    /// Seconds into the video of the release. Before it the camera is the thrower's own and reads no collider: the
+    /// shifts off what the near plane cuts, the chase and the turn all come after it.
+    pub fn release(&self) -> f64 {
+        self.release
+    }
+
     /// The scene's clock at `v` seconds into the video: held at the throw's start until it is thrown, then running.
     pub fn scene_time(&self, v: f64) -> f64 {
         self.start + (v - (self.release - self.released_at)).max(0.0)
