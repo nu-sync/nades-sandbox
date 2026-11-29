@@ -360,8 +360,7 @@ impl Map {
             let throw = s.spawn(move || ThrowLayer::new(device, queue));
             let geometry = buffer_over(device, "geometry", pack.geometry(), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
             mark("map:buffers");
-            let textures: Vec<wgpu::Texture> = scene.textures.iter().map(|t| create_texture(device, t)).collect();
-            upload_textures(device, queue, pack, scene, &textures);
+            let textures = upload_textures(device, queue, pack, scene);
             mark("map:copies");
             let pipelines: HashMap<Key, wgpu::RenderPipeline> = pipelines.into_iter().map(|p| p.join().expect("a pipeline thread")).collect();
             let sky = sky.join().expect("the sky's pipeline thread");
@@ -1022,13 +1021,24 @@ fn noise_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVie
 /// Staging the Textures section may hold in flight where the GPU cannot read the pack's own pages.
 const STAGING: u64 = 256 << 20;
 
-/// Copies every texture's mips from the pack's Textures section into `textures`.
+/// The Metal upload's first submission, in texture bytes: small, so that the GPU starts copying at once.
+#[cfg(target_os = "macos")]
+const FIRST_RUN: u64 = 32 << 20;
+/// The Metal upload's later submissions: each one is created and recorded while the GPU copies the one before.
+#[cfg(target_os = "macos")]
+const RUN: u64 = 192 << 20;
+
+/// Creates every texture of `scene` ([`create_texture`], in the scene's order) and copies its mips from the pack's
+/// Textures section into it.
 ///
-/// - On Metal the GPU reads the mapping itself: one buffer over the whole section, one submission. The pack's pages are
-///   the staging, and macOS charges them to the file's cache, not to the process (S20).
+/// - On Metal the GPU reads the mapping itself: one buffer over the whole section. The pack's pages are the staging,
+///   and macOS charges them to the file's cache, not to the process (S20). The textures are created and their copies
+///   recorded and submitted a run at a time ([`FIRST_RUN`] bytes, then [`RUN`]), so that the GPU copies while the rest
+///   are created and recorded: in one submission, de_cache's 687 textures and 5,263 copies took ≈10 ms of the CPU
+///   before the GPU began its ≈30 ms of copies, on the start's critical path.
 /// - Elsewhere the section goes through staging buffers a chunk (≈32 MiB) at a time, at most [`STAGING`] bytes of them in
 ///   flight, so an upload never holds a copy of a whole map's textures.
-fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, textures: &[wgpu::Texture]) {
+fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene) -> Vec<wgpu::Texture> {
     let copy = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, base: u64, t: &Texture, texture: &wgpu::Texture| {
         for (level, mip) in t.mips.iter().enumerate() {
             let (width, height) = mip.copy_size(t.format);
@@ -1041,20 +1051,30 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
     };
     #[cfg(target_os = "macos")]
     if let Some(texels) = metal::no_copy(device, "textures", pack.textures(), wgpu::BufferUsages::COPY_SRC) {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
-        for (t, texture) in scene.textures.iter().zip(textures) {
-            copy(&mut encoder, &texels, scene.chunks[t.chunk as usize].offset, t, texture);
+        let encoder = || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
+        let mut textures = Vec::with_capacity(scene.textures.len());
+        let (mut recording, mut recorded, mut run) = (encoder(), 0, FIRST_RUN);
+        for t in &scene.textures {
+            let texture = create_texture(device, t);
+            copy(&mut recording, &texels, scene.chunks[t.chunk as usize].offset, t, &texture);
+            textures.push(texture);
+            recorded += texture_bytes(t);
+            if recorded >= run {
+                queue.submit([std::mem::replace(&mut recording, encoder()).finish()]);
+                (recorded, run) = (0, RUN);
+            }
         }
-        queue.submit([encoder.finish()]);
-        return;
+        queue.submit([recording.finish()]);
+        return textures;
     }
+    let textures: Vec<wgpu::Texture> = scene.textures.iter().map(|t| create_texture(device, t)).collect();
     let section = pack.textures();
     let mut in_flight: std::collections::VecDeque<(wgpu::SubmissionIndex, u64)> = Default::default();
     let mut held = 0;
     for (k, chunk) in scene.chunks.iter().enumerate() {
         let staging = buffer_copy(device, "textures chunk", &section[chunk.range()], wgpu::BufferUsages::COPY_SRC);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
-        for (t, texture) in scene.textures.iter().zip(textures).filter(|(t, _)| t.chunk as usize == k) {
+        for (t, texture) in scene.textures.iter().zip(&textures).filter(|(t, _)| t.chunk as usize == k) {
             copy(&mut encoder, &staging, 0, t, texture);
         }
         let size = staging.size();
@@ -1068,6 +1088,7 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
             held -= size;
         }
     }
+    textures
 }
 
 /// A texture's bytes as the GPU stores them: whole blocks, every mip and layer, no row padding.
