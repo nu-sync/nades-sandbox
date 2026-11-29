@@ -13,7 +13,7 @@ use anyhow::Result;
 use nades_pack::Pack;
 use nades_pack::scene::Scene;
 use nades_render::View;
-use nades_render::map::{FrameEffects, Map};
+use nades_render::map::{FrameEffects, Map, Targets};
 
 /// The packs opened in this process, kept mapped for as long as it runs: the GPU reads their own pages, and opening a
 /// map again (after it was let go) maps nothing new.
@@ -80,21 +80,40 @@ pub fn draw_offscreen(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, vie
     });
     let output = output.create_view(&Default::default());
     for k in 0..frames {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
-        map.render(queue, &mut encoder, &targets, view, k as f32 / 60.0, effects);
-        map.present(
-            &mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("warm-up"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &output, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(crate::CLEAR), store: wgpu::StoreOp::Discard } })],
-                ..Default::default()
-            }),
-            &targets,
-        );
-        let index = queue.submit([encoder.finish()]);
+        let index = warm_frame(device, queue, map, &targets, view, effects, k, &output);
         if wait {
             let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
         }
     }
+}
+
+/// Submits warm-up frame `k` of `map` from `view` into `targets`, presented into `output`. The first one's exposure and
+/// bloom are a command buffer of their own, after the map's passes: with the bloom's compute pass (S53) in the map's
+/// command buffer, Apple's driver left the memory it draws the map's triangles in (≈220 MB on de_cache, S20) to the
+/// window's first frame instead of the second warm-up frame, and that frame waited 8–10 ms for the GPU instead of 4–6
+/// (the driver's own choice, undocumented: the first frame's footprint shows where it went).
+#[allow(clippy::too_many_arguments)]
+pub fn warm_frame(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, targets: &Targets, view: &View, effects: &FrameEffects, k: u32, output: &wgpu::TextureView) -> wgpu::SubmissionIndex {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
+    let seconds = k as f32 / 60.0;
+    if k == 0 {
+        map.render_scene(queue, &mut encoder, targets, view, seconds, effects);
+        map.render_composite(queue, &mut encoder, targets, view, effects.accumulated);
+        queue.submit([encoder.finish()]);
+        encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up post") });
+        map.render_post(&mut encoder, targets);
+    } else {
+        map.render(queue, &mut encoder, targets, view, seconds, effects);
+    }
+    map.present(
+        &mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("warm-up"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: output, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(crate::CLEAR), store: wgpu::StoreOp::Discard } })],
+            ..Default::default()
+        }),
+        targets,
+    );
+    queue.submit([encoder.finish()])
 }
 
 /// A camera in the middle of the map's draws, looking across it: where a map with no camera of its own is warmed from.

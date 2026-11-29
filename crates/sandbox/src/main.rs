@@ -562,17 +562,7 @@ fn warm_up(gpu: &Gpu, map: &Map, targets: &Targets, eye: &Eye) {
     let target = target.create_view(&Default::default());
     // twice: a map's second frame still costs the GPU several times a steady one (S21)
     for k in 0..2 {
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
-        map.render(&gpu.queue, &mut encoder, targets, eye, k as f32 / 60.0, &FrameEffects::default());
-        map.present(
-            &mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("warm-up"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(CLEAR), store: wgpu::StoreOp::Discard } })],
-                ..Default::default()
-            }),
-            targets,
-        );
-        gpu.queue.submit([encoder.finish()]);
+        resident::warm_frame(&gpu.device, &gpu.queue, map, targets, eye, &FrameEffects::default(), k, &target);
         gpu.wait_idle();
     }
 }
