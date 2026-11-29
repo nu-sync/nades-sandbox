@@ -345,8 +345,11 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
         setup.push(StageTime { stage: stage.into(), ms: ms(lap) });
         lap = Instant::now();
     };
-    // what the map draws, as a collider, is two thirds of the setup: built beside the staging, not after it (S48)
-    let sight = (!request.shot.is_empty()).then(|| {
+    // what the map draws, as a collider, is two thirds of the setup: built beside the staging, not after it (S48), and
+    // only for a lineup move, whose chase, pull and turn keep clear of it and are audited against it; the other moves
+    // keep clear of the map's physics alone
+    let lineup = request.shot.iter().any(|m| matches!(m, nades_control::video::ShotMove::Lineup { .. }));
+    let sight = lineup.then(|| {
         let map = request.scene.map.clone();
         std::thread::spawn(move || crate::assets::sight(&map))
     });
@@ -371,6 +374,10 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     });
     let sight_free_until = shot.as_ref().map_or(0.0, crate::shot::Shot::sight_free_until);
     mark("shot: the moves planned, without the sight (the aim needs none)", &mut setup);
+    // a shot of no lineup has nothing to audit, which its status says as it always has
+    if shot.is_some() && !lineup {
+        print_audit(&crate::lineup::Audit::default());
+    }
     // each still's frame
     let stills: Vec<(u32, &str)> = request
         .stills
@@ -580,9 +587,14 @@ fn sighted(thread: std::thread::JoinHandle<Sighted>, s: &mut Staged, shot: &mut 
     s.sight = sight;
     *shot = Some(planned.unwrap_or_else(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, s.collider.as_ref())));
     if let Some(audit) = audit {
-        eprintln!("{}", serde_json::json!({"event": "camera_audit", "frames": audit.frames, "clipped": audit.clipped, "hidden": audit.hidden}));
+        print_audit(&audit);
     }
     Ok(())
+}
+
+/// A shot's audit as the JSON line on stderr the MCP reads into a video's status.
+fn print_audit(audit: &crate::lineup::Audit) {
+    eprintln!("{}", serde_json::json!({"event": "camera_audit", "frames": audit.frames, "clipped": audit.clipped, "hidden": audit.hidden}));
 }
 
 #[cfg(test)]
