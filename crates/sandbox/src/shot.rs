@@ -100,6 +100,16 @@ impl Shot {
         self.moves.iter().zip(&self.sequences).find_map(|((from, _, _), s)| s.as_ref().map(|s| from + s.moment(m)))
     }
 
+    /// Seconds from the clip's start before which no camera depends on the collider the shot was planned against: a
+    /// first lineup move's aim, up to its release; else none. Nor do the shot's length, its moments, its scene clock and
+    /// its crosshair, ever.
+    pub fn sight_free_until(&self) -> f64 {
+        match (self.moves.first(), self.sequences.first()) {
+            (Some((from, _, ShotMove::Lineup { .. })), Some(Some(s))) => from + s.release(),
+            _ => 0.0,
+        }
+    }
+
     /// Seconds from the clip's start to the shot's end.
     pub fn seconds(&self) -> f64 {
         self.moves.last().map_or(0.0, |(_, end, _)| *end)
@@ -262,5 +272,48 @@ mod tests {
         // the ease starts where the follow left off: no jump between frames
         let jumps = eyes.windows(2).map(|w| w[0].1.eye.distance(w[1].1.eye)).fold(0.0, f64::max);
         assert!(jumps < 60.0, "{jumps}");
+    }
+
+    /// A clip's frames are drawn from a shot planned without the sight until the sight's shot is ready, at the latest at
+    /// the first lineup's release: up to then every frame, and every one after, comes out as if the shot had been
+    /// planned against the sight from the start.
+    #[test]
+    fn a_shot_planned_against_the_sight_from_the_release_on_frames_the_clip_as_from_the_start() {
+        use nades_control::video::Moment;
+        // a floor and a wall across the flight, which the chase, the pull and the turn keep clear of
+        let quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| [[a, b, c], [a, c, d]];
+        let walls = [quad([-4000.0, -4000.0, -80.0], [4000.0, -4000.0, -80.0], [4000.0, 4000.0, -80.0], [-4000.0, 4000.0, -80.0]), quad([260.0, -2000.0, -80.0], [260.0, 2000.0, -80.0], [260.0, 2000.0, 300.0], [260.0, -2000.0, 300.0])];
+        let sight = Collider::new(walls.into_iter().flatten().collect());
+        let throw = SceneThrow { movement: nades_control::scene::Movement::Jumpthrow, ..SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -10.0, 0.0) };
+        let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 0.5)];
+        let moves = [ShotMove::Lineup { throw: 0, seconds: None }, ShotMove::Orbit { throw: 0, radius: 300.0, height: 100.0, seconds: 2.0, degrees: 90.0, start_degrees: None }];
+        let fps = 60.0;
+        let plan = |collider: Option<&Collider>| Shot::new(&moves, &placed, 0.0, collider);
+        let (free, sighted) = (plan(None), plan(Some(&sight)));
+        assert!(free.sight_free_until() > 1.0 && free.sight_free_until() == sighted.sight_free_until());
+        assert_eq!(free.seconds(), sighted.seconds());
+        for m in [Moment::Spot, Moment::Aim, Moment::AimPoint, Moment::Flight, Moment::Detonation, Moment::Bloom, Moment::Result] {
+            assert_eq!(free.moment(m), sighted.moment(m));
+        }
+        let frames = (sighted.seconds() * fps).ceil() as usize;
+        let cameras = |swap: usize| {
+            let (mut shot, mut swapped) = (plan(None), false);
+            (0..frames)
+                .map(|i| {
+                    if i == swap && !swapped {
+                        (shot, swapped) = (plan(Some(&sight)), true);
+                    }
+                    let elapsed = i as f64 / fps;
+                    (shot.camera(elapsed, &placed, 0.0, Some(&sight)), shot.scene_time(elapsed), shot.crosshair(elapsed), shot.lineup_throw(elapsed))
+                })
+                .collect::<Vec<_>>()
+        };
+        let reference = cameras(0);
+        let release = (free.sight_free_until() * fps).ceil() as usize;
+        for swap in [1, release / 2, release] {
+            assert_eq!(cameras(swap), reference, "swapped at frame {swap}");
+        }
+        // the sight matters after the release: planned without it the chase or the turn would go elsewhere
+        assert_ne!(cameras(frames), reference);
     }
 }

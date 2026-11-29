@@ -355,17 +355,22 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     for (i, (b, start)) in s.placed.iter().enumerate() {
         eprintln!("{}", report(i, b, *start));
     }
-    if let Some(sight) = sight {
-        s.sight = sight.join().map_err(|_| anyhow!("the sight collider's thread panicked"))?.map_err(|e| eprintln!("sight: {e:#} (the shot keeps clear of the map's physics only)")).ok();
-        mark("sight: what the map draws, as a collider (the wait left after the staging)", &mut setup);
-    }
-    let mut shot = (!request.shot.is_empty()).then(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, s.sight.as_ref().or(s.collider.as_ref())));
-    mark("shot: the moves planned", &mut setup);
-    if let (Some(shot), Some(sight)) = (&shot, &s.sight) {
-        let audit = shot.audit(sight, f64::from(request.fps));
-        eprintln!("{}", serde_json::json!({"event": "camera_audit", "frames": audit.frames, "clipped": audit.clipped, "hidden": audit.hidden}));
-        mark("audit: the camera checked against the map", &mut setup);
-    }
+    // the shot's length, its moments and its cameras up to a first lineup's release read no collider
+    // (`Shot::sight_free_until`): planned without one, the clip's plan goes out and its first frames are drawn while the
+    // sight's tree is still building (it ends about 50 ms after the staging, S55). The sight's thread then plans the
+    // shot against it and audits it, and the frames take that plan once it is ready, at the latest from the release on
+    let mut shot = (!request.shot.is_empty()).then(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, None));
+    let mut sighting = sight.map(|sight| {
+        let (moves, placed, start, fps) = (request.shot.clone(), s.placed.clone(), request.start_seconds, f64::from(request.fps));
+        std::thread::spawn(move || -> Sighted {
+            let sight = sight.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)).map_err(|e| eprintln!("sight: {e:#} (the shot keeps clear of the map's physics only)")).ok();
+            let planned = sight.as_ref().map(|sight| crate::shot::Shot::new(&moves, &placed, start, Some(sight)));
+            let audit = planned.as_ref().zip(sight.as_ref()).map(|(shot, sight)| shot.audit(sight, fps));
+            (sight, planned, audit)
+        })
+    });
+    let sight_free_until = shot.as_ref().map_or(0.0, crate::shot::Shot::sight_free_until);
+    mark("shot: the moves planned, without the sight (the aim needs none)", &mut setup);
     // each still's frame
     let stills: Vec<(u32, &str)> = request
         .stills
@@ -418,8 +423,13 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     let mut writing_stills = Vec::new();
     for frame in 0..frames + AHEAD as u32 - 1 {
         let drawn = (frame < frames).then(|| -> Result<_> {
-            let began = Instant::now();
             let elapsed = f64::from(frame) / f64::from(request.fps);
+            if sighting.as_ref().is_some_and(|thread| thread.is_finished() || elapsed >= sight_free_until) {
+                let waiting = Instant::now();
+                sighted(sighting.take().expect("the sight's thread"), &mut s, &mut shot, &request)?;
+                setup.push(StageTime { stage: "sight: the wait for the shot planned against what the map draws, and audited (on its own thread from the stage on)".into(), ms: ms(waiting) });
+            }
+            let began = Instant::now();
             let t = shot.as_ref().map_or(request.start_seconds + elapsed, |shot| shot.scene_time(elapsed));
             let aiming = shot.as_ref().is_some_and(|shot| shot.crosshair(elapsed));
             let lineup_flash = shot.as_ref().and_then(|shot| shot.lineup_throw(elapsed));
@@ -534,6 +544,10 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
         }
     }
     stream.flush()?;
+    // a clip that ends before the release still reports its camera's audit
+    if let Some(thread) = sighting.take() {
+        sighted(thread, &mut s, &mut shot, &request)?;
+    }
     for still in writing_stills {
         still.join().map_err(|_| anyhow!("a still's writer panicked"))??;
     }
@@ -553,6 +567,21 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     eprintln!("{event}");
     // the frames are out, the stills written, and the process ends when this returns (main): the GPU is not torn down
     std::mem::forget((s, output, nv12, readbacks, still_readbacks));
+    Ok(())
+}
+
+/// What a clip's sight thread makes: what the map draws as a collider, the shot planned against it, and its audit.
+type Sighted = (Option<nades_scene::collider::Collider>, Option<crate::shot::Shot>, Option<crate::lineup::Audit>);
+
+/// Takes the sight's thread's work into the clip: the sight, the shot planned against it (or without a sight against the
+/// map's physics, as before), and the audit, a JSON line on stderr for the MCP.
+fn sighted(thread: std::thread::JoinHandle<Sighted>, s: &mut Staged, shot: &mut Option<crate::shot::Shot>, request: &nades_control::video::VideoRequest) -> Result<()> {
+    let (sight, planned, audit) = thread.join().map_err(|_| anyhow!("the sight collider's thread panicked"))?;
+    s.sight = sight;
+    *shot = Some(planned.unwrap_or_else(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, s.collider.as_ref())));
+    if let Some(audit) = audit {
+        eprintln!("{}", serde_json::json!({"event": "camera_audit", "frames": audit.frames, "clipped": audit.clipped, "hidden": audit.hidden}));
+    }
     Ok(())
 }
 
