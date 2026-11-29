@@ -495,6 +495,9 @@ fn png_of(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
         png.set_color(png::ColorType::Rgb);
         png.set_depth(png::BitDepth::Eight);
         png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        // fdeflate: a 1920×1080 still's file is 1-7% larger than at the default and its encoding 0.2-0.3 s shorter,
+        // more than half of what a still takes (S54)
+        png.set_compression(png::Compression::Fast);
         png.write_header()?.write_image_data(rgb)?;
     }
     if output.len() > nades_control::MAX_PNG_BYTES { bail!("PNG exceeds the 16 MiB image limit"); }

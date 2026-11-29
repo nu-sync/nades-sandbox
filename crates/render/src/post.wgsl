@@ -1,7 +1,8 @@
 // After the scene: the exposure the game adapts to, its bloom, and the present pass with the map's tone curve and colour
 // lookup table (crates/render/src/post.rs). Ported from show-me-the-nades' web view (render/composite.ts, bloom.ts),
-// itself Source 2 Viewer's post_processing.frag and BloomRenderer. Every pass is a full-screen triangle; one layout
-// serves them all, the parameters at a dynamic offset.
+// itself Source 2 Viewer's post_processing.frag and BloomRenderer. The exposure's two passes and the present pass are
+// full-screen triangles; the bloom's fifteen steps are dispatches of one compute pass, each writing `output` (a render
+// pass each cost 40 µs whatever its size, S53). One layout serves each kind, the parameters at a dynamic offset.
 
 struct Params {
     // the input's texel size, and a blur's step
@@ -28,6 +29,8 @@ struct Params {
 @group(0) @binding(3) var exposure: texture_2d<f32>;
 @group(0) @binding(4) var linear_clamp: sampler;
 @group(0) @binding(5) var lut: texture_3d<f32>;
+// a bloom step's target (the compute layout has it in place of the lookup table)
+@group(0) @binding(6) var output: texture_storage_2d<rgba16float, write>;
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -83,6 +86,13 @@ fn reduce(in: Out) -> @location(0) vec4<f32> {
 
 // --- bloom ---
 
+// A step's texel and where a full-screen triangle would sample for it, or none past the target's edge.
+fn target_uv(id: vec3<u32>) -> vec3<f32> {
+    let size = textureDimensions(output);
+    let inside = id.x < size.x && id.y < size.y;
+    return vec3<f32>((vec2<f32>(id.xy) + 0.5) / vec2<f32>(size), select(0.0, 1.0, inside));
+}
+
 fn bloom_luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.3, 0.59, 0.11));
 }
@@ -104,9 +114,13 @@ fn tap(uv: vec2<f32>, offset: vec2<f32>) -> vec3<f32> {
 }
 
 // the quarter-size bright pass: Jimenez's 13-tap downsample with Karis weights, then the soft threshold
-@fragment
-fn threshold(in: Out) -> @location(0) vec4<f32> {
-    let uv = in.uv;
+@compute @workgroup_size(8, 8)
+fn threshold(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = target_uv(id);
+    if at.z == 0.0 {
+        return;
+    }
+    let uv = at.xy;
     let center = tap(uv, vec2<f32>(0.0));
     let tl = tap(uv, vec2<f32>(-1.0, -1.0));
     let tr = tap(uv, vec2<f32>(1.0, -1.0));
@@ -123,35 +137,48 @@ fn threshold(in: Out) -> @location(0) vec4<f32> {
     let color = karis_average(tl, tr, bl, br) * 0.5 + (karis_average(tlf, t, l, center) + karis_average(trf, t, r, center) + karis_average(blf, b, l, center) + karis_average(brf, b, r, center)) * 0.125;
     let exposed = params.a.w * adapted();
     let weight = clamp(exposed * bloom_luminance(color) * params.a.y + params.a.x, 0.0, 1.0);
-    return vec4<f32>(color * weight * params.a.z, 1.0);
+    textureStore(output, id.xy, vec4<f32>(color * weight * params.a.z, 1.0));
 }
 
-@fragment
-fn blur(in: Out) -> @location(0) vec4<f32> {
+@compute @workgroup_size(8, 8)
+fn blur(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = target_uv(id);
+    if at.z == 0.0 {
+        return;
+    }
+    let uv = at.xy;
     let step = params.texel.zw;
-    var sum = textureSampleLevel(input, linear_clamp, in.uv + step * -2.196197, 0.0).rgb * 0.121596;
-    sum += textureSampleLevel(input, linear_clamp, in.uv + step * -0.430063, 0.0).rgb * 0.529213;
-    sum += textureSampleLevel(input, linear_clamp, in.uv + step * 1.0, 0.0).rgb * 0.227595;
-    sum += textureSampleLevel(input, linear_clamp, in.uv + step * 2.196197, 0.0).rgb * 0.121596;
-    return vec4<f32>(sum, 1.0);
+    var sum = textureSampleLevel(input, linear_clamp, uv + step * -2.196197, 0.0).rgb * 0.121596;
+    sum += textureSampleLevel(input, linear_clamp, uv + step * -0.430063, 0.0).rgb * 0.529213;
+    sum += textureSampleLevel(input, linear_clamp, uv + step * 1.0, 0.0).rgb * 0.227595;
+    sum += textureSampleLevel(input, linear_clamp, uv + step * 2.196197, 0.0).rgb * 0.121596;
+    textureStore(output, id.xy, vec4<f32>(sum, 1.0));
 }
 
-@fragment
-fn copy(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSampleLevel(input, linear_clamp, in.uv, 0.0).rgb, 1.0);
+@compute @workgroup_size(8, 8)
+fn copy(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = target_uv(id);
+    if at.z == 0.0 {
+        return;
+    }
+    textureStore(output, id.xy, vec4<f32>(textureSampleLevel(input, linear_clamp, at.xy, 0.0).rgb, 1.0));
 }
 
 // a level weighted, plus the level below it tent-filtered up
-@fragment
-fn combine(in: Out) -> @location(0) vec4<f32> {
+@compute @workgroup_size(8, 8)
+fn combine(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = target_uv(id);
+    if at.z == 0.0 {
+        return;
+    }
     let t = params.texel.xy;
-    let uv = in.uv;
+    let uv = at.xy;
     var below = textureSampleLevel(lower, linear_clamp, uv, 0.0).rgb * 0.25;
     below += (textureSampleLevel(lower, linear_clamp, uv + t * vec2<f32>(-1.0, -1.0), 0.0).rgb + textureSampleLevel(lower, linear_clamp, uv + t * vec2<f32>(1.0, -1.0), 0.0).rgb
         + textureSampleLevel(lower, linear_clamp, uv + t * vec2<f32>(1.0, 1.0), 0.0).rgb + textureSampleLevel(lower, linear_clamp, uv + t * vec2<f32>(-1.0, 1.0), 0.0).rgb) * 0.0625;
     below += (textureSampleLevel(lower, linear_clamp, uv + t * vec2<f32>(0.0, -1.0), 0.0).rgb + textureSampleLevel(lower, linear_clamp, uv + t * vec2<f32>(0.0, 1.0), 0.0).rgb
         + textureSampleLevel(lower, linear_clamp, uv + t * vec2<f32>(-1.0, 0.0), 0.0).rgb + textureSampleLevel(lower, linear_clamp, uv + t * vec2<f32>(1.0, 0.0), 0.0).rgb) * 0.125;
-    return vec4<f32>(textureSampleLevel(input, linear_clamp, uv, 0.0).rgb * params.a.x + below * params.a.y, 1.0);
+    textureStore(output, id.xy, vec4<f32>(textureSampleLevel(input, linear_clamp, uv, 0.0).rgb * params.a.x + below * params.a.y, 1.0));
 }
 
 // --- present ---

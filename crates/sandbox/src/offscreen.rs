@@ -29,6 +29,12 @@ pub struct Staged {
 
 /// Puts `scene`'s map on the GPU for frames of `size`, and simulates its throws against the map's collider.
 pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usize>>) -> Result<Staged> {
+    // the colliders' trees are most of a start: built beside the map going to the GPU, as a clip's sight collider is
+    // (S48), not after it (S55)
+    let colliders = {
+        let map = scene.map.clone();
+        std::thread::spawn(move || crate::assets::colliders(&map))
+    };
     let (pack, data) = resident::open_cached(&crate::pack_path(Some(&scene.map)))?;
     let gpu = Gpu::new(nades_render::instance(), None)?;
     if !gpu.capabilities.bindless {
@@ -45,7 +51,7 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
     if let Some(books) = books {
         map.throw.set_flipbooks(&gpu.device, &books.upload(&gpu.device, &gpu.queue));
     }
-    let colliders = crate::assets::colliders(&scene.map).map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
+    let colliders = colliders.join().map_err(|_| anyhow!("the colliders' thread panicked"))?.map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
     let sun = app::toward_sun(&map);
     let placed: Vec<Placed> = scene.throws.par_iter().map(|t| (Arc::new(sim::simulate(t, colliders.as_ref(), sun)), t.start)).collect();
     let collider = colliders.map(|c| c.sight);
