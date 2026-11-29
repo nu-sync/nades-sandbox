@@ -32,7 +32,9 @@ pub fn open_cached(path: &Path) -> Result<(&'static Pack, Scene)> {
 
 /// Opens `path`'s map on the GPU on a thread of its own, below the window's priority, and answers once its textures
 /// are on the GPU and it has been drawn twice offscreen ([`warm`]) from `camera` (the one it was last shown from), or
-/// from the middle of its draws.
+/// from the middle of its draws. The window draws meanwhile: the textures go up a little at a time
+/// ([`Map::new_paced`]), and the thread waits for the GPU without holding wgpu's device lock, which the window's
+/// present takes ([`nades_render::Submitted`]).
 pub fn load(device: &wgpu::Device, queue: &wgpu::Queue, path: PathBuf, camera: Option<crate::state::Camera>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Receiver<Result<Map>> {
     let (device, queue) = (device.clone(), queue.clone());
     let (send, receive) = std::sync::mpsc::channel();
@@ -41,8 +43,8 @@ pub fn load(device: &wgpu::Device, queue: &wgpu::Queue, path: PathBuf, camera: O
         .spawn(move || {
             background_priority();
             let loaded = open_cached(&path).map(|(pack, scene)| {
-                let map = Map::new(&device, &queue, pack, &scene, crate::SURFACE_FORMAT, &|_| {});
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let map = Map::new_paced(&device, &queue, pack, &scene, crate::SURFACE_FORMAT, &|_| {});
+                nades_render::wait_unlocked(&device, &queue);
                 let view = camera.map_or_else(|| middle(&scene), |(eye, pitch, yaw, fov)| View::from_cs(eye.map(|v| v as f32), pitch as f32, yaw as f32, fov as f32));
                 warm(&device, &queue, &map, &view);
                 map
@@ -64,7 +66,7 @@ pub fn warm(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, view: &View) 
 }
 
 /// Draws `map` `frames` times offscreen from `view` with `effects`, at the window's usual size; `wait` for each on the
-/// GPU (a loader thread does; the window's thread does not).
+/// GPU, without holding wgpu's device lock (a loader thread does; the window's thread does not).
 pub fn draw_offscreen(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, view: &View, effects: &FrameEffects, frames: u32, wait: bool) {
     let (width, height) = crate::app::view_size(crate::WINDOW, crate::EXPECTED_SCALE);
     let targets = map.targets(device, queue, width, height);
@@ -80,9 +82,9 @@ pub fn draw_offscreen(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, vie
     });
     let output = output.create_view(&Default::default());
     for k in 0..frames {
-        let index = warm_frame(device, queue, map, &targets, view, effects, k, &output);
+        warm_frame(device, queue, map, &targets, view, effects, k, &output);
         if wait {
-            let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+            nades_render::Submitted::now(queue).wait(device);
         }
     }
 }
@@ -127,12 +129,17 @@ fn middle(scene: &Scene) -> View {
     View { eye, rotation: glam::Quat::IDENTITY, fov_y: nades_render::view::VERTICAL_FOV_DEGREES.to_radians(), near: 4.0 * nades_render::view::INCH, far: 30_000.0 * nades_render::view::INCH }
 }
 
-/// Below the window's thread: macOS runs it on what the window leaves (its utility class).
+/// Below the window's thread (user-interactive): the user-initiated class. In the utility class the thread was starved
+/// under load while it held wgpu's device lock for an instant (recording, submitting, polling), and the window's present
+/// waited for it; its sleeps between polls were stretched too ([`nades_render::Submitted`]). Offscreen, with the
+/// window's thread stood in for at a load of ≈40, the window's worst wait for the lock while the six other maps opened
+/// was 80–124 ms in the utility class and 4.5–18 ms in this one (3 runs each), and the opening took 2.6–4.9 s against
+/// 0.52–0.76 s.
 fn background_priority() {
     #[cfg(target_os = "macos")]
     // SAFETY: sets the calling thread's own scheduling class
     unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
 }
 

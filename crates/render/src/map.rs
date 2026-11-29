@@ -308,6 +308,19 @@ impl Map {
     /// Puts `scene` on the GPU from `pack` and records its draws for `output` targets. The texture copies are
     /// submitted before it returns; the GPU runs them ahead of any frame. `mark` records start-up stages.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
+        Self::build(device, queue, pack, scene, output, mark, false)
+    }
+
+    /// As [`Map::new`], for a map opened beside a window's frames: the texture copies go to the GPU in submissions of
+    /// about 0.8 ms of copying, at most two of them on the GPU at once, the older waited for without holding wgpu's
+    /// device lock ([`crate::Submitted`]). One submission of all of a map's copies took the GPU 13–64 ms, and every
+    /// window frame submitted meanwhile waited behind it; now a frame waits behind two at most. The last ones may
+    /// still be on the GPU when it returns.
+    pub fn new_paced(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
+        Self::build(device, queue, pack, scene, output, mark, true)
+    }
+
+    fn build(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync), paced: bool) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("map"), source: wgpu::ShaderSource::Wgsl(include_str!("map.wgsl").into()) });
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame"),
@@ -360,7 +373,7 @@ impl Map {
             let throw = s.spawn(move || ThrowLayer::new(device, queue));
             let geometry = buffer_over(device, "geometry", pack.geometry(), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
             mark("map:buffers");
-            let textures = upload_textures(device, queue, pack, scene);
+            let textures = upload_textures(device, queue, pack, scene, paced);
             mark("map:copies");
             let pipelines: HashMap<Key, wgpu::RenderPipeline> = pipelines.into_iter().map(|p| p.join().expect("a pipeline thread")).collect();
             let sky = sky.join().expect("the sky's pipeline thread");
@@ -1020,6 +1033,16 @@ fn noise_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVie
 
 /// Staging the Textures section may hold in flight where the GPU cannot read the pack's own pages.
 const STAGING: u64 = 256 << 20;
+/// A paced upload's submission on Metal, in bytes of copying: about 0.8 ms of the GPU's (an M5 Max copies 43 GB/s, and
+/// spends 2 µs more on each copy, fitted over four maps' uploads).
+#[cfg(target_os = "macos")]
+const PACED_SUBMISSION: u64 = 32 << 20;
+/// What one copy costs the GPU beside its bytes, in bytes copied in the same time (2 µs at 43 GB/s).
+#[cfg(target_os = "macos")]
+const COPY_BYTES: u64 = 86 << 10;
+/// A paced upload's submissions on the GPU at once: the one being copied and the next, so that the GPU need not wait
+/// for the uploading thread to wake (≈0.76 ms after a half-millisecond sleep).
+const PACED_AHEAD: usize = 2;
 
 /// The Metal upload's first submission, in texture bytes: small, so that the GPU starts copying at once.
 #[cfg(target_os = "macos")]
@@ -1038,7 +1061,9 @@ const RUN: u64 = 192 << 20;
 ///   before the GPU began its ≈30 ms of copies, on the start's critical path.
 /// - Elsewhere the section goes through staging buffers a chunk (≈32 MiB) at a time, at most [`STAGING`] bytes of them in
 ///   flight, so an upload never holds a copy of a whole map's textures.
-fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene) -> Vec<wgpu::Texture> {
+/// - `paced` ([`Map::new_paced`]): submissions of [`PACED_SUBMISSION`] (Metal) or a chunk (elsewhere), at most
+///   [`PACED_AHEAD`] of them on the GPU, the older ones waited for without holding wgpu's device lock.
+fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, paced: bool) -> Vec<wgpu::Texture> {
     let copy = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, base: u64, t: &Texture, texture: &wgpu::Texture| {
         for (level, mip) in t.mips.iter().enumerate() {
             let (width, height) = mip.copy_size(t.format);
@@ -1049,22 +1074,40 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
             );
         }
     };
+    // a paced upload's submissions that may still be on the GPU, oldest first
+    let mut ahead: std::collections::VecDeque<crate::Submitted> = Default::default();
+    let mut submit = |encoder: wgpu::CommandEncoder| {
+        let commands = encoder.finish();
+        while paced
+            && ahead.len() >= PACED_AHEAD
+            && let Some(oldest) = ahead.pop_front()
+        {
+            oldest.wait(device);
+        }
+        let index = queue.submit([commands]);
+        if paced {
+            ahead.push_back(crate::Submitted::now(queue));
+        }
+        index
+    };
     #[cfg(target_os = "macos")]
     if let Some(texels) = metal::no_copy(device, "textures", pack.textures(), wgpu::BufferUsages::COPY_SRC) {
         let encoder = || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
         let mut textures = Vec::with_capacity(scene.textures.len());
-        let (mut recording, mut recorded, mut run) = (encoder(), 0, FIRST_RUN);
+        let (mut recording, mut recorded, mut run, mut cost) = (encoder(), 0, FIRST_RUN, 0);
         for t in &scene.textures {
             let texture = create_texture(device, t);
             copy(&mut recording, &texels, scene.chunks[t.chunk as usize].offset, t, &texture);
             textures.push(texture);
             recorded += texture_bytes(t);
-            if recorded >= run {
-                queue.submit([std::mem::replace(&mut recording, encoder()).finish()]);
-                (recorded, run) = (0, RUN);
+            cost += texture_bytes(t) + COPY_BYTES * t.mips.len() as u64;
+            // paced, submissions the GPU copies in ≈0.8 ms; otherwise runs recorded while the GPU copies the last
+            if if paced { cost >= PACED_SUBMISSION } else { recorded >= run } {
+                submit(std::mem::replace(&mut recording, encoder()));
+                (recorded, run, cost) = (0, RUN, 0);
             }
         }
-        queue.submit([recording.finish()]);
+        submit(recording);
         return textures;
     }
     let textures: Vec<wgpu::Texture> = scene.textures.iter().map(|t| create_texture(device, t)).collect();
@@ -1078,9 +1121,9 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
             copy(&mut encoder, &staging, 0, t, texture);
         }
         let size = staging.size();
-        in_flight.push_back((queue.submit([encoder.finish()]), size));
+        in_flight.push_back((submit(encoder), size));
         held += size;
-        // the oldest chunks' staging is let go once the GPU has copied out of it
+        // the oldest chunks' staging is let go once the GPU has copied out of it (paced, it has: no wait)
         while held > STAGING
             && let Some((index, size)) = in_flight.pop_front()
         {

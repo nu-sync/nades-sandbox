@@ -91,6 +91,44 @@ impl Gpu {
     }
 }
 
+/// Waits until the GPU has run everything submitted so far, without holding wgpu's device lock ([`Submitted`]).
+pub fn wait_unlocked(device: &wgpu::Device, queue: &wgpu::Queue) {
+    Submitted::now(queue).wait(device);
+}
+
+/// The work submitted to the GPU until some moment, waited for without holding wgpu's device lock: for a thread that
+/// waits beside a window's frames (a map opened in the background).
+///
+/// A blocking `Device::poll` holds the device's resource lock (wgpu-core's snatch lock, its read side) for as long as
+/// it waits, and `Queue::present` takes its write side: while the other maps opened, the window's present waited for
+/// the map thread's waits, up to 16–20 ms a frame and 48–95 ms in all. [`Submitted::wait`] polls without blocking,
+/// which holds the lock an instant, and sleeps half a millisecond between polls. On macOS that sleep is 0.76 ms in the
+/// user-initiated class; a utility thread's is stretched by the timers' coalescing (4.5 ms, median, up to 57 under load).
+pub struct Submitted(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Submitted {
+    /// Everything submitted to `queue` so far (and the writes it holds, which this submits).
+    pub fn now(queue: &wgpu::Queue) -> Self {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        queue.on_submitted_work_done(move || flag.store(true, std::sync::atomic::Ordering::Release));
+        Self(done)
+    }
+
+    /// Whether the GPU has run it, as of the device's last poll (by any thread: a submit polls too).
+    pub fn done(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Waits until the GPU has run it.
+    pub fn wait(&self, device: &wgpu::Device) {
+        // a lost device fails the poll and runs no more callbacks
+        while !self.done() && device.poll(wgpu::PollType::Poll).is_ok() && !self.done() {
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+    }
+}
+
 /// A swap-chain image taken straight from the window's layer, for the first frame. wgpu's Metal surface refuses to
 /// hand one out until the window server reports the window visible (a guard against a stall when an occluded
 /// window's drawables run out, gfx-rs/wgpu#8309), which a new window is only ≈40 ms after AppKit made it. A fresh
