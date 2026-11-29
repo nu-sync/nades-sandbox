@@ -4,6 +4,7 @@
 *.pack
 # the colliders' trees kept beside the packs (<packs>/trees/)
 *.bvh
+*.bvh.partial.*
 *.glb
 *.vtex_c
 *.duckdb

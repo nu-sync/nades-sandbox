@@ -177,16 +177,26 @@ impl Collider {
     }
 
     /// The tree a tree file holds ([`Collider::write_to`]), its nodes and triangles left in `bytes` (a mapped file,
-    /// whose pages are read as the queries reach them): None unless the file is whole, of this [`TREE_VERSION`] and
-    /// byte order, and written under `key`. The nodes are not checked one by one: a file that passed these checks and
-    /// was changed since can only make a query panic on an index out of bounds.
+    /// whose nodes' pages are read here and its triangles' as the queries reach them): None unless the file is whole, of
+    /// this [`TREE_VERSION`] and byte order, written under `key`, and its nodes point only forward and inside it. A file
+    /// changed since in its boxes or corners is not caught: its answers would be wrong, not a panic.
     pub fn from_mapped(bytes: Arc<dyn AsRef<[u8]> + Send + Sync>, key: &Key) -> Option<Self> {
         let all: &[u8] = (*bytes).as_ref();
         let nodes = read_header(all, TRIANGLE_BYTES, key)?.0;
         let (nodes, triangles) = (HEADER..HEADER + nodes * size_of::<Node>(), HEADER + nodes * size_of::<Node>()..all.len());
         // the casts check each range's alignment and length once, here, so the queries' casts cannot fail
-        bytemuck::try_cast_slice::<u8, Node>(&all[nodes.clone()]).ok()?;
-        bytemuck::try_cast_slice::<u8, Triangle>(&all[triangles.clone()]).ok()?;
+        let tree = bytemuck::try_cast_slice::<u8, Node>(&all[nodes.clone()]).ok()?;
+        let items = bytemuck::try_cast_slice::<u8, Triangle>(&all[triangles.clone()]).ok()?.len();
+        // every child after its parent and inside the tree, every leaf's run inside the triangles: a file changed since
+        // it was written is refused (and rebuilt) rather than making a query panic or loop
+        let whole = tree.iter().enumerate().all(|(i, n)| match n.count {
+            0 => (n.first as usize) > i && (n.first as usize) + 1 < tree.len(),
+            count => (n.first as usize).checked_add(count as usize).is_some_and(|end| end <= items),
+        });
+        // an empty tree's one node is never read (the queries look at the triangles first)
+        if !whole && items > 0 {
+            return None;
+        }
         Some(Self { triangles: Store::Mapped(bytes.clone(), triangles), nodes: Store::Mapped(bytes, nodes) })
     }
 
@@ -772,8 +782,16 @@ mod tests {
         longer.extend([0; 36]);
         assert!(Collider::from_mapped(aligned(&longer), &key).is_none(), "longer");
         assert!(Collider::from_mapped(aligned(&bytes[..40]), &key).is_none(), "a header cut short");
-        let mut magic = bytes;
+        let mut magic = bytes.clone();
         magic[0] = b'X';
         assert!(Collider::from_mapped(aligned(&magic), &key).is_none(), "not a tree file");
+        // a node changed in place: a child outside the tree, a child before its parent, a leaf past the triangles
+        let at = |node: usize, field: usize| HEADER + node * 32 + 24 + 4 * field;
+        let leaf = (0..c.nodes.len()).find(|&n| c.nodes[n].count > 0).unwrap();
+        for (node, field, value, why) in [(0, 0, 0xFFFF_FFF0, "a child outside"), (0, 0, 0, "a child before its parent"), (leaf, 1, 1 << 30, "a leaf past the triangles")] {
+            let mut changed = bytes.clone();
+            changed[at(node, field)..at(node, field) + 4].copy_from_slice(&u32::to_ne_bytes(value));
+            assert!(Collider::from_mapped(aligned(&changed), &key).is_none(), "{why}");
+        }
     }
 }
