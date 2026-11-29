@@ -290,6 +290,17 @@ pub enum Frames {
     Nv12,
 }
 
+/// Standard output as a file, for a clip's frames: Rust's stdout is a LineWriter, which looks through every frame
+/// for a newline before it writes it (0.1 ms of the render thread a 1920×1080 NV12 frame, which never holds one). The
+/// same bytes go out either way, and nothing else writes stdout while a clip renders (its reports go to stderr).
+fn stdout_file() -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let owned = std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let owned = std::os::windows::io::AsHandle::as_handle(&std::io::stdout()).try_clone_to_owned()?;
+    Ok(owned.into())
+}
+
 /// The rows of a readback without their padding: `row` bytes each, of which the first `packed` are the picture's.
 fn unpadded(rows: &[u8], row: usize, packed: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(rows.len() / row * packed);
@@ -384,8 +395,7 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     let still_at = |frame: u32| stills.iter().any(|(at, _)| (*at).min(frames - 1) == frame);
     let mut times: [Vec<f64>; 6] = Default::default();
     let [camera_ms, record_ms, wait_ms, convert_ms, stills_ms, write_ms] = &mut times;
-    let stdout = std::io::stdout();
-    let mut stream = stdout.lock();
+    let mut stream = stdout_file().context("standard output")?;
     let view = request.view.unwrap_or(ViewName::Follow);
     // the frames drawn and waiting to be read, oldest first: number, readback, submission, whether it shows the crosshair
     let mut pending: std::collections::VecDeque<(u32, usize, wgpu::SubmissionIndex, bool)> = Default::default();
