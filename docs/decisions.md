@@ -1916,3 +1916,80 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
 - **Where a clip's time is now:** x264, 37 CPU-seconds a clip alone and 46 beside the renderer; the renderer's own
   work is 2.2 s of the 4.1 the frames take, and it waits on the encoder for the rest. In its process the largest CPU
   cost after the start is the five stills' PNGs (1.2 s on their own threads).
+
+## S53 · The bloom is one compute pass: a render pass each cost more than its pixels
+
+- **Decision (2026-11-28, after the user's "run the skill for 10 rounds to improve perf overall", the perf-hillclimb
+  skill's first run):** the bloom's fifteen steps (the threshold, three copies, eight blurs, three combines) are
+  dispatches of one compute pass, each writing its target as a storage texture (`post.rs`, `post.wgsl`); the exposure's
+  two passes and the present pass stay full-screen triangles. The arithmetic is the passes' own: a step samples where
+  the triangle's pixel centre was, `(id + 0.5) / size`.
+- **What was measured first** (the Anubis smoke, 1,276 frames at 1920×1080, the renderer alone with its frames to
+  `/dev/null`, passes skipped in turn by a scratch switch, three rounds): the whole clip 3.0 s; without the exposure and
+  bloom 2.1 s (record −0.33 s, the GPU's wait −0.55 s); without the map's bundle 2.0 s; with one sample of the smoke
+  2.75 s; without the skybox 2.9 s; without all of them 0.8 s. Seventeen passes on targets of 480×270 and smaller cost
+  0.7 ms a frame, 41 µs each: the pass, not its pixels.
+- **Evidence:** the renderer alone 2.93–3.10 → 2.12–2.29 s (5 of 5 alternated pairs). A scene's frame at 2880×1800,
+  finished on the GPU: 3.03 → 2.90 ms in flight and 3.17 → 3.03 ms with the smoke in view (5 of 5 each). The window's
+  steady frame 3.42–3.48 → 2.77–2.79 ms, offscreen 4.03–4.04 → 3.84–3.96 ms (`bench/startup.py`, two runs of each
+  build alternated). The map's GPU memory 1,600–1,604 → 1,569 MB.
+- **The same picture:** sixteen stills (smoke, molotov, flash and HE on Anubis and Mirage, just after the grenade goes
+  off and 3 s later, 1920×1080) decode to the same pixels as the build before; a clip's 1,276 NV12 frames hashed one by
+  one differ in one (frame 461), as two runs of one build do (S46).
+- **Through nades-mcp the call does not follow:** 4.16 → 4.12 s (7 pairs alternated, 6 faster, median −0.07 s,
+  `.runs/video-20261128-200446/`). Per-frame timings through the clip say why: for frames 0–383 (the aim) the encoder
+  waits on the renderer, at 2.0 ms a frame; from 384 on the renderer waits on the encoder, 0.07–0.23 s in every 128
+  frames. Each part alone is faster than the clip (x264 from the file 3.1 s, the renderer 2.2 s), and the limit changes
+  hands between them. The renderer's CPU went 9.2 → 5.8 s.
+- **The first frame pays a little:** its GPU wait 4.3 → 7.2–7.5 ms, presented 106.2 → 107.2 ms, on screen 143.5 →
+  144.9 ms (medians of 15 alternated launches; a run's own spread is 110–183 ms). Keeping the bloom's textures as
+  attachments too, so that wgpu clears a new one in a pass, did not change it; they are kept so.
+- **Tried in the same climb, not kept** (`.runs/hillclimb/log.md` has each):
+  - *The renderer at utility priority* (a `taskpolicy` wrapper): the call +0.21 s, 0 of 5 faster. What it showed: the
+    renderer is on the clip's critical path.
+  - *The frames written from their own thread, eight queued:* −0.08 s (4 of 5), then on the final build −0.09 s with 5
+    of 9 pairs faster and clips of 3.5–5.0 s: no result. The renderer-bound part of a clip comes first, so a queue has
+    nothing to bank.
+  - *Four frames in flight instead of two:* the renderer alone 2.86–3.19 against 2.92–3.01 s. The GPU does the work; it
+    is not waiting.
+  - *Culling by the pack's per-draw bounds:* estimated, not built. A map is 375–1,276 draws of 1.3–9.2 million
+    triangles merged by material across it; over 400 scattered cameras a median 51–82% of the triangles stay in view
+    (Anubis 82%, Cache 53%). It needs the packer to split draws by place first: a pack layout change.
+- **A caution for the next measurement:** seven clips one after another drifted 3.9 → 4.7 s on this laptop, and another
+  process held the GPU at 77–100% in bursts (a clip took 12.9 s under it). The benches here waited for the GPU to be
+  idle and the load under 3.5–4, and only alternated pairs were read.
+
+## S54 · A still's PNG at the encoder's fast setting
+
+- **Decision (2026-11-28):** `png_of` encodes at `png::Compression::Fast` (fdeflate) in place of the default. Every
+  still goes through it: `--render`, the window's captures, a video's stills.
+- **Why:** a still at 64×36 took 0.19 s and at 1920×1080 0.45 s: more than half of a still was its PNG.
+- **Evidence** (`--scene … --render`, four scenes, 5 alternated pairs each, every pair faster,
+  `.runs/hillclimb/stills-final.txt`, with S55 and S56 in the build): 1920×1080 0.37–0.51 → 0.13–0.19 s; 3840×2160
+  0.87–1.24 → 0.19–0.27 s. The PNG alone, before S55 and S56: 0.37–0.49 → 0.15–0.24 s and 0.89–1.24 → 0.20–0.29 s.
+- **The cost:** the file is 1–7% larger (2,246 → 2,399 KB at worst at 1920×1080, 11.7 → 12.0 MB at 3840×2160, under
+  the 16 MiB limit). The pixels are the same. `Fastest` was no faster and 8–23% larger.
+
+## S55 · A scene's colliders are built beside its map going to the GPU
+
+- **Decision (2026-11-28):** `offscreen::stage` starts the colliders' trees on their own thread before the device is
+  made and joins them before the throws are simulated, as S48 did for a clip's sight collider.
+- **Evidence** (7 alternated pairs against the build with S54): a still of Anubis's smoke at 1920×1080 233 → 194 ms,
+  its HE 185 → 145 ms, Mirage's molotov 130 → 124 ms (7 of 7 each); the files identical.
+- **A clip's start does not gain by it:** its staging 279 → 241 ms, but the wait for the sight tree 0 → 49 ms, 293 →
+  304 ms in all (3 pairs): that tree (3.59 million triangles) is the start's critical path. S56 is what shortened it.
+
+## S56 · The collider's tree is built from each triangle's box, in two passes a node
+
+- **Decision (2026-11-28):** `Collider::new` computes every triangle's own box once; a node's bounds and its bins' are
+  unions of those, found in one pass for the bounds (with the centroids') and one for all three axes' bins. Before, a
+  node read its triangles' corners five times (`crates/scene/src/collider.rs`).
+- **The same trees:** a digest of every node and of the triangles in leaf order, for the seven maps' sight and flight
+  colliders and Anubis's drawn mesh, is the same for all seventeen as the build before (zeros compared by value).
+- **Evidence** (alternated against the build with S55): a clip's setup 339 → 272 ms (5 of 5; 324–352 against
+  241–314). Against main (7 of 7 pairs each, `.runs/hillclimb/report-final.txt`): `--report` 101 → 87 ms for Anubis
+  with a smoke, 186 → 135 ms for Inferno, 94 → 70 ms for Cache, 16 → 13 ms for Mirage.
+- **Not kept: wide nodes scanned on every core.** Nodes of 65,536 triangles or more, their two passes in parallel: the
+  trees still the same, a clip's setup 247 → 237 ms with the ranges overlapping (5 of 7), Inferno's report 141 → 133 ms.
+  S51 found the same of its own version.
+
