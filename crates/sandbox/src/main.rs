@@ -484,10 +484,24 @@ fn map_read(gpu: &Gpu, buffers: &[&wgpu::Buffer]) -> Result<()> {
 /// A mapped frame's rows as packed 8-bit RGB (`order` picks the channels); unmaps it.
 fn rgb_of(buffer: &wgpu::Buffer, width: u32, order: [usize; 3]) -> Result<Vec<u8>> {
     let bytes = buffer.slice(..).get_mapped_range()?;
-    let rgb: Vec<u8> = bytes.chunks_exact(row_bytes(width) as usize).flat_map(|row| row[..width as usize * 4].chunks_exact(4).flat_map(|t| order.map(|k| t[k]))).collect();
+    let rgb = rgb_rows(&bytes, row_bytes(width) as usize, width as usize, order);
     drop(bytes);
     buffer.unmap();
     Ok(rgb)
+}
+
+/// Rows of `row` bytes, four a texel, their first `width` texels as packed 8-bit RGB (`order` picks the channels). A
+/// row a task, each into its place in one allocation: collecting a chain of iterators on one thread took 9.5 ms a
+/// 1920×1080 still and 45 ms at 4K, this about 1 and 3.
+fn rgb_rows(rows: &[u8], row: usize, width: usize, order: [usize; 3]) -> Vec<u8> {
+    use rayon::prelude::*;
+    let mut rgb = vec![0; width * 3 * (rows.len() / row)];
+    rgb.par_chunks_exact_mut(width * 3).zip(rows.par_chunks_exact(row)).for_each(|(out, line)| {
+        for (o, t) in out.chunks_exact_mut(3).zip(line[..width * 4].chunks_exact(4)) {
+            o.copy_from_slice(&order.map(|k| t[k]));
+        }
+    });
+    rgb
 }
 
 /// Packed 8-bit RGB as a PNG.
@@ -1319,6 +1333,38 @@ impl Laps {
 /// A row of BGRA8 texels padded for a texture-to-buffer copy.
 fn row_bytes(width: u32) -> u32 {
     (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+#[cfg(test)]
+mod rgb_tests {
+    /// `height` rows of `row` bytes of noise.
+    fn rows(height: usize, row: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..row * height)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_convert_as_the_iterators_did() {
+        for (width, height) in [(1, 1), (63, 5), (64, 3), (1920, 4), (1137, 7)] {
+            let row = (width as u32 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
+            let bytes = rows(height, row);
+            for order in [[0, 1, 2], [2, 1, 0]] {
+                let before: Vec<u8> = bytes.chunks_exact(row).flat_map(|r| r[..width * 4].chunks_exact(4).flat_map(|t| order.map(|k| t[k]))).collect();
+                assert_eq!(super::rgb_rows(&bytes, row, width, order), before, "{width}×{height}, {order:?}");
+            }
+            // packed RGBA: rows with no padding
+            let packed: Vec<u8> = bytes.chunks_exact(row).flat_map(|r| r[..width * 4].to_vec()).collect();
+            let before: Vec<u8> = packed.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+            assert_eq!(super::rgb_rows(&packed, width * 4, width, [0, 1, 2]), before);
+        }
+    }
 }
 
 #[cfg(test)]

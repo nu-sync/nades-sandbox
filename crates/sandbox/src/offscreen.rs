@@ -264,9 +264,9 @@ fn cpu_seconds() -> Option<f64> {
     None
 }
 
-/// Packed RGBA as packed RGB.
-fn rgb_of_rgba(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
+/// Packed RGBA, `width` texels a row, as packed RGB.
+fn rgb_of_rgba(rgba: &[u8], width: u32) -> Vec<u8> {
+    crate::rgb_rows(rgba, width as usize * 4, width as usize, [0, 1, 2])
 }
 
 /// How many frames the video loop keeps in flight, drawn and waiting for the CPU to read them: three or four were no
@@ -488,13 +488,13 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
                 let rgba = if nv12.is_some() { still_rgba.clone().context("a still's frame was not read")? } else { bytes.to_vec() };
                 let still = still.to_string();
                 writing_stills.push(std::thread::spawn(move || -> Result<()> {
-                    std::fs::write(&still, crate::png_of(&rgb_of_rgba(&rgba), width, height)?).with_context(|| format!("writing {still}"))
+                    std::fs::write(&still, crate::png_of(&rgb_of_rgba(&rgba, width), width, height)?).with_context(|| format!("writing {still}"))
                 }));
             }
             stills_ms.push(ms(stilling));
             let writing = Instant::now();
             if format == Frames::Png {
-                stream.write_all(&crate::png_of(&rgb_of_rgba(bytes), width, height)?)?;
+                stream.write_all(&crate::png_of(&rgb_of_rgba(bytes, width), width, height)?)?;
             } else {
                 stream.write_all(bytes)?;
             }
