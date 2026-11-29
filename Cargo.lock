@@ -1827,6 +1827,7 @@ name = "nades-pack"
 version = "0.1.0"
 dependencies = [
  "memmap2",
+ "nades-config",
  "postcard",
  "serde",
  "thiserror 2.0.21",

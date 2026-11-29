@@ -11,3 +11,7 @@ memmap2.workspace = true
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# the ignored check against the local effects pack finds the packs folder as the app does
+nades-config.workspace = true
