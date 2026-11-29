@@ -161,6 +161,9 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     let active = sim::active(&s.placed, shot.time);
     crate::write_frame(&s.gpu, &s.map, &s.targets, shot.size, shot.out)?;
     eprintln!("{}: {} at {:.2} s, {} throws, showing {}", shot.out.display(), scene.map, shot.time, s.placed.len(), if active.is_empty() { "no effect".into() } else { active.join(", ") });
+    // the file is written and the process ends when this returns (main): tearing the device, the map and the
+    // colliders down took 10 ms more of every still
+    std::mem::forget(s);
     Ok(())
 }
 
@@ -522,5 +525,7 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     let mut event = serde_json::to_value(&timings)?;
     event["event"] = "video_timings".into();
     eprintln!("{event}");
+    // the frames are out, the stills written, and the process ends when this returns (main): the GPU is not torn down
+    std::mem::forget((s, output, nv12, readbacks, still_readbacks));
     Ok(())
 }

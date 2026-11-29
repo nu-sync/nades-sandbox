@@ -365,6 +365,8 @@ fn render_offscreen(args: &Args, out: &Path) -> Result<()> {
     write_png(&gpu, &buffer, width, height, out, [0, 1, 2])?;
     clock::mark("render:written");
     println!("{}", clock::json());
+    // the file is written and the process ends when this returns (main): the GPU is not torn down (5 ms)
+    std::mem::forget((gpu, map, targets, output, buffer));
     Ok(())
 }
 
