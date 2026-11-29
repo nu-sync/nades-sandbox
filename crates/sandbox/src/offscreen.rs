@@ -73,8 +73,8 @@ pub fn simulate(path: &Path) -> Result<()> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let scene = Scene::parse(&text).map_err(|e| anyhow!("{}: {}", path.display(), e.message))?;
     let colliders = crate::assets::colliders(&scene.map).map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
-    // the smoke's light is drawing's business: straight up will do for the report
-    let built: Vec<_> = scene.throws.par_iter().map(|t| sim::simulate(t, colliders.as_ref(), glam::DVec3::Z)).collect();
+    // the smoke's light and the result shot are drawing's business: the report reads the flight and the stage
+    let built: Vec<_> = scene.throws.par_iter().map(|t| sim::simulate_report(t, colliders.as_ref())).collect();
     for (k, (b, t)) in built.iter().zip(&scene.throws).enumerate() {
         println!("{}", report(k, b, t.start));
     }

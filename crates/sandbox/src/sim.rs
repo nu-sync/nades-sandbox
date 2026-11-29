@@ -159,6 +159,19 @@ impl Built {
 /// fire): the flight against the grenade's, the smoke, the fire and the cameras against line of sight; its smoke lit
 /// from `toward_sun`.
 pub fn simulate(t: &SceneThrow, colliders: Option<&Colliders>, toward_sun: DVec3) -> Built {
+    simulate_as(t, colliders, Some(toward_sun))
+}
+
+/// [`simulate`] for a report of what the throw did (`--report`, the MCP's throws_simulate), which reads its flight and
+/// stage alone: the smoke's lit volume and the result shot looked for through the collider are drawing's business and
+/// are not made (1.8–2.8 ms a smoke, 0.1–0.4 ms any other throw). `volume` is None and `result` the stage's overview
+/// from the thrower's side.
+pub fn simulate_report(t: &SceneThrow, colliders: Option<&Colliders>) -> Built {
+    simulate_as(t, colliders, None)
+}
+
+/// [`simulate`], or with no `toward_sun` [`simulate_report`].
+fn simulate_as(t: &SceneThrow, colliders: Option<&Colliders>, toward_sun: Option<DVec3>) -> Built {
     use std::hash::{Hash, Hasher};
     let started = Instant::now();
     let throw = physics_throw(t);
@@ -176,11 +189,12 @@ pub fn simulate(t: &SceneThrow, colliders: Option<&Colliders>, toward_sun: DVec3
         _ => Vec::new(),
     };
     let stage = build_stage(Simulated { grenade: drawn(t.grenade), thrower: thrower_eye(t), flight: path.points.clone(), release: release.t, detonation: (det.t, det.pos), cloud, flames });
-    let volume = stage.cloud.as_ref().map(|cloud| {
-        let light = collider.map(|c| voxel_light(cloud, toward_sun, c));
-        smoke_volume(cloud, light.as_ref())
+    let volume = toward_sun.and_then(|sun| {
+        let cloud = stage.cloud.as_ref()?;
+        let light = collider.map(|c| voxel_light(cloud, sun, c));
+        Some(smoke_volume(cloud, light.as_ref()))
     });
-    let result = stage.result_camera(collider);
+    let result = stage.result_camera(collider.filter(|_| toward_sun.is_some()));
     let mut hasher = std::hash::DefaultHasher::new();
     key(t).hash(&mut hasher);
     Built { throw: t.clone(), path, stage, volume, result, id: hasher.finish(), ms: started.elapsed().as_secs_f64() * 1e3 }
@@ -379,6 +393,26 @@ mod tests {
         assert!(active(&placed, 0.5).is_empty(), "nothing before it is thrown");
         assert!(end(&placed) > 2.0 + det);
         assert!(!smoking(&placed, 3.0));
+    }
+
+    #[test]
+    fn a_report_s_simulation_reports_what_a_drawn_one_does() {
+        // a floor and a wall beside it, as both colliders
+        let room = || {
+            let quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| [[a, b, c], [a, c, d]];
+            let mut triangles = quad([-3000.0, -3000.0, 0.0], [3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0], [-3000.0, 3000.0, 0.0]).to_vec();
+            triangles.extend(quad([600.0, -800.0, 0.0], [600.0, 800.0, 0.0], [600.0, 800.0, 300.0], [600.0, -800.0, 300.0]));
+            Collider::new(triangles)
+        };
+        let colliders = Colliders { sight: room(), flight: room() };
+        // what it did, but how long working it out took
+        let report = |b: &Built| nades_control::scene::ThrowReport { ms: 0.0, ..b.report(0, 1.5) };
+        for grenade in [Grenade::Smoke, Grenade::Flash, Grenade::He, Grenade::Molotov, Grenade::Incendiary, Grenade::Decoy] {
+            let t = SceneThrow::new(grenade, [0.0, 0.0, 0.0], 10.0, 0.0);
+            let (drawn, reported) = (simulate(&t, Some(&colliders), DVec3::Z), simulate_report(&t, Some(&colliders)));
+            assert_eq!(report(&drawn), report(&reported), "{grenade:?}");
+            assert!(reported.volume.is_none() && drawn.volume.is_some() == (grenade == Grenade::Smoke), "{grenade:?}");
+        }
     }
 
     #[test]
