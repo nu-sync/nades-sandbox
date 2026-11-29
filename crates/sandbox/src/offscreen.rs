@@ -14,7 +14,7 @@ use nades_render::{Gpu, View as Eye};
 use rayon::prelude::*;
 
 use crate::sim::{self, Placed};
-use crate::{app, resident, views};
+use crate::{resident, views};
 
 /// A scene's map on the GPU with the game's effects, and its throws simulated.
 pub struct Staged {
@@ -29,13 +29,23 @@ pub struct Staged {
 
 /// Puts `scene`'s map on the GPU for frames of `size`, and simulates its throws against the map's collider.
 pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usize>>) -> Result<Staged> {
-    // the colliders' trees are most of a start: built beside the map going to the GPU, as a clip's sight collider is
-    // (S48), not after it (S55)
-    let colliders = {
-        let map = scene.map.clone();
-        std::thread::spawn(move || crate::assets::colliders(&map))
+    // the colliders' trees and the throws' simulation against them are most of a start: both on one thread beside the
+    // map going to the GPU, as a clip's sight collider is (S48), not after it (S55). The smoke is lit from the pack's
+    // sun, which is the one the map's composite keeps (`app::toward_sun` reads it from there), sent once the pack is open
+    let (sun, lit) = std::sync::mpsc::channel::<glam::DVec3>();
+    let simulated = {
+        let (map, throws) = (scene.map.clone(), scene.throws.clone());
+        std::thread::spawn(move || {
+            let colliders = crate::assets::colliders(&map).map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
+            // no sun: the pack did not open, and the staging has failed already
+            let built: Vec<sim::Built> = lit.recv().map(|sun| throws.par_iter().map(|t| sim::simulate(t, colliders.as_ref(), sun)).collect()).unwrap_or_default();
+            (colliders, built)
+        })
     };
+    // the effects pack's read too (27-35 ms of decoding): their uploads stay here
+    let effects = std::thread::spawn(crate::assets::effects);
     let (pack, data) = resident::open_cached(&crate::pack_path(Some(&scene.map)))?;
+    let _ = sun.send(nades_render::smoke::SmokeLight::of(data.sun.as_ref()).toward_sun.as_dvec3());
     let gpu = Gpu::new(nades_render::instance(), None)?;
     if !gpu.capabilities.bindless {
         bail!("{} has no texture binding arrays, which the renderer draws every material through", gpu.name());
@@ -46,14 +56,13 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
     let mut map = Map::new(&gpu.device, &gpu.queue, pack, &data, crate::OFFSCREEN_FORMAT, &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
     map.ready_clouds(&gpu.device, &targets);
-    let (noise, _, books) = crate::assets::effects();
+    let (noise, _, books) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?;
     map.composite.set_noise(&gpu.device, &nades_render::smoke::noise_texture(&gpu.device, &gpu.queue, &noise));
     if let Some(books) = books {
         map.throw.set_flipbooks(&gpu.device, &books.upload(&gpu.device, &gpu.queue));
     }
-    let colliders = colliders.join().map_err(|_| anyhow!("the colliders' thread panicked"))?.map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
-    let sun = app::toward_sun(&map);
-    let placed: Vec<Placed> = scene.throws.par_iter().map(|t| (Arc::new(sim::simulate(t, colliders.as_ref(), sun)), t.start)).collect();
+    let (colliders, built) = simulated.join().map_err(|_| anyhow!("the colliders' thread panicked"))?;
+    let placed: Vec<Placed> = built.into_iter().zip(&scene.throws).map(|(b, t)| (Arc::new(b), t.start)).collect();
     let collider = colliders.map(|c| c.sight);
     if let Some(strong) = arcs {
         let arcs: Vec<_> = placed.iter().enumerate().map(|(k, (b, _))| b.arc(strong == Some(k))).collect();
@@ -538,4 +547,31 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     // the frames are out, the stills written, and the process ends when this returns (main): the GPU is not torn down
     std::mem::forget((s, output, nv12, readbacks, still_readbacks));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nades_control::scene::{Grenade, Movement, SceneThrow};
+
+    /// The throws simulated beside the staging, lit from the pack's sun, are the ones simulated after it against the
+    /// map's own (as they were before): every grenade kind's flight, stage, lit volume and result shot.
+    #[test]
+    #[ignore = "needs the packs built and a GPU"]
+    fn throws_simulated_beside_the_staging_are_the_ones_simulated_after_it() {
+        for (map, feet, pitch, yaw) in [("de_anubis", [837.97, -763.97, -11.97], -13.82, 151.83), ("de_mirage", [1296.0, 32.0, -167.97], -28.89, -166.0)] {
+            let mut scene = Scene::new(map);
+            scene.throws = [Grenade::Smoke, Grenade::Molotov, Grenade::Flash, Grenade::He].into_iter().map(|g| SceneThrow { movement: Movement::Jumpthrow, ..SceneThrow::new(g, feet, pitch, yaw) }).collect();
+            let s = stage(&scene, (64, 36), None).unwrap();
+            let colliders = crate::assets::colliders(map).ok();
+            assert!(colliders.is_some(), "{map} has no colliders");
+            let sun = crate::app::toward_sun(&s.map);
+            let of = |b: &sim::Built| format!("{:?}", (&b.path, &b.stage, &b.volume, &b.result, b.id));
+            for ((b, start), t) in s.placed.iter().zip(&scene.throws) {
+                assert_eq!(*start, t.start);
+                assert_eq!(of(b), of(&sim::simulate(t, colliders.as_ref(), sun)), "{map}'s {:?}", t.grenade);
+            }
+            assert!(s.placed.iter().any(|(b, _)| b.volume.is_some()), "{map}: no smoke to compare");
+        }
+    }
 }
