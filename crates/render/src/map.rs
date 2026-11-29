@@ -12,13 +12,14 @@
 //!   shown throw's flight ([`crate::throw`]); the map's effects and the throw's fire; the composite, which adds the
 //!   smoke ([`crate::smoke`]); then exposure, bloom and the present pass ([`crate::post`]).
 
-use std::collections::HashMap;
+use std::borrow::{Borrow, Cow};
+use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU32, NonZeroU64};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use nades_pack::Pack;
-use nades_pack::scene::{AlphaMode, CubemapFog, Draw, GradientFog, IndexFormat, Lightmaps, Material, Scene, Semantic, Shading, Texture, TextureFormat};
+use nades_pack::scene::{AlphaMode, Chunk, CubemapFog, Draw, GradientFog, IndexFormat, Lightmaps, Material, Scene, Semantic, Shading, Texture, TextureFormat};
 use wgpu::util::DeviceExt as _;
 
 use crate::post::{self, HDR_FORMAT};
@@ -363,11 +364,12 @@ impl Map {
         keys.sort_by_key(|k| (k.stage, k.double_sided));
         keys.dedup();
 
-        let kinds = kinds(&scene.textures);
+        let uploads = uploads(scene);
+        let kinds = kinds(&uploads);
 
-        let (shader, layout, effects_layout, kinds) = (&shader, &layout, &effects_layout, &kinds);
+        let (shader, layout, effects_layout, uploads, kinds) = (&shader, &layout, &effects_layout, &uploads, &kinds);
         let (pipelines, sky_pipeline, post, textures, firsts, geometry, composite, mut throw) = std::thread::scope(|s| {
-            let copies = compare_textures(s, pack.textures(), scene, kinds);
+            let copies = compare_textures(s, pack.textures(), &scene.chunks, uploads, kinds);
             // each pipeline on its own thread, while this one sets up the buffers and textures
             let pipelines: Vec<_> = keys.iter().map(|&k| s.spawn(move || (k, pipeline(device, if matches!(k.stage, Stage::Effects | Stage::EffectsAdditive) { effects_layout } else { layout }, shader, k)))).collect();
             let sky = s.spawn(move || sky_pipeline(device, layout, shader));
@@ -377,7 +379,7 @@ impl Map {
             let geometry = buffer_over(device, "geometry", pack.geometry(), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
             mark("map:buffers");
             // one GPU texture for each set of byte-identical ones, each made once the comparisons say whether it is a copy
-            let (textures, firsts) = upload_textures(device, queue, pack, scene, kinds, &copies, paced);
+            let (textures, firsts) = upload_textures(device, queue, pack, &scene.chunks, uploads, kinds, &copies, paced);
             mark("map:copies");
             let pipelines: HashMap<Key, wgpu::RenderPipeline> = pipelines.into_iter().map(|p| p.join().expect("a pipeline thread")).collect();
             let sky = sky.join().expect("the sky's pipeline thread");
@@ -388,7 +390,7 @@ impl Map {
             (pipelines, sky, post, textures, firsts, geometry, composite, throw)
         });
 
-        let gpu_bytes = geometry.size() + scene.textures.iter().zip(&textures).enumerate().filter(|&(i, _)| firsts[i] == i).map(|(_, (t, texture))| allocated_bytes(texture).unwrap_or_else(|| texture_bytes(t))).sum::<u64>();
+        let gpu_bytes = geometry.size() + uploads.iter().zip(&textures).enumerate().filter(|&(i, _)| firsts[i] == i).map(|(_, (t, texture))| allocated_bytes(texture).unwrap_or_else(|| texture_bytes(t))).sum::<u64>();
         let white = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor { label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] },
@@ -1055,12 +1057,32 @@ const FIRST_RUN: u64 = 32 << 20;
 #[cfg(target_os = "macos")]
 const RUN: u64 = 192 << 20;
 
+/// The scene's textures as they go to the GPU: the lightmaps' baked shadows (the map's and the 3D skybox's) with their
+/// first mip only. map.wgsl samples them at level 0 only (`shadow_bicubic` and the single tap beside it, on the clamp
+/// sampler), so the 4096² second level of an 8192² texture is never read: 11–22 MB a texture as Metal allocates it,
+/// 146 MB across the seven pool maps. A texture that is also anything else (a material's, the sky, a probe atlas,
+/// another lightmap) keeps its mips; a shader change that samples the shadows with gradients needs them back.
+fn uploads(scene: &Scene) -> Vec<Cow<'_, Texture>> {
+    let lightmaps = || [scene.lightmaps, scene.skybox.as_ref().and_then(|k| k.lightmaps)].into_iter().flatten();
+    let shadows: HashSet<u32> = lightmaps().filter_map(|l| l.shadows).collect();
+    let others: HashSet<u32> = scene
+        .materials
+        .iter()
+        .flat_map(Material::textures)
+        .chain(scene.sky.map(|s| s.texture))
+        .chain(scene.probes.iter().flat_map(|p| [Some(p.irradiance), p.shadows]).flatten())
+        .chain(lightmaps().flat_map(|l| [Some(l.irradiance), l.directional]).flatten())
+        .collect();
+    let level0 = |i: usize| shadows.contains(&(i as u32)) && !others.contains(&(i as u32));
+    scene.textures.iter().enumerate().map(|(i, t)| if level0(i) && t.mips.len() > 1 { Cow::Owned(Texture { mips: t.mips[..1].to_vec(), ..t.clone() }) } else { Cow::Borrowed(t) }).collect()
+}
+
 /// For each texture, the first with its description: format, sRGB, size, layers and mip layout. Only textures of one
 /// description can be copies of each other ([`compare_textures`]).
-fn kinds(textures: &[Texture]) -> Vec<usize> {
+fn kinds(textures: &[impl Borrow<Texture>]) -> Vec<usize> {
     type Kind = (TextureFormat, bool, u32, u32, u32, bool, Vec<(u32, u32, u32, u32, u32)>);
     let mut firsts: HashMap<Kind, usize> = HashMap::new();
-    textures.iter().enumerate().map(|(i, t)| *firsts.entry((t.format, t.srgb, t.width, t.height, t.layers, t.volume, t.mips.iter().map(|m| (m.width, m.height, m.bytes_per_row, m.rows, m.layers)).collect())).or_insert(i)).collect()
+    textures.iter().enumerate().map(|(i, t)| (i, t.borrow())).map(|(i, t)| *firsts.entry((t.format, t.srgb, t.width, t.height, t.layers, t.volume, t.mips.iter().map(|m| (m.width, m.height, m.bytes_per_row, m.rows, m.layers)).collect())).or_insert(i)).collect()
 }
 
 /// Compares, on threads of `s`, each texture that has an earlier one of its description ([`kinds`]) with those, and
@@ -1072,10 +1094,10 @@ fn kinds(textures: &[Texture]) -> Vec<usize> {
 /// A texture is compared only with earlier ones of its description, its smallest mips first, so two that differ part
 /// within a few bytes. What costs is reading both of each copy's bytes out of the mapping (Cache: 220 MB, mostly page
 /// faults), which the threads share while the GPU textures are made in order.
-fn compare_textures<'scope, 'env>(s: &'scope std::thread::Scope<'scope, 'env>, section: &'env [u8], scene: &'env Scene, kinds: &'env [usize]) -> std::sync::mpsc::Receiver<(usize, usize)> {
+fn compare_textures<'scope, 'env, T: Borrow<Texture> + Sync>(s: &'scope std::thread::Scope<'scope, 'env>, section: &'env [u8], chunks: &'env [Chunk], textures: &'env [T], kinds: &'env [usize]) -> std::sync::mpsc::Receiver<(usize, usize)> {
     let bytes = move |i: usize| {
-        let t = &scene.textures[i];
-        let base = scene.chunks[t.chunk as usize].offset;
+        let t: &Texture = textures[i].borrow();
+        let base = chunks[t.chunk as usize].offset;
         t.mips.iter().rev().map(move |m| &section[(base + m.offset) as usize..(base + m.offset + m.len()) as usize])
     };
     // the earliest equal one is its own first: bytes equal to the same bytes are equal
@@ -1110,7 +1132,7 @@ fn first_of(firsts: &mut [Option<usize>], copies: &std::sync::mpsc::Receiver<(us
     }
 }
 
-/// Creates every texture of `scene` ([`create_texture`], in the scene's order) but the copies of earlier ones (their
+/// Creates every texture of `uploads` ([`create_texture`], in order) but the copies of earlier ones (their
 /// GPU texture is the earlier one's, [`compare_textures`]) and copies its mips from the pack's Textures section into
 /// it. Answers the textures and each one's first.
 ///
@@ -1123,7 +1145,7 @@ fn first_of(firsts: &mut [Option<usize>], copies: &std::sync::mpsc::Receiver<(us
 ///   flight, so an upload never holds a copy of a whole map's textures.
 /// - `paced` ([`Map::new_paced`]): submissions of [`PACED_SUBMISSION`] (Metal) or a chunk (elsewhere), at most
 ///   [`PACED_AHEAD`] of them on the GPU, the older ones waited for without holding wgpu's device lock.
-fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, kinds: &[usize], copies: &std::sync::mpsc::Receiver<(usize, usize)>, paced: bool) -> (Vec<wgpu::Texture>, Vec<usize>) {
+fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, chunks: &[Chunk], uploads: &[Cow<'_, Texture>], kinds: &[usize], copies: &std::sync::mpsc::Receiver<(usize, usize)>, paced: bool) -> (Vec<wgpu::Texture>, Vec<usize>) {
     let mut firsts: Vec<Option<usize>> = kinds.iter().enumerate().map(|(i, &kind)| (kind == i).then_some(i)).collect();
     let done = |firsts: Vec<Option<usize>>| firsts.into_iter().map(|f| f.expect("every texture compared")).collect();
     let copy = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, base: u64, t: &Texture, texture: &wgpu::Texture| {
@@ -1155,16 +1177,16 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
     #[cfg(target_os = "macos")]
     if let Some(texels) = metal::no_copy(device, "textures", pack.textures(), wgpu::BufferUsages::COPY_SRC) {
         let encoder = || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
-        let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(scene.textures.len());
+        let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(uploads.len());
         let (mut recording, mut recorded, mut run, mut cost) = (encoder(), 0, FIRST_RUN, 0);
-        for (i, t) in scene.textures.iter().enumerate() {
+        for (i, t) in uploads.iter().enumerate() {
             let first = first_of(&mut firsts, copies, i);
             if first != i {
                 textures.push(textures[first].clone());
                 continue;
             }
             let texture = create_texture(device, t);
-            copy(&mut recording, &texels, scene.chunks[t.chunk as usize].offset, t, &texture);
+            copy(&mut recording, &texels, chunks[t.chunk as usize].offset, t, &texture);
             textures.push(texture);
             recorded += texture_bytes(t);
             cost += texture_bytes(t) + COPY_BYTES * t.mips.len() as u64;
@@ -1177,17 +1199,17 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
         submit(recording);
         return (textures, done(firsts));
     }
-    let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(scene.textures.len());
-    for (i, t) in scene.textures.iter().enumerate() {
+    let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(uploads.len());
+    for (i, t) in uploads.iter().enumerate() {
         let first = first_of(&mut firsts, copies, i);
         textures.push(if first == i { create_texture(device, t) } else { textures[first].clone() });
     }
     let firsts: Vec<usize> = done(firsts);
-    let own = || scene.textures.iter().zip(&textures).enumerate().filter(|&(i, _)| firsts[i] == i).map(|(_, pair)| pair);
+    let own = || uploads.iter().zip(&textures).enumerate().filter(|&(i, _)| firsts[i] == i).map(|(_, pair)| pair);
     let section = pack.textures();
     let mut in_flight: std::collections::VecDeque<(wgpu::SubmissionIndex, u64)> = Default::default();
     let mut held = 0;
-    for (k, chunk) in scene.chunks.iter().enumerate() {
+    for (k, chunk) in chunks.iter().enumerate() {
         // a chunk of copies only is not staged
         let mut own = own().filter(|(t, _)| t.chunk as usize == k).peekable();
         if own.peek().is_none() {
@@ -1385,11 +1407,36 @@ mod tests {
         assert_eq!(kinds, [0, 0, 0, 3, 4, 0]);
         let mut firsts: Vec<usize> = (0..kinds.len()).collect();
         std::thread::scope(|s| {
-            for (i, first) in compare_textures(s, &section, &scene, &kinds) {
+            for (i, first) in compare_textures(s, &section, &scene.chunks, &scene.textures, &kinds) {
                 firsts[i] = first;
             }
         });
         assert_eq!(firsts, [0, 1, 2, 3, 4, 1]);
+    }
+
+    /// The lightmaps' baked shadows go to the GPU with level 0 only, the map's and the 3D skybox's, unless something that
+    /// samples with mips uses the same texture.
+    #[test]
+    fn only_the_baked_shadows_lose_their_mips() {
+        use nades_pack::scene::{Mip, Skybox, TextureSource};
+        let mip = |size: u32| Mip { width: size, height: size, offset: 0, bytes_per_row: 256, rows: size / 4, layers: 1 };
+        let texture = || Texture { name: String::new(), format: TextureFormat::Bc4, srgb: false, semantic: Semantic::Shadows, width: 16, height: 16, layers: 1, volume: false, chunk: 0, mips: vec![mip(16), mip(8), mip(4)], source: TextureSource::ExportImage { image: 0 } };
+        let lightmaps = |irradiance, shadows| Some(Lightmaps { irradiance, directional: None, shadows: Some(shadows), sun_channel: Some(0) });
+        let wall = Material { name: "wall".into(), shader: String::new(), shading: Shading::Generic, base_color: Some(3), base_color_factor: [1.0; 4], normal: None, occlusion: None, alpha: AlphaMode::Opaque, double_sided: false };
+        // 0 the map's irradiance, 1 its shadows, 2 the skybox's shadows, 3 the skybox's irradiance and a wall's colour
+        let scene = Scene {
+            textures: vec![texture(), texture(), texture(), texture()],
+            materials: vec![wall],
+            lightmaps: lightmaps(0, 1),
+            skybox: Some(Skybox { draws: Vec::new(), lightmaps: lightmaps(3, 2), scale: 16.0, origin: [0.0; 3], reference: [0.0; 3], gradient_fog: None }),
+            ..Default::default()
+        };
+        let mips = |scene: &Scene| uploads(scene).iter().map(|t| t.mips.len()).collect::<Vec<_>>();
+        assert_eq!(mips(&scene), [3, 1, 1, 3]);
+        // a shadow texture a material also samples keeps its mips
+        let mut shared = scene.clone();
+        shared.skybox.as_mut().unwrap().lightmaps = lightmaps(0, 3);
+        assert_eq!(mips(&shared), [3, 1, 3, 3]);
     }
 
     #[test]
