@@ -363,8 +363,11 @@ impl Map {
         keys.sort_by_key(|k| (k.stage, k.double_sided));
         keys.dedup();
 
-        let (shader, layout, effects_layout) = (&shader, &layout, &effects_layout);
-        let (pipelines, sky_pipeline, post, textures, geometry, composite, mut throw) = std::thread::scope(|s| {
+        let kinds = kinds(&scene.textures);
+
+        let (shader, layout, effects_layout, kinds) = (&shader, &layout, &effects_layout, &kinds);
+        let (pipelines, sky_pipeline, post, textures, firsts, geometry, composite, mut throw) = std::thread::scope(|s| {
+            let copies = compare_textures(s, pack.textures(), scene, kinds);
             // each pipeline on its own thread, while this one sets up the buffers and textures
             let pipelines: Vec<_> = keys.iter().map(|&k| s.spawn(move || (k, pipeline(device, if matches!(k.stage, Stage::Effects | Stage::EffectsAdditive) { effects_layout } else { layout }, shader, k)))).collect();
             let sky = s.spawn(move || sky_pipeline(device, layout, shader));
@@ -373,7 +376,8 @@ impl Map {
             let throw = s.spawn(move || ThrowLayer::new(device, queue));
             let geometry = buffer_over(device, "geometry", pack.geometry(), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
             mark("map:buffers");
-            let textures = upload_textures(device, queue, pack, scene, paced);
+            // one GPU texture for each set of byte-identical ones, each made once the comparisons say whether it is a copy
+            let (textures, firsts) = upload_textures(device, queue, pack, scene, kinds, &copies, paced);
             mark("map:copies");
             let pipelines: HashMap<Key, wgpu::RenderPipeline> = pipelines.into_iter().map(|p| p.join().expect("a pipeline thread")).collect();
             let sky = sky.join().expect("the sky's pipeline thread");
@@ -381,10 +385,10 @@ impl Map {
             let composite = composite.join().expect("the composite's thread");
             let throw = throw.join().expect("the throw's thread");
             mark("map:pipelines");
-            (pipelines, sky, post, textures, geometry, composite, throw)
+            (pipelines, sky, post, textures, firsts, geometry, composite, throw)
         });
 
-        let gpu_bytes = geometry.size() + scene.textures.iter().zip(&textures).map(|(t, texture)| allocated_bytes(texture).unwrap_or_else(|| texture_bytes(t))).sum::<u64>();
+        let gpu_bytes = geometry.size() + scene.textures.iter().zip(&textures).enumerate().filter(|&(i, _)| firsts[i] == i).map(|(_, (t, texture))| allocated_bytes(texture).unwrap_or_else(|| texture_bytes(t))).sum::<u64>();
         let white = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor { label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] },
@@ -1051,8 +1055,64 @@ const FIRST_RUN: u64 = 32 << 20;
 #[cfg(target_os = "macos")]
 const RUN: u64 = 192 << 20;
 
-/// Creates every texture of `scene` ([`create_texture`], in the scene's order) and copies its mips from the pack's
-/// Textures section into it.
+/// For each texture, the first with its description: format, sRGB, size, layers and mip layout. Only textures of one
+/// description can be copies of each other ([`compare_textures`]).
+fn kinds(textures: &[Texture]) -> Vec<usize> {
+    type Kind = (TextureFormat, bool, u32, u32, u32, bool, Vec<(u32, u32, u32, u32, u32)>);
+    let mut firsts: HashMap<Kind, usize> = HashMap::new();
+    textures.iter().enumerate().map(|(i, t)| *firsts.entry((t.format, t.srgb, t.width, t.height, t.layers, t.volume, t.mips.iter().map(|m| (m.width, m.height, m.bytes_per_row, m.rows, m.layers)).collect())).or_insert(i)).collect()
+}
+
+/// Compares, on threads of `s`, each texture that has an earlier one of its description ([`kinds`]) with those, and
+/// sends what they find as they find it, in each thread's order: (the texture, the first with its description and its
+/// bytes), whose GPU texture both use. The packer plans a game file once for each name its materials give it (its path,
+/// the export's image name, `.vtex` or `.vtex_c`), so a pack holds some of its textures two or three times (Cache 140
+/// copies, 110 MB as Metal allocates them; 263 MB across the seven pool maps).
+///
+/// A texture is compared only with earlier ones of its description, its smallest mips first, so two that differ part
+/// within a few bytes. What costs is reading both of each copy's bytes out of the mapping (Cache: 220 MB, mostly page
+/// faults), which the threads share while the GPU textures are made in order.
+fn compare_textures<'scope, 'env>(s: &'scope std::thread::Scope<'scope, 'env>, section: &'env [u8], scene: &'env Scene, kinds: &'env [usize]) -> std::sync::mpsc::Receiver<(usize, usize)> {
+    let bytes = move |i: usize| {
+        let t = &scene.textures[i];
+        let base = scene.chunks[t.chunk as usize].offset;
+        t.mips.iter().rev().map(move |m| &section[(base + m.offset) as usize..(base + m.offset + m.len()) as usize])
+    };
+    // the earliest equal one is its own first: bytes equal to the same bytes are equal
+    let first = move |i: usize| (kinds[i]..i).filter(|&j| kinds[j] == kinds[i]).find(|&j| bytes(j).eq(bytes(i))).unwrap_or(i);
+    let later = move || (0..kinds.len()).filter(move |&i| kinds[i] != i);
+    let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(COMPARE_THREADS).min(later().count()).max(1);
+    let (found, copies) = std::sync::mpsc::channel();
+    for k in 0..threads {
+        let found = found.clone();
+        s.spawn(move || {
+            for i in later().skip(k).step_by(threads) {
+                // the receiver stops listening only when Map::new is unwinding
+                let _ = found.send((i, first(i)));
+            }
+        });
+    }
+    copies
+}
+
+/// Threads at most that compare a map's textures ([`compare_textures`]).
+const COMPARE_THREADS: usize = 6;
+
+/// Texture `i`'s first ([`compare_textures`]): itself unless it is a copy of an earlier one, waiting for the comparisons
+/// to say.
+fn first_of(firsts: &mut [Option<usize>], copies: &std::sync::mpsc::Receiver<(usize, usize)>, i: usize) -> usize {
+    loop {
+        if let Some(first) = firsts[i] {
+            return first;
+        }
+        let (j, first) = copies.recv().expect("the textures' comparisons");
+        firsts[j] = Some(first);
+    }
+}
+
+/// Creates every texture of `scene` ([`create_texture`], in the scene's order) but the copies of earlier ones (their
+/// GPU texture is the earlier one's, [`compare_textures`]) and copies its mips from the pack's Textures section into
+/// it. Answers the textures and each one's first.
 ///
 /// - On Metal the GPU reads the mapping itself: one buffer over the whole section. The pack's pages are the staging,
 ///   and macOS charges them to the file's cache, not to the process (S20). The textures are created and their copies
@@ -1063,7 +1123,9 @@ const RUN: u64 = 192 << 20;
 ///   flight, so an upload never holds a copy of a whole map's textures.
 /// - `paced` ([`Map::new_paced`]): submissions of [`PACED_SUBMISSION`] (Metal) or a chunk (elsewhere), at most
 ///   [`PACED_AHEAD`] of them on the GPU, the older ones waited for without holding wgpu's device lock.
-fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, paced: bool) -> Vec<wgpu::Texture> {
+fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, kinds: &[usize], copies: &std::sync::mpsc::Receiver<(usize, usize)>, paced: bool) -> (Vec<wgpu::Texture>, Vec<usize>) {
+    let mut firsts: Vec<Option<usize>> = kinds.iter().enumerate().map(|(i, &kind)| (kind == i).then_some(i)).collect();
+    let done = |firsts: Vec<Option<usize>>| firsts.into_iter().map(|f| f.expect("every texture compared")).collect();
     let copy = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, base: u64, t: &Texture, texture: &wgpu::Texture| {
         for (level, mip) in t.mips.iter().enumerate() {
             let (width, height) = mip.copy_size(t.format);
@@ -1093,9 +1155,14 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
     #[cfg(target_os = "macos")]
     if let Some(texels) = metal::no_copy(device, "textures", pack.textures(), wgpu::BufferUsages::COPY_SRC) {
         let encoder = || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
-        let mut textures = Vec::with_capacity(scene.textures.len());
+        let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(scene.textures.len());
         let (mut recording, mut recorded, mut run, mut cost) = (encoder(), 0, FIRST_RUN, 0);
-        for t in &scene.textures {
+        for (i, t) in scene.textures.iter().enumerate() {
+            let first = first_of(&mut firsts, copies, i);
+            if first != i {
+                textures.push(textures[first].clone());
+                continue;
+            }
             let texture = create_texture(device, t);
             copy(&mut recording, &texels, scene.chunks[t.chunk as usize].offset, t, &texture);
             textures.push(texture);
@@ -1108,16 +1175,27 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
             }
         }
         submit(recording);
-        return textures;
+        return (textures, done(firsts));
     }
-    let textures: Vec<wgpu::Texture> = scene.textures.iter().map(|t| create_texture(device, t)).collect();
+    let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(scene.textures.len());
+    for (i, t) in scene.textures.iter().enumerate() {
+        let first = first_of(&mut firsts, copies, i);
+        textures.push(if first == i { create_texture(device, t) } else { textures[first].clone() });
+    }
+    let firsts: Vec<usize> = done(firsts);
+    let own = || scene.textures.iter().zip(&textures).enumerate().filter(|&(i, _)| firsts[i] == i).map(|(_, pair)| pair);
     let section = pack.textures();
     let mut in_flight: std::collections::VecDeque<(wgpu::SubmissionIndex, u64)> = Default::default();
     let mut held = 0;
     for (k, chunk) in scene.chunks.iter().enumerate() {
+        // a chunk of copies only is not staged
+        let mut own = own().filter(|(t, _)| t.chunk as usize == k).peekable();
+        if own.peek().is_none() {
+            continue;
+        }
         let staging = buffer_copy(device, "textures chunk", &section[chunk.range()], wgpu::BufferUsages::COPY_SRC);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
-        for (t, texture) in scene.textures.iter().zip(&textures).filter(|(t, _)| t.chunk as usize == k) {
+        for (t, texture) in own {
             copy(&mut encoder, &staging, 0, t, texture);
         }
         let size = staging.size();
@@ -1131,7 +1209,7 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
             held -= size;
         }
     }
-    textures
+    (textures, firsts)
 }
 
 /// A texture's bytes as the GPU stores them: whole blocks, every mip and layer, no row padding.
@@ -1264,6 +1342,54 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 784, "map.wgsl's Material is 784 bytes");
         assert_eq!(std::mem::size_of::<FrameUniform>(), 416, "map.wgsl's Frame is 416 bytes");
         assert_eq!(std::mem::size_of::<GpuProbeVolume>(), 160, "map.wgsl's ProbeVolume is 160 bytes");
+    }
+
+    /// A texture is a copy only of an earlier one with its description and its bytes: the same bytes in another format
+    /// (here sRGB) or the same description with other bytes are textures of their own.
+    #[test]
+    fn copies_are_textures_of_one_description_and_the_same_bytes() {
+        use nades_pack::scene::{Chunk, Mip, TextureSource};
+        let texture = |format, srgb, size: u32, rows, offset| Texture {
+            name: String::new(),
+            format,
+            srgb,
+            semantic: Semantic::Data,
+            width: size,
+            height: size,
+            layers: 1,
+            volume: false,
+            chunk: 0,
+            mips: vec![Mip { width: size, height: size, offset, bytes_per_row: 256, rows, layers: 1 }],
+            source: TextureSource::ExportImage { image: 0 },
+        };
+        // four BC4 textures (bytes a, b, a, b) and two RGBA8 ones of the same bytes, linear and sRGB
+        let scene = Scene {
+            textures: vec![
+                texture(TextureFormat::Bc4, false, 8, 2, 0),
+                texture(TextureFormat::Bc4, false, 8, 2, 512),
+                texture(TextureFormat::Bc4, false, 8, 2, 1024),
+                texture(TextureFormat::Rgba8, false, 4, 4, 2048),
+                texture(TextureFormat::Rgba8, true, 4, 4, 3072),
+                texture(TextureFormat::Bc4, false, 8, 2, 1536),
+            ],
+            chunks: vec![Chunk { offset: 0, len: 4096 }],
+            ..Default::default()
+        };
+        let mut section = vec![0u8; 4096];
+        for (at, value) in [(0, 1), (512, 2), (1024, 1), (1536, 2), (2048, 3), (3072, 3)] {
+            section[at..at + 512].fill(value);
+        }
+        // the last byte differs from texture 0's: compared to the end
+        section[1024 + 511] = 9;
+        let kinds = kinds(&scene.textures);
+        assert_eq!(kinds, [0, 0, 0, 3, 4, 0]);
+        let mut firsts: Vec<usize> = (0..kinds.len()).collect();
+        std::thread::scope(|s| {
+            for (i, first) in compare_textures(s, &section, &scene, &kinds) {
+                firsts[i] = first;
+            }
+        });
+        assert_eq!(firsts, [0, 1, 2, 3, 4, 1]);
     }
 
     #[test]
