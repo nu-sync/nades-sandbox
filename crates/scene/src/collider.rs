@@ -65,8 +65,11 @@ impl Collider {
             return Self { triangles, nodes };
         }
         let centroids: Vec<[f32; 3]> = triangles.iter().map(|t| std::array::from_fn(|a| (t[0][a] + t[1][a] + t[2][a]) / 3.0)).collect();
+        // each triangle's own box: a node's bounds and its bins' are unions of these, read once a node in place of the
+        // corners three times over (S56)
+        let boxes: Vec<Box3> = triangles.iter().map(|t| (std::array::from_fn(|a| t[0][a].min(t[1][a]).min(t[2][a])), std::array::from_fn(|a| t[0][a].max(t[1][a]).max(t[2][a])))).collect();
         let mut order: Vec<u32> = (0..triangles.len() as u32).collect();
-        let tree = build(&triangles, &centroids, &mut order);
+        let tree = build(&boxes, &centroids, &mut order);
         flatten(&tree, &mut nodes, 0);
         // the triangles in the leaves' order, so a leaf reads one run of them
         triangles = order.iter().map(|&k| triangles[k as usize]).collect();
@@ -214,18 +217,16 @@ enum Tree {
     Split { children: Box<(Tree, Tree)>, min: [f32; 3], max: [f32; 3] },
 }
 
-fn bounds_of(triangles: &[[[f32; 3]; 3]], order: &[u32]) -> ([f32; 3], [f32; 3]) {
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for &k in order {
-        for p in &triangles[k as usize] {
-            for (a, v) in p.iter().enumerate() {
-                min[a] = min[a].min(*v);
-                max[a] = max[a].max(*v);
-            }
-        }
+/// A box's least and greatest corners.
+type Box3 = ([f32; 3], [f32; 3]);
+
+const EMPTY: Box3 = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+
+fn grow(acc: &mut Box3, b: &Box3) {
+    for a in 0..3 {
+        acc.0[a] = acc.0[a].min(b.0[a]);
+        acc.1[a] = acc.1[a].max(b.1[a]);
     }
-    (min, max)
 }
 
 fn area(min: [f32; 3], max: [f32; 3]) -> f32 {
@@ -234,63 +235,59 @@ fn area(min: [f32; 3], max: [f32; 3]) -> f32 {
 }
 
 /// A binned surface-area split of `order` (a slice of triangle indices, reordered in place); big halves in parallel.
-fn build(triangles: &[[[f32; 3]; 3]], centroids: &[[f32; 3]], order: &mut [u32]) -> Tree {
-    build_at(triangles, centroids, order, 0)
+fn build(boxes: &[Box3], centroids: &[[f32; 3]], order: &mut [u32]) -> Tree {
+    build_at(boxes, centroids, order, 0)
 }
 
-fn build_at(triangles: &[[[f32; 3]; 3]], centroids: &[[f32; 3]], order: &mut [u32], start: usize) -> Tree {
-    let (min, max) = bounds_of(triangles, order);
-    if order.len() <= LEAF {
-        return Tree::Leaf { start, count: order.len(), min, max };
-    }
+fn build_at(boxes: &[Box3], centroids: &[[f32; 3]], order: &mut [u32], start: usize) -> Tree {
+    // one pass for the node's bounds and its centroids', one for every axis's bins
+    let mut bounds = EMPTY;
     let mut cmin = [f32::INFINITY; 3];
     let mut cmax = [f32::NEG_INFINITY; 3];
     for &k in order.iter() {
+        grow(&mut bounds, &boxes[k as usize]);
         for a in 0..3 {
             cmin[a] = cmin[a].min(centroids[k as usize][a]);
             cmax[a] = cmax[a].max(centroids[k as usize][a]);
         }
     }
+    let (min, max) = bounds;
+    if order.len() <= LEAF {
+        return Tree::Leaf { start, count: order.len(), min, max };
+    }
+    let extent: [f32; 3] = std::array::from_fn(|a| cmax[a] - cmin[a]);
+    let mut counts = [[0usize; BINS]; 3];
+    let mut bins = [[EMPTY; BINS]; 3];
+    for &k in order.iter() {
+        for axis in 0..3 {
+            if extent[axis] > 0.0 {
+                let b = (((centroids[k as usize][axis] - cmin[axis]) / extent[axis] * BINS as f32) as usize).min(BINS - 1);
+                counts[axis][b] += 1;
+                grow(&mut bins[axis][b], &boxes[k as usize]);
+            }
+        }
+    }
     // the cheapest split over every axis's bins
     let mut best: Option<(f32, usize, f32)> = None;
     for axis in 0..3 {
-        let extent = cmax[axis] - cmin[axis];
-        if extent <= 0.0 {
+        if extent[axis] <= 0.0 {
             continue;
         }
-        let bin_of = |c: f32| (((c - cmin[axis]) / extent * BINS as f32) as usize).min(BINS - 1);
-        let mut counts = [0usize; BINS];
-        let mut boxes = [([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]); BINS];
-        for &k in order.iter() {
-            let b = bin_of(centroids[k as usize][axis]);
-            counts[b] += 1;
-            for p in &triangles[k as usize] {
-                for (a, v) in p.iter().enumerate() {
-                    boxes[b].0[a] = boxes[b].0[a].min(*v);
-                    boxes[b].1[a] = boxes[b].1[a].max(*v);
-                }
-            }
-        }
-        let grow = |acc: &mut ([f32; 3], [f32; 3]), b: &([f32; 3], [f32; 3])| {
-            for a in 0..3 {
-                acc.0[a] = acc.0[a].min(b.0[a]);
-                acc.1[a] = acc.1[a].max(b.1[a]);
-            }
-        };
+        let (counts, bins, extent) = (&counts[axis], &bins[axis], extent[axis]);
         let mut left_area = [0.0f32; BINS];
         let mut left_count = [0usize; BINS];
-        let mut acc = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        let mut acc = EMPTY;
         let mut n = 0;
         for b in 0..BINS - 1 {
-            grow(&mut acc, &boxes[b]);
+            grow(&mut acc, &bins[b]);
             n += counts[b];
             left_area[b] = area(acc.0, acc.1);
             left_count[b] = n;
         }
-        let mut acc = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        let mut acc = EMPTY;
         let mut n = 0;
         for b in (1..BINS).rev() {
-            grow(&mut acc, &boxes[b]);
+            grow(&mut acc, &bins[b]);
             n += counts[b];
             let cost = left_area[b - 1] * left_count[b - 1] as f32 + area(acc.0, acc.1) * n as f32;
             if left_count[b - 1] > 0 && n > 0 && best.is_none_or(|(c, _, _)| cost < c) {
@@ -305,9 +302,9 @@ fn build_at(triangles: &[[[f32; 3]; 3]], centroids: &[[f32; 3]], order: &mut [u3
     let mid = if mid == 0 || mid == order.len() { order.len() / 2 } else { mid };
     let (left, right) = order.split_at_mut(mid);
     let children = if left.len() + right.len() > 4096 {
-        rayon::join(|| build_at(triangles, centroids, left, start), || build_at(triangles, centroids, right, start + mid))
+        rayon::join(|| build_at(boxes, centroids, left, start), || build_at(boxes, centroids, right, start + mid))
     } else {
-        (build_at(triangles, centroids, left, start), build_at(triangles, centroids, right, start + mid))
+        (build_at(boxes, centroids, left, start), build_at(boxes, centroids, right, start + mid))
     };
     Tree::Split { children: Box::new(children), min, max }
 }
