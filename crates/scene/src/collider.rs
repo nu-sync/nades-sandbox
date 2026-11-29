@@ -80,6 +80,33 @@ impl Collider {
         self.triangles.len()
     }
 
+    /// Every triangle whose own box meets the box `min`..`max` (its faces included): for a caller that casts many rays
+    /// inside one small box and tests the triangles near it itself ([`intersect`], [`crosses`]).
+    pub fn triangles_within(&self, min: DVec3, max: DVec3) -> Vec<[[f32; 3]; 3]> {
+        let mut out = Vec::new();
+        if self.triangles.is_empty() {
+            return out;
+        }
+        let meets = |lo: [f32; 3], hi: [f32; 3]| (0..3).all(|a| f64::from(lo[a]) <= max[a] && f64::from(hi[a]) >= min[a]);
+        let mut stack = vec![0u32];
+        while let Some(n) = stack.pop() {
+            let node = self.nodes[n as usize];
+            if !meets(node.min, node.max) {
+                continue;
+            }
+            if node.count > 0 {
+                for t in &self.triangles[node.first as usize..(node.first + node.count) as usize] {
+                    if meets(std::array::from_fn(|a| t[0][a].min(t[1][a]).min(t[2][a])), std::array::from_fn(|a| t[0][a].max(t[1][a]).max(t[2][a]))) {
+                        out.push(*t);
+                    }
+                }
+            } else {
+                stack.extend([node.first, node.first + 1]);
+            }
+        }
+        out
+    }
+
     /// The nearest hit along a ray within `far` (`dir` a unit vector): its distance, and the triangle's corners.
     fn first_hit(&self, origin: DVec3, dir: DVec3, far: f64) -> Option<(f64, usize)> {
         if self.triangles.is_empty() {
@@ -167,8 +194,34 @@ fn slab(node: &Node, origin: DVec3, inverse: DVec3, far: f64) -> bool {
 }
 
 /// three.js's `Ray.intersectTriangle(a, b, c, false)`: Woop, Benthin and Wald's watertight test, then the distance
-/// three-mesh-bvh reports, |origin + dir·t − origin|. None when the ray misses.
-fn intersect(origin: DVec3, dir: DVec3, t: &[[f32; 3]; 3]) -> Option<f64> {
+/// three-mesh-bvh reports, |origin + dir·t − origin|. None when the ray misses. Public for a caller that chooses the
+/// triangles itself ([`Collider::triangles_within`]) and must answer as the tree would.
+#[inline]
+pub fn intersect(origin: DVec3, dir: DVec3, t: &[[f32; 3]; 3]) -> Option<f64> {
+    let ([u, v, w], det, [az, bz, cz], sz) = edges(origin, dir, t)?;
+    let scaled = sz * (u * az + v * bz + w * cz);
+    if if det > 0.0 { scaled < 0.0 } else { scaled > 0.0 } {
+        return None;
+    }
+    // Ray.at, then Vector3.distanceTo
+    let t = scaled / det;
+    let p = DVec3::new(dir.x * t + origin.x, dir.y * t + origin.y, dir.z * t + origin.z);
+    let (ex, ey, ez) = (origin.x - p.x, origin.y - p.y, origin.z - p.z);
+    Some((ex * ex + ey * ey + ez * ez).sqrt())
+}
+
+/// Whether the ray's line passes through the triangle, as [`intersect`] decides it before it asks how far along: its
+/// edge test and its determinant, the same arithmetic. For a ray along an axis (its other components +0.0) the answer
+/// reads only the corners' coordinates across the axis, so it holds wherever on the line the origin lies.
+#[inline]
+pub fn crosses(origin: DVec3, dir: DVec3, t: &[[f32; 3]; 3]) -> bool {
+    edges(origin, dir, t).is_some()
+}
+
+/// The first half of [`intersect`] and all of [`crosses`]: the watertight test's edge functions (u, v, w) and their sum,
+/// then the corners' coordinates along the ray's main axis and its scale. None when the ray's line misses.
+#[inline(always)]
+fn edges(origin: DVec3, dir: DVec3, t: &[[f32; 3]; 3]) -> Option<([f64; 3], f64, [f64; 3], f64)> {
     let corner = |k: usize| DVec3::new(f64::from(t[k][0]) - origin.x, f64::from(t[k][1]) - origin.y, f64::from(t[k][2]) - origin.z);
     let (ao, bo, co) = (corner(0), corner(1), corner(2));
     let (dx, dy, dz) = (dir.x, dir.y, dir.z);
@@ -201,15 +254,7 @@ fn intersect(origin: DVec3, dir: DVec3, t: &[[f32; 3]; 3]) -> Option<f64> {
     if det == 0.0 {
         return None;
     }
-    let scaled = sz * (u * ak.2 + v * bk.2 + w * ck.2);
-    if if det > 0.0 { scaled < 0.0 } else { scaled > 0.0 } {
-        return None;
-    }
-    // Ray.at, then Vector3.distanceTo
-    let t = scaled / det;
-    let p = DVec3::new(dir.x * t + origin.x, dir.y * t + origin.y, dir.z * t + origin.z);
-    let (ex, ey, ez) = (origin.x - p.x, origin.y - p.y, origin.z - p.z);
-    Some((ex * ex + ey * ey + ez * ez).sqrt())
+    Some(([u, v, w], det, [ak.2, bk.2, ck.2], sz))
 }
 
 enum Tree {
@@ -399,6 +444,45 @@ mod tests {
             let brute = c.triangles.iter().filter_map(|t| intersect(origin, dir, t)).fold(None, |best: Option<f64>, d| Some(best.map_or(d, |b| b.min(d))));
             assert_eq!(c.hit_distance(origin, dir, f64::INFINITY), brute);
         }
+    }
+
+    #[test]
+    fn the_triangles_within_a_box_are_those_whose_box_meets_it() {
+        let c = room();
+        let meets = |t: &[[f32; 3]; 3], min: DVec3, max: DVec3| (0..3).all(|a| f64::from(t[0][a].min(t[1][a]).min(t[2][a])) <= max[a] && f64::from(t[0][a].max(t[1][a]).max(t[2][a])) >= min[a]);
+        let key = |t: &[[f32; 3]; 3]| t.map(|p| p.map(f32::to_bits));
+        // the wall and the floor under it, a run of the clutter, nothing, and a box touching one triangle's corner
+        for (min, max, n) in [(DVec3::new(90.0, -60.0, 1.0), DVec3::new(110.0, 60.0, 5.0), 2), (DVec3::new(-900.0, 790.0, 0.0), DVec3::new(-800.0, 810.0, 20.0), 28), (DVec3::splat(2000.0), DVec3::splat(3000.0), 0), (DVec3::new(-901.0, 799.0, 9.0), DVec3::new(-900.0, 800.0, 10.0), 1)] {
+            let mut within: Vec<_> = c.triangles_within(min, max).iter().map(key).collect();
+            let mut every: Vec<_> = c.triangles.iter().filter(|t| meets(t, min, max)).map(key).collect();
+            within.sort_unstable();
+            every.sort_unstable();
+            assert_eq!((within.len(), &within), (n, &every), "{min} {max}");
+        }
+    }
+
+    #[test]
+    fn a_line_along_an_axis_crosses_the_same_triangles_wherever_it_starts() {
+        let c = room();
+        let mut seed = 5u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut crossed, mut hit) = (0, 0);
+        for k in 0..3000 {
+            let origin = DVec3::new(random() * 2000.0 - 1000.0, random() * 2000.0 - 1000.0, random() * 300.0 - 20.0);
+            let dir = [DVec3::X, DVec3::Y, DVec3::Z, DVec3::NEG_X, DVec3::NEG_Y, DVec3::NEG_Z][k % 6];
+            let further = origin + dir * (random() * 3000.0 - 1000.0);
+            for t in &c.triangles {
+                let line = crosses(origin, dir, t);
+                assert_eq!(line, crosses(further, dir, t), "{origin} {dir} {t:?}");
+                assert!(line || intersect(origin, dir, t).is_none());
+                crossed += usize::from(line);
+                hit += usize::from(intersect(origin, dir, t).is_some());
+            }
+        }
+        assert!(crossed > 1000 && hit > 500, "{crossed} {hit}");
     }
 
     #[test]
