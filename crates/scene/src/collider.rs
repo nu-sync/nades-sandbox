@@ -269,20 +269,53 @@ impl Collider {
     pub fn floor_below(&self, at: DVec3, depth: f64) -> Option<f64> {
         self.hit_distance(at, DVec3::NEG_Z, depth).map(|d| at.z - d)
     }
+
+    /// Whether a ray kept inside the box `min`..`max` can meet the map: false when the queries above find nothing for
+    /// any ray whose every point up to its `far` lies in the box, so a caller with several rays in one small box asks
+    /// once. A query tests a leaf's triangles only once its ray enters the leaf's box, padded by `PAD`, within `far` +
+    /// `SLACK` (`slab`); this looks for a leaf whose box meets the box grown by that and a little for rounding, so it
+    /// never answers false where a query would hit, whatever the triangles' own tests say.
+    pub fn may_hit_in(&self, min: DVec3, max: DVec3) -> bool {
+        if self.triangles.is_empty() {
+            return false;
+        }
+        let grow = DVec3::splat(SLACK + PAD + 0.01);
+        let (min, max) = (min - grow, max + grow);
+        let meets = |n: &Node| (0..3).all(|a| f64::from(n.min[a]) <= max[a] && f64::from(n.max[a]) >= min[a]);
+        let mut stack = [0u32; 64];
+        let mut depth = 1;
+        while depth > 0 {
+            depth -= 1;
+            let node = &self.nodes[stack[depth] as usize];
+            if !meets(node) {
+                continue;
+            }
+            if node.count > 0 {
+                return true;
+            }
+            stack[depth] = node.first;
+            stack[depth + 1] = node.first + 1;
+            depth += 2;
+        }
+        false
+    }
 }
 
-/// Whether a ray (origin, 1/direction) meets a node's box before `far`. The box is padded a little, so rounding never
-/// hides a triangle that lies on its face.
+/// How far `slab` pads a node's box, so rounding never hides a triangle that lies on its face.
+const PAD: f64 = 1e-3;
+/// How far past a query's `far` `slab` still lets a ray enter a box.
+const SLACK: f64 = 1.0;
+
+/// Whether a ray (origin, 1/direction) meets a node's box before `far` (and `SLACK` past it). The box is padded by `PAD`.
 fn slab(node: &Node, origin: DVec3, inverse: DVec3, far: f64) -> bool {
-    let pad = 1e-3;
-    let lo = DVec3::new(f64::from(node.min[0]) - pad, f64::from(node.min[1]) - pad, f64::from(node.min[2]) - pad);
-    let hi = DVec3::new(f64::from(node.max[0]) + pad, f64::from(node.max[1]) + pad, f64::from(node.max[2]) + pad);
+    let lo = DVec3::new(f64::from(node.min[0]) - PAD, f64::from(node.min[1]) - PAD, f64::from(node.min[2]) - PAD);
+    let hi = DVec3::new(f64::from(node.max[0]) + PAD, f64::from(node.max[1]) + PAD, f64::from(node.max[2]) + PAD);
     let a = (lo - origin) * inverse;
     let b = (hi - origin) * inverse;
     // NaN (a zero direction exactly on a face) counts as inside
     let near = a.x.min(b.x).max(a.y.min(b.y)).max(a.z.min(b.z));
     let farthest = a.x.max(b.x).min(a.y.max(b.y)).min(a.z.max(b.z));
-    !(farthest < near.max(0.0) || near > far + 1.0)
+    !(farthest < near.max(0.0) || near > far + SLACK)
 }
 
 /// three.js's `Ray.intersectTriangle(a, b, c, false)`: Woop, Benthin and Wald's watertight test, then the distance
@@ -603,6 +636,37 @@ mod tests {
             }
         }
         assert!(crossed > 1000 && hit > 500, "{crossed} {hit}");
+    }
+
+    #[test]
+    fn no_ray_kept_in_a_box_nothing_may_be_hit_in_meets_the_map() {
+        let c = room();
+        let mut seed = 5u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut open, mut near) = (0, 0);
+        for k in 0..20_000 {
+            // short rays near the floor, the wall and the clutter, some along the floor's plane and the wall's
+            let origin = DVec3::new(random() * 2200.0 - 1100.0, random() * 2200.0 - 1100.0, if k % 7 == 0 { 0.0 } else { random() * 40.0 - 4.0 });
+            let dir = match k % 11 {
+                0 => DVec3::X,
+                1 => DVec3::NEG_Y,
+                _ => DVec3::new(random() - 0.5, random() - 0.5, random() - 0.5).normalize(),
+            };
+            let far = random() * 30.0;
+            let (a, b) = (origin, origin + dir * far);
+            if c.may_hit_in(a.min(b), a.max(b)) {
+                near += 1;
+            } else {
+                open += 1;
+                assert_eq!(c.hit_distance(origin, dir, far), None, "{origin} {dir} {far}");
+                assert!(!c.blocked(origin, dir, far));
+            }
+        }
+        assert!(open > 1000 && near > 1000, "{open} open, {near} near");
+        assert!(!Collider::new(Vec::new()).may_hit_in(DVec3::splat(-1e9), DVec3::splat(1e9)));
     }
 
     #[test]

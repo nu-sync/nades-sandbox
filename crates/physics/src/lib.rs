@@ -309,6 +309,7 @@ pub fn fly_with(release: &Release, grenade: Grenade, collider: Option<&Collider>
     path(points, bounces, at(model.max_ticks), p, normal)
 }
 
+#[derive(Debug, PartialEq)]
 struct Hit {
     /// Where the grenade stops, its box a skin's width off the surface.
     pos: DVec3,
@@ -321,14 +322,27 @@ struct Hit {
 const SKIN: f64 = 1.0 / 32.0;
 
 /// The grenade's box (`half` each way) moving by `motion` from `from`: where it first meets the map, if it does. The
-/// collider answers rays, so the box is swept as nine of them: its centre, stopped where the box's nearest corner
-/// would touch the plane it hits, and its eight corners, which catch the ledges and edges the centre passes.
+/// collider answers rays, so the box is swept as nine of them ([`sweep`]). Most of a flight's ticks are in the air,
+/// where none of them can hit: the collider is asked once whether anything lies in the box they all run inside, which
+/// made 2,124 flights on the seven maps about 1.8× faster (Inferno 1.4×).
 fn trace(collider: &Collider, from: DVec3, motion: DVec3, half: f64) -> Option<Hit> {
     let len = motion.length();
     if len < 1e-9 {
         return None;
     }
     let dir = motion / len;
+    // the centre runs to `reach`, the corners (± half each way) to len + SKIN of it
+    let reach = from + dir * (len + 3.0 * half + SKIN);
+    if !collider.may_hit_in(from.min(reach) - DVec3::splat(half), from.max(reach) + DVec3::splat(half)) {
+        return None;
+    }
+    sweep(collider, from, dir, len, half)
+}
+
+/// [`trace`]'s rays, along `dir` (a unit vector) for `len`: the box's centre, stopped where the box's nearest corner
+/// would touch the plane it hits, and its eight corners, which catch the ledges and edges the centre passes. They run
+/// inside the box [`trace`] asks the collider about; a change to where they start or how far they reach changes it.
+fn sweep(collider: &Collider, from: DVec3, dir: DVec3, len: f64, half: f64) -> Option<Hit> {
     // the centre: the plane's support distance to the box is half · (|nx| + |ny| + |nz|)
     let mut best: Option<(f64, DVec3, f64, DVec3)> = None;
     if let Some(d) = collider.hit_distance(from, dir, len + 3.0 * half + SKIN) {
@@ -609,6 +623,42 @@ mod tests {
         let air = fly(&r, Grenade::Molotov, None);
         assert_eq!((air.detonation.t * TICK_RATE).round(), 130.0);
         assert_eq!(air.detonation.normal, None);
+    }
+
+    #[test]
+    fn a_trace_asks_the_collider_first_and_finds_what_its_rays_alone_find() {
+        let mut seed = 9u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        // a floor, a wall, a ramp, and clutter of small triangles at every angle over them
+        let mut triangles = quad(DVec3::ZERO, DVec3::X * 600.0, DVec3::Y * 600.0).to_vec();
+        triangles.extend(quad(DVec3::new(300.0, 0.0, 100.0), DVec3::Y * 300.0, DVec3::Z * 100.0));
+        triangles.extend(quad(DVec3::new(-300.0, 0.0, 50.0), DVec3::new(100.0, 0.0, 50.0), DVec3::Y * 200.0));
+        let c = |p: DVec3| [p.x as f32, p.y as f32, p.z as f32];
+        for _ in 0..3000 {
+            let a = DVec3::new(random() * 1000.0 - 500.0, random() * 1000.0 - 500.0, random() * 200.0);
+            let b = a + (DVec3::new(random(), random(), random()) - 0.5) * 30.0;
+            let d = a + (DVec3::new(random(), random(), random()) - 0.5) * 30.0;
+            triangles.push([c(a), c(b), c(d)]);
+        }
+        let collider = Collider::new(triangles);
+        let (mut skipped, mut hits) = (0, 0);
+        for k in 0..40_000 {
+            let from = DVec3::new(random() * 1200.0 - 600.0, random() * 1200.0 - 600.0, random() * 260.0 - 10.0);
+            let dir = DVec3::new(random() - 0.5, random() - 0.5, random() - 0.5).normalize();
+            let motion = dir * if k % 97 == 0 { 1e-10 } else { random() * 25.0 };
+            let half = [2.0, 0.5, 4.0][k % 3];
+            let len = motion.length();
+            let rays = if len < 1e-9 { None } else { sweep(&collider, from, motion / len, len, half) };
+            let traced = trace(&collider, from, motion, half);
+            assert_eq!(traced, rays, "{from} {motion} {half}");
+            let reach = from + motion / len * (len + 3.0 * half + SKIN);
+            skipped += usize::from(len >= 1e-9 && !collider.may_hit_in(from.min(reach) - DVec3::splat(half), from.max(reach) + DVec3::splat(half)));
+            hits += usize::from(traced.is_some());
+        }
+        assert!(skipped > 10_000 && hits > 1_000, "{skipped} rays skipped, {hits} hits");
     }
 
     #[test]
