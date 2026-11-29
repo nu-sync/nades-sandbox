@@ -42,8 +42,14 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
             (colliders, built)
         })
     };
-    // the effects pack's read too (27-35 ms of decoding): their uploads stay here
-    let effects = std::thread::spawn(crate::assets::effects);
+    // the effects pack on a thread of its own too: its read (27-35 ms of decoding), then, once there is a device, the
+    // noise's upload and the flipbooks' mips and uploads beside the map's
+    let (device, devised) = std::sync::mpsc::channel::<(wgpu::Device, wgpu::Queue)>();
+    let effects = std::thread::spawn(move || {
+        let (noise, _, books) = crate::assets::effects();
+        let (device, queue) = devised.recv().ok()?;
+        Some((nades_render::smoke::noise_texture(&device, &queue, &noise), books.map(|b| b.upload(&device, &queue))))
+    });
     let (pack, data) = resident::open_cached(&crate::pack_path(Some(&scene.map)))?;
     let _ = sun.send(nades_render::smoke::SmokeLight::of(data.sun.as_ref()).toward_sun.as_dvec3());
     let gpu = Gpu::new(nades_render::instance(), None)?;
@@ -53,13 +59,14 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
     if width > gpu.device.limits().max_texture_dimension_2d || height > gpu.device.limits().max_texture_dimension_2d {
         bail!("{width}×{height} is more than the GPU draws");
     }
+    let _ = device.send((gpu.device.clone(), gpu.queue.clone()));
     let mut map = Map::new(&gpu.device, &gpu.queue, pack, &data, crate::OFFSCREEN_FORMAT, &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
     map.ready_clouds(&gpu.device, &targets);
-    let (noise, _, books) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?;
-    map.composite.set_noise(&gpu.device, &nades_render::smoke::noise_texture(&gpu.device, &gpu.queue, &noise));
+    let (noise, books) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?.context("the effects' thread had no device")?;
+    map.composite.set_noise(&gpu.device, &noise);
     if let Some(books) = books {
-        map.throw.set_flipbooks(&gpu.device, &books.upload(&gpu.device, &gpu.queue));
+        map.throw.set_flipbooks(&gpu.device, &books);
     }
     let (colliders, built) = simulated.join().map_err(|_| anyhow!("the colliders' thread panicked"))?;
     let placed: Vec<Placed> = built.into_iter().zip(&scene.throws).map(|(b, t)| (Arc::new(b), t.start)).collect();

@@ -294,9 +294,9 @@ pub fn effects() -> (Vec<u8>, bool, Option<nades_render::throw::Flipbooks>) {
     let path = nades_config::effects_pack(packs());
     let read = nades_pack::Pack::open(&path).map_err(anyhow::Error::from).and_then(|pack| Ok(pack.effects()?));
     match read {
-        Ok(effects) => {
-            let books = nades_render::throw::Flipbooks::from_effects(&effects);
-            (effects.noise, true, Some(books))
+        Ok(mut effects) => {
+            let noise = std::mem::take(&mut effects.noise);
+            (noise, true, Some(nades_render::throw::Flipbooks::from_effects(effects)))
         }
         Err(e) => {
             eprintln!("effects: {} ({e:#}; nades-pack --effects builds it): the stand-in noise, no flipbooks", path.display());
