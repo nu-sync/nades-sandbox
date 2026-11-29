@@ -23,7 +23,7 @@ use nades_pack::scene::{AlphaMode, Chunk, CubemapFog, Draw, GradientFog, IndexFo
 use wgpu::util::DeviceExt as _;
 
 use crate::post::{self, HDR_FORMAT};
-use crate::smoke::{Composite, SmokeLight};
+use crate::smoke::{Composite, Pong, SmokeLight};
 use crate::throw::{ThrowLayer, ThrowTargets, to_scene};
 use crate::view::{INCH, SkyPlacement, View};
 
@@ -246,6 +246,8 @@ pub struct Targets {
     /// The scene's colour and depth, as the composite reads them.
     scene_group: wgpu::BindGroup,
     throw: ThrowTargets,
+    /// The targets the smoke's passes go through before the last, over this depth ([`Map::ready_clouds`]).
+    pong: Pong,
 }
 
 impl Targets {
@@ -379,7 +381,7 @@ impl Map {
             let geometry = buffer_over(device, "geometry", pack.geometry(), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
             mark("map:buffers");
             // one GPU texture for each set of byte-identical ones, each made once the comparisons say whether it is a copy
-            let (textures, firsts) = upload_textures(device, queue, pack, &scene.chunks, uploads, kinds, &copies, paced);
+            let (textures, firsts) = upload_textures(device, queue, pack, &scene.chunks, uploads, (kinds, &copies), paced);
             mark("map:copies");
             let pipelines: HashMap<Key, wgpu::RenderPipeline> = pipelines.into_iter().map(|p| p.join().expect("a pipeline thread")).collect();
             let sky = sky.join().expect("the sky's pipeline thread");
@@ -611,7 +613,7 @@ impl Map {
         let scene_group = self.composite.scene_group(device, &scene, &depth);
         let throw = self.throw.targets(device, &depth);
         let _ = &self.frame_layout;
-        Targets { post, scene, depth, depth_group, scene_group, throw }
+        Targets { post, scene, depth, depth_group, scene_group, throw, pong: Pong::default() }
     }
 
     /// The map's sun (towards it, in Hammer units' axes), for what the throw lights with it.
@@ -732,7 +734,7 @@ impl Map {
     /// into the HDR target. The sample's values are written to the queue, so each sample is its own submission.
     pub fn render_composite(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, accumulated: u32) {
         self.composite.prepare(queue, view, targets.size());
-        self.composite.encode(encoder, &targets.post.hdr_view, &targets.scene_group, if self.composite.any() { accumulated } else { 0 }, view);
+        self.composite.encode(encoder, &targets.post.hdr_view, &targets.scene_group, &targets.pong, if self.composite.any() { accumulated } else { 0 }, view);
     }
 
     /// The exposure and the bloom, from the HDR target as the last composite left it; they keep nothing between frames.
@@ -740,9 +742,10 @@ impl Map {
         self.post.encode(encoder, &targets.post);
     }
 
-    /// Readies the composite's targets for the clouds at `targets`' size.
-    pub fn ready_clouds(&mut self, device: &wgpu::Device, targets: &Targets) {
-        self.composite.ready_targets(device, targets.size(), &targets.depth);
+    /// Readies `targets` for the clouds the composite shows ([`Composite::set_clouds`]): the targets their passes go
+    /// through, made the first time a frame shows two or more.
+    pub fn ready_clouds(&self, device: &wgpu::Device, targets: &mut Targets) {
+        self.composite.ready_targets(device, targets.size(), &targets.depth, &mut targets.pong);
     }
 
     /// The present pass's draw, into a pass on the output.
@@ -1145,7 +1148,7 @@ fn first_of(firsts: &mut [Option<usize>], copies: &std::sync::mpsc::Receiver<(us
 ///   flight, so an upload never holds a copy of a whole map's textures.
 /// - `paced` ([`Map::new_paced`]): submissions of [`PACED_SUBMISSION`] (Metal) or a chunk (elsewhere), at most
 ///   [`PACED_AHEAD`] of them on the GPU, the older ones waited for without holding wgpu's device lock.
-fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, chunks: &[Chunk], uploads: &[Cow<'_, Texture>], kinds: &[usize], copies: &std::sync::mpsc::Receiver<(usize, usize)>, paced: bool) -> (Vec<wgpu::Texture>, Vec<usize>) {
+fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, chunks: &[Chunk], uploads: &[Cow<'_, Texture>], (kinds, copies): (&[usize], &std::sync::mpsc::Receiver<(usize, usize)>), paced: bool) -> (Vec<wgpu::Texture>, Vec<usize>) {
     let mut firsts: Vec<Option<usize>> = kinds.iter().enumerate().map(|(i, &kind)| (kind == i).then_some(i)).collect();
     let done = |firsts: Vec<Option<usize>>| firsts.into_iter().map(|f| f.expect("every texture compared")).collect();
     let copy = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, base: u64, t: &Texture, texture: &wgpu::Texture| {

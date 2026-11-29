@@ -62,7 +62,6 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
     let _ = device.send((gpu.device.clone(), gpu.queue.clone()));
     let mut map = Map::new(&gpu.device, &gpu.queue, pack, &data, crate::OFFSCREEN_FORMAT, &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
-    map.ready_clouds(&gpu.device, &targets);
     let (noise, books) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?.context("the effects' thread had no device")?;
     map.composite.set_noise(&gpu.device, &noise);
     if let Some(books) = books {
@@ -129,6 +128,7 @@ fn draw_into(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: 
     let size = s.targets.size();
     let samples = if sim::smoking(&s.placed, t) { samples.max(1) } else { 1 };
     let effects = sim::show(&s.gpu, &mut s.map, &s.placed, t, eye, size, sim::FrameOptions { accumulated: 0, lineup_flash });
+    s.map.ready_clouds(&s.gpu.device, &mut s.targets);
     let mut encoder = s.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
     s.map.render_scene(&s.gpu.queue, &mut encoder, &s.targets, eye, material_seconds, &effects);
     for k in 0..samples {
@@ -621,5 +621,47 @@ mod tests {
             }
             assert!(s.placed.iter().any(|(b, _)| b.volume.is_some()), "{map}: no smoke to compare");
         }
+    }
+
+    /// Two smokes on Mirage, both up at 10 s: the nearer one's pass reads the farther one's through a target between.
+    const TWO_SMOKES: &str = r#"{"format": "nades-sandbox-scene", "version": 1, "map": "de_mirage", "throws": [
+        {"grenade": "smoke", "feet": [1296.0, 32.0, -167.97], "pitch": -28.89, "yaw": -166.0, "crouch": false, "movement": "jumpthrow", "click": "left", "start": 0.0},
+        {"grenade": "smoke", "feet": [1296.0, 32.0, -167.97], "pitch": -20.0, "yaw": -176.0, "crouch": false, "movement": "jumpthrow", "click": "left", "start": 0.0}]}"#;
+
+    /// A kept map shown again gets new targets (the window makes them when the map it draws changes), and its nearer
+    /// smoke then meets that frame's depth, not the depth its last visit drew: the same picture as the same frames on
+    /// the targets it had. `cargo test --release -p nades-sandbox second_smoke -- --ignored`
+    #[test]
+    #[ignore = "needs the packs"]
+    fn a_second_smoke_meets_its_own_frames_depth_on_new_targets() {
+        let scene = Scene::parse(TWO_SMOKES).unwrap();
+        let (size, t) = ((480, 270), 10.0);
+        let dir = std::env::temp_dir().join(format!("nades-two-smokes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // the map drawn from above, then (after new targets, as a kept map shown again gets) from the orbit
+        let shown = |again: bool| -> Vec<u8> {
+            let mut s = stage(&scene, size, None).unwrap();
+            draw(&mut s, &Eye::from_setpos([0.0, 0.0, 6000.0], 89.0, 0.0, 64.0), t, 0.0);
+            if again {
+                s.targets = s.map.targets(&s.gpu.device, &s.gpu.queue, size.0, size.1);
+            }
+            let orbit = view_camera(&s, ViewName::Orbit, 0, t).unwrap();
+            draw(&mut s, &orbit, t, 0.0);
+            let path = dir.join(if again { "again.png" } else { "kept.png" });
+            crate::write_frame(&s.gpu, &s.map, &s.targets, size, &path).unwrap();
+            let mut png = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).read_info().unwrap();
+            let mut rgb = vec![0; png.output_buffer_size().unwrap()];
+            png.next_frame(&mut rgb).unwrap();
+            rgb
+        };
+        // the process's first device draws its first frames unlike the ones after it (the driver's tiled-vertex buffer
+        // starts small and splits passes): one round before the two compared
+        shown(false);
+        let (kept, again) = (shown(false), shown(true));
+        let _ = std::fs::remove_dir_all(&dir);
+        // the old depth moved 22,170 values (5.7%), the smoke's foot and side; the driver's speckles on triangle edges,
+        // which vary from run to run, 0-2,451
+        let differing = kept.iter().zip(&again).filter(|(a, b)| a != b).count();
+        assert!(differing * 100 < kept.len(), "{differing} of {} values differ", kept.len());
     }
 }

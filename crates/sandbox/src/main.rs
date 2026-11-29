@@ -1170,11 +1170,11 @@ impl View {
         // a map switching in stays clear, rather than drawn from another map's camera
         let show_map = !self.app.switching() || self.app.bench;
         let eye = self.camera.view();
-        self.map.ready_clouds(&self.gpu.device, &self.targets);
         let Some(effects) = self.app.frame(&self.gpu, &mut self.map, &eye, size, first || capture) else {
             // the picture is final (its smoke averaged): nothing to draw
             return Ok(false);
         };
+        self.map.ready_clouds(&self.gpu.device, &mut self.targets);
         self.refresh_revision();
         let jobs = self.egui.egui_ctx().tessellate(output.shapes, output.pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [width, height], pixels_per_point: output.pixels_per_point };

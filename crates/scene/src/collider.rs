@@ -627,7 +627,7 @@ mod tests {
             let origin = DVec3::new(random() * 2000.0 - 1000.0, random() * 2000.0 - 1000.0, random() * 300.0 - 20.0);
             let dir = [DVec3::X, DVec3::Y, DVec3::Z, DVec3::NEG_X, DVec3::NEG_Y, DVec3::NEG_Z][k % 6];
             let further = origin + dir * (random() * 3000.0 - 1000.0);
-            for t in &c.triangles {
+            for t in c.triangles.iter() {
                 let line = crosses(origin, dir, t);
                 assert_eq!(line, crosses(further, dir, t), "{origin} {dir} {t:?}");
                 assert!(line || intersect(origin, dir, t).is_none());
