@@ -176,7 +176,10 @@ use assets::pack_path;
 fn main() {
     clock::init();
     clock::mark("main");
-    if let Err(failure) = run() {
+    let ran = run();
+    // the trees this run built are kept on disk for the next (assets::cached)
+    assets::finish_writes();
+    if let Err(failure) = ran {
         eprintln!("nades-sandbox: {failure:#}");
         std::process::exit(1);
     }

@@ -1895,6 +1895,7 @@ dependencies = [
  "egui-winit",
  "glam",
  "libc",
+ "memmap2",
  "nades-config",
  "nades-control",
  "nades-effects",
@@ -1914,6 +1915,7 @@ dependencies = [
 name = "nades-scene"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "nades-model",
  "rayon",
