@@ -60,7 +60,15 @@ fn main() -> Result<()> {
             let (t, text) = (&scene.throws[0], scene_text(&scene));
             let track = t.player.as_ref().expect("a demo's throw has its track");
             let (from, to) = track.span().unwrap_or_default();
-            eprintln!("{}: {} on {}, {} samples from {from:.2} s to {to:+.2} s of the release, {:.2} s of flight", t.label.as_deref().unwrap_or("throw"), t.movement.name(), scene.map, track.samples.len(), track.flight.last().map_or(0.0, |f| f[0]));
+            eprintln!(
+                "{}: {} on {}, {} samples from {from:.2} s to {to:+.2} s of the release, {:.2} s of flight, {} other throw(s) of the round on the map",
+                t.label.as_deref().unwrap_or("throw"),
+                t.movement.name(),
+                scene.map,
+                track.samples.len(),
+                track.flight.last().map_or(0.0, |f| f[0]),
+                scene.throws.len() - 1
+            );
             match out {
                 Some(path) => std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?,
                 None => print!("{text}"),

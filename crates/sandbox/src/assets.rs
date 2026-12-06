@@ -316,7 +316,7 @@ pub fn view_models() -> Option<std::sync::Arc<nades_pack::viewmodel::ViewModels>
             match nades_pack::Pack::open(&path).map_err(anyhow::Error::from).and_then(|pack| Ok(pack.view_models()?)) {
                 Ok(models) => Some(std::sync::Arc::new(models)),
                 Err(e) => {
-                    eprintln!("view models: {} ({e:#}; nades-pack --viewmodel builds it): the player view shows no hands", path.display());
+                    eprintln!("view models: {} ({e:#}; `nades-pack setup viewmodel` fetches and builds it): the player view shows no hands", path.display());
                     None
                 }
             }

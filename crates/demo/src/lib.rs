@@ -234,6 +234,17 @@ impl Demo {
         // a jump-throw's feet are where it takes off
         let stood = if jump { raw[..=release].iter().rev().find(|r| !r.airborne).unwrap_or(at) } else { at };
         let release_after = if jump { nades_physics::JUMPTHROW_RELEASE_T } else { 0.0 };
+        // what else is on the map while the player is watched: the round's other grenades in the air or with their
+        // smoke or fire still there, each on the scene's clock by its own tick
+        let (first, last) = (raw[0].tick, raw[raw.len() - 1].tick.max(thrown.detonation_tick));
+        let lasting = |g: Grenade| match g {
+            Grenade::Smoke => SMOKE_LASTS,
+            Grenade::Molotov | Grenade::Incendiary => FIRE_LASTS,
+            Grenade::He | Grenade::Flash | Grenade::Decoy => 1.0,
+        };
+        let around: Vec<&Thrown> = self.throws.iter().filter(|t| t.k != k && t.round == thrown.round && t.flight.len() >= 2 && t.tick <= last && t.detonation_tick + ticks(lasting(t.grenade)) >= first).take(nades_control::scene::MAX_THROWS - 1).collect();
+        let origin = around.iter().map(|t| t.tick).min().map_or(first, |t| t.min(first));
+        let lead = f64::from(first - origin) * self.tick_seconds;
         let label = format!(
             "{}{}{}",
             thrown.player.as_deref().map(|p| format!("{p}: ")).unwrap_or_default(),
@@ -244,15 +255,47 @@ impl Demo {
             crouch: at.ducked,
             movement,
             click,
-            // the track begins with the scene's clock
-            start: (-samples[0].t - release_after).max(0.0),
+            // the scene's clock begins with the track, or with the earliest of the others' throws still on the map
+            start: round(lead + (-samples[0].t - release_after).max(0.0), 6),
             label: Some(label),
             player: Some(PlayerTrack { name: thrown.player.clone(), side: thrown.side, flight, held, gloves: gloves.map(str::to_string), viewmodel: view, samples }),
             ..SceneThrow::new(thrown.grenade, stood.feet.map(|v| round(v, 2)), round(at.angles[0].clamp(-89.0, 89.0), 3), round(at.angles[1], 3))
         };
-        Scene { throws: vec![throw], ..Scene::new(&self.map) }.validated().map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))
+        let mut throws = vec![throw];
+        throws.extend(around.iter().map(|t| self.other(t, origin)));
+        Scene { throws, ..Scene::new(&self.map) }.validated().map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))
+    }
+
+    /// Another player's throw as the scene needs it to show what it did: its recorded flight, begun at its own tick
+    /// after `origin`, thrown from where the flight begins the way it first goes. Who threw it is not tracked.
+    fn other(&self, t: &Thrown, origin: i32) -> SceneThrow {
+        let round = |v: f64, places: i32| (v * 10f64.powi(places)).round() / 10f64.powi(places);
+        let mut flight: Vec<[f64; 4]> = Vec::new();
+        for (tick, [x, y, z]) in &t.flight {
+            let at = round(f64::from(tick - t.tick) * self.tick_seconds, 6);
+            if flight.last().is_none_or(|last| at > last[0]) && at >= 0.0 {
+                flight.push([at, round(*x, 2), round(*y, 2), round(*z, 2)]);
+            }
+        }
+        let (from, next) = (t.flight[0].1, t.flight.iter().map(|f| f.1).find(|p| *p != t.flight[0].1).unwrap_or(t.flight[0].1));
+        let way = [next[0] - from[0], next[1] - from[1], next[2] - from[2]];
+        let (yaw, pitch) = (way[1].atan2(way[0]).to_degrees(), -way[2].atan2(way[0].hypot(way[1])).to_degrees());
+        let (pitch, yaw) = (round(if pitch.is_finite() { pitch.clamp(-89.0, 89.0) } else { 0.0 }, 3), round(if yaw.is_finite() { yaw } else { 0.0 }, 3));
+        let feet = [round(from[0], 2), round(from[1], 2), round(from[2] - 64.0, 2)];
+        let sample = PlayerSample { t: 0.0, feet, eye: 64.0, pitch, yaw, inputs: Vec::new() };
+        SceneThrow {
+            start: round(f64::from(t.tick - origin) * self.tick_seconds, 6),
+            label: Some(format!("{}{}", t.player.as_deref().map(|p| format!("{p}: ")).unwrap_or_default(), t.grenade.name())),
+            player: Some(PlayerTrack { name: t.player.clone(), side: t.side, flight, held: Vec::new(), gloves: None, viewmodel: None, samples: vec![sample] }),
+            ..SceneThrow::new(t.grenade, feet, pitch, yaw)
+        }
     }
 }
+
+/// How long a smoke stands and a fire burns, seconds, at the longest: a throw whose effect could still be on the map
+/// when the player is watched comes into their scene.
+const SMOKE_LASTS: f64 = 22.0;
+const FIRE_LASTS: f64 = 7.5;
 
 /// The speed along or across the view, units a second, from which a direction key reads as held.
 const MOVING: f64 = 40.0;

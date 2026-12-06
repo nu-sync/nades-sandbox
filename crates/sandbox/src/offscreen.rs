@@ -454,7 +454,7 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
             let aiming = shot.as_ref().is_some_and(|shot| shot.crosshair(elapsed));
             let lineup_flash = shot.as_ref().and_then(|shot| shot.lineup_throw(elapsed));
             let eye = match (&mut shot, request.camera_at(elapsed)) {
-                (Some(shot), _) => views::of(&shot.camera(elapsed, &s.placed, request.start_seconds, s.collider.as_ref())),
+                (Some(shot), _) => views::of(&shot.camera(elapsed, &s.placed, s.collider.as_ref())),
                 (None, Some(camera)) => {
                     let mut live = crate::camera::Camera::bench();
                     live.set_pose(&camera);
