@@ -380,7 +380,8 @@ pub struct VideoParams {
     /// Instead of a shot: timed camera poses (seconds from the clip's start; the first at 0).
     #[serde(default)]
     pub camera_keyframes: Vec<nades_control::video::CameraKeyframe>,
-    /// Instead of a shot or camera: thrower, follow or orbit of `throw` for the whole clip.
+    /// Instead of a shot or camera: thrower, follow, orbit or player (a tracked player's eye) of `throw` for the whole
+    /// clip.
     #[serde(default)]
     pub view: Option<nades_control::scene::ViewName>,
     #[serde(default)]
@@ -884,7 +885,7 @@ impl NadesMcp {
         success(LineupRenderResponse { summary, map, throw, technique, video: status, stills })
     }
 
-    #[tool(description = "Render a video of a scene to MP4, headlessly (no window): its throws simulated and played with the scene's clock. The camera is a `shot`, a list of moves played one after another: {\"move\":\"follow\",\"throw\":k,\"after_seconds\":s} trails the grenade until it goes off (plus s seconds); {\"move\":\"orbit\",\"throw\":k,\"radius\":350,\"height\":120,\"seconds\":8,\"degrees\":360} circles horizontally around what the throw left (its smoke, fire or burst), looking at it, starting from the camera's current bearing and easing in; {\"move\":\"thrower\",\"throw\":k,\"seconds\":2} is the thrower's eye; {\"move\":\"hold\",\"camera\":{…},\"seconds\":2} a fixed camera. E.g. follow the flight then a 360° pan around the smoke: shot=[{\"move\":\"follow\",\"throw\":0},{\"move\":\"orbit\",\"throw\":0}]. With a shot, end_seconds may be left out. Alternatively a fixed camera, camera_keyframes or a view of a throw for the whole clip. Give `output` (an absolute .mp4 path) to choose where it is written. Returns a job at once: poll video_status until completed for the path and what each throw did; video_cancel stops it.", output_schema = output_schema::<video::VideoStatus>(), annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    #[tool(description = "Render a video of a scene to MP4, headlessly (no window): its throws simulated and played with the scene's clock. The camera is a `shot`, a list of moves played one after another: {\"move\":\"follow\",\"throw\":k,\"after_seconds\":s} trails the grenade until it goes off (plus s seconds); {\"move\":\"orbit\",\"throw\":k,\"radius\":350,\"height\":120,\"seconds\":8,\"degrees\":360} circles horizontally around what the throw left (its smoke, fire or burst), looking at it, starting from the camera's current bearing and easing in; {\"move\":\"thrower\",\"throw\":k,\"seconds\":2} is the thrower's eye; {\"move\":\"hold\",\"camera\":{…},\"seconds\":2} a fixed camera; {\"move\":\"player\",\"throw\":k} is the recorded player of a throw that has a `player` track (a scene file `nades-demo scene` wrote from a demo), from where the track begins until it ends, through their eye as the game shows it: their arms, gloves and what they hold (the grenade drawn, its pin pulled, thrown; their knife or gun before and after), the crosshair, and the keys they hold down on the frame. E.g. follow the flight then a 360° pan around the smoke: shot=[{\"move\":\"follow\",\"throw\":0},{\"move\":\"orbit\",\"throw\":0}]. With a shot, end_seconds may be left out. Alternatively a fixed camera, camera_keyframes or a view of a throw for the whole clip. Give `output` (an absolute .mp4 path) to choose where it is written. Returns a job at once: poll video_status until completed for the path and what each throw did; video_cancel stops it.", output_schema = output_schema::<video::VideoStatus>(), annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
     pub async fn video_render(
         &self,
         Parameters(params): Parameters<VideoParams>,

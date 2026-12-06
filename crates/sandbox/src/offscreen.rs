@@ -25,6 +25,8 @@ pub struct Staged {
     pub collider: Option<nades_scene::collider::Collider>,
     /// What the map draws, as a collider, for a scripted shot's camera (S36); built only for one.
     pub sight: Option<nades_scene::collider::Collider>,
+    /// The throw whose tracked player the next frames look through: what they hold is drawn in their hands.
+    pub pov: Option<usize>,
 }
 
 /// Puts `scene`'s map on the GPU for frames of `size`, and simulates its throws against the map's collider.
@@ -67,6 +69,7 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
     if let Some(books) = books {
         map.throw.set_flipbooks(&gpu.device, &books);
     }
+
     let (colliders, built) = simulated.join().map_err(|_| anyhow!("the colliders' thread panicked"))?;
     let placed: Vec<Placed> = built.into_iter().zip(&scene.throws).map(|(b, t)| (Arc::new(b), t.start)).collect();
     let collider = colliders.map(|c| c.sight);
@@ -74,7 +77,7 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
         let arcs: Vec<_> = placed.iter().enumerate().map(|(k, (b, _))| b.arc(strong == Some(k))).collect();
         map.throw.set_arcs(&gpu.device, &arcs);
     }
-    Ok(Staged { gpu, map, targets, placed, collider, sight: None })
+    Ok(Staged { gpu, map, targets, placed, collider, sight: None, pov: None })
 }
 
 /// What a throw did, as one JSON line.
@@ -127,7 +130,7 @@ fn draw_with(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: 
 fn draw_into(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: u32, lineup_flash: Option<usize>) -> wgpu::CommandEncoder {
     let size = s.targets.size();
     let samples = if sim::smoking(&s.placed, t) { samples.max(1) } else { 1 };
-    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, t, eye, size, sim::FrameOptions { accumulated: 0, lineup_flash });
+    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, t, eye, size, sim::FrameOptions { accumulated: 0, lineup_flash, pov: s.pov });
     s.map.ready_clouds(&s.gpu.device, &mut s.targets);
     let mut encoder = s.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
     s.map.render_scene(&s.gpu.queue, &mut encoder, &s.targets, eye, material_seconds, &effects);
@@ -173,9 +176,18 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     if let Some(fov) = shot.fov {
         eye.fov_y = fov.to_radians();
     }
+    // through a tracked player's eye: what they hold in their hands, and the frame carries what they hold down
+    let through = (shot.setpos.is_none() && shot.view == Some(ViewName::Player)).then_some(k).filter(|k| s.placed[*k].0.throw.player.is_some());
+    s.pov = through;
     draw(&mut s, &eye, shot.time, 0.0);
     let active = sim::active(&s.placed, shot.time);
-    crate::write_frame(&s.gpu, &s.map, &s.targets, shot.size, shot.out)?;
+    let rects = through.map(|k| sim::hud(&s.placed, k, shot.time, shot.size, true)).unwrap_or_default();
+    let mut hud = (!rects.is_empty()).then(|| nades_render::hud::Hud::new(&s.gpu.device, crate::OFFSCREEN_FORMAT));
+    crate::write_frame_with(&s.gpu, &s.map, &s.targets, shot.size, shot.out, &mut |encoder, target| {
+        if let Some(hud) = &mut hud {
+            hud.draw(&s.gpu.device, &s.gpu.queue, encoder, target, shot.size, &rects);
+        }
+    })?;
     eprintln!("{}: {} at {:.2} s, {} throws, showing {}", shot.out.display(), scene.map, shot.time, s.placed.len(), if active.is_empty() { "no effect".into() } else { active.join(", ") });
     // the file is written and the process ends when this returns (main): tearing the device, the map and the
     // colliders down took 10 ms more of every still
@@ -425,6 +437,7 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     let [camera_ms, record_ms, wait_ms, convert_ms, stills_ms, write_ms] = &mut times;
     let mut stream = stdout_file().context("standard output")?;
     let view = request.view.unwrap_or(ViewName::Follow);
+    let mut hud = s.placed.iter().any(|(b, _)| b.throw.player.is_some()).then(|| nades_render::hud::Hud::new(&s.gpu.device, crate::OFFSCREEN_FORMAT));
     // the frames drawn and waiting to be read, oldest first: number, readback, submission, whether it shows the crosshair
     let mut pending: std::collections::VecDeque<(u32, usize, wgpu::SubmissionIndex, bool)> = Default::default();
     let mut writing_stills = Vec::new();
@@ -449,6 +462,13 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
                 }
                 (None, None) => view_camera(&s, view, request.throw.unwrap_or(0), t)?,
             };
+            // through a tracked player's eye: what they hold is in their hands, and the frame carries the crosshair and
+            // what they hold down
+            s.pov = match &shot {
+                Some(shot) => shot.player(elapsed),
+                None => (request.camera_keyframes.is_empty() && view == ViewName::Player).then(|| request.throw.unwrap_or(0)),
+            };
+            let rects = s.pov.map(|k| sim::hud(&s.placed, k, t, (width, height), true)).unwrap_or_default();
             camera_ms.push(ms(began));
             let recording = Instant::now();
             // a device's first two draws bloom a little unlike every later one (up to 28 levels in 0.5% of the pixels, S41):
@@ -467,6 +487,9 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
                     ..Default::default()
                 });
                 s.map.present(&mut pass, &s.targets);
+            }
+            if let Some(hud) = &mut hud {
+                hud.draw(&s.gpu.device, &s.gpu.queue, &mut encoder, &output.create_view(&Default::default()), (width, height), &rects);
             }
             let rgba_into = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer| {
                 encoder.copy_texture_to_buffer(output.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(height) } }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });

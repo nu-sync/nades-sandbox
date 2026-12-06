@@ -29,6 +29,20 @@ video $request $output='scene.mp4': build
     fps="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("fps", 30))' "$request")"
     ./target/release/nades-sandbox --render-video "$request" | ffmpeg -hide_banner -loglevel error -y -f image2pipe -vcodec png -framerate "$fps" -i pipe:0 -an -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$output"
 
+# A demo's grenade throws, numbered: round, time, side, player, grenade, where it went off. Filters: --player, --grenade, --round.
+demo-throws $demo *args:
+    cargo run --release --bin nades-demo -- list "$demo" {{ args }}
+
+# One of a demo's throws as a video from its player's perspective, their hands and weapon as the game draws them (needs `nades-pack --viewmodel` once): 5 s before the throw to 5 s after it goes off.
+demo-video $demo $throw $output='throw.mp4' $size='1280x720' $fps='30': build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    ./target/release/nades-demo scene "$demo" --throw "$throw" --out "$work/scene.json"
+    python3 -c 'import json,sys; w,h=sys.argv[2].split("x"); json.dump({"scene": json.load(open(sys.argv[1])), "shot": [{"move": "player", "throw": 0}], "width": int(w), "height": int(h), "fps": int(sys.argv[3])}, open(sys.argv[4], "w"))' "$work/scene.json" "$size" "$fps" "$work/request.json"
+    ./target/release/nades-sandbox --render-video "$work/request.json" | ffmpeg -hide_banner -loglevel error -y -f image2pipe -vcodec png -framerate "$fps" -i pipe:0 -an -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$output"
+
 # Render the bare map from a CS2 console camera (comma-separated position and angles).
 render $output $setpos $setang $map='de_cache':
     cargo run --release --bin nades-sandbox -- --render "$output" --map "$map" --setpos "$setpos" --setang "$setang"

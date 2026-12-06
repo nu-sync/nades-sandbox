@@ -9,6 +9,8 @@
 *.vtex_c
 *.duckdb
 *.duckdb.wal
+# demos are the user's data, never committed (nades-demo reads them where they are)
+*.dem
 # cs2-throws files are the user's data
 *.sqlite
 *.sqlite-journal

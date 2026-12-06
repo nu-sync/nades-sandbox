@@ -115,7 +115,7 @@ pub fn read(name: &str, glb: &[u8], images: &Path) -> Result<GrenadeModel> {
     Ok(GrenadeModel { name: name.into(), parts })
 }
 
-fn local_matrix(node: &Value) -> Mat4 {
+pub(crate) fn local_matrix(node: &Value) -> Mat4 {
     if let Some(m) = node["matrix"].as_array() {
         let v: Vec<f32> = m.iter().filter_map(Value::as_f64).map(|x| x as f32).collect();
         if v.len() == 16 {
@@ -148,7 +148,7 @@ fn accessor<'a>(doc: &Value, binary: &'a [u8], index: usize, components: usize) 
     Ok((&binary[start.min(binary.len())..], stride, kind, count))
 }
 
-fn floats(doc: &Value, binary: &[u8], index: usize, components: usize) -> Result<Vec<f32>> {
+pub(crate) fn floats(doc: &Value, binary: &[u8], index: usize, components: usize) -> Result<Vec<f32>> {
     let (bytes, stride, kind, count) = accessor(doc, binary, index, components)?;
     let normalized = doc["accessors"][index]["normalized"].as_bool().unwrap_or(false);
     let mut out = Vec::with_capacity(count * components);
@@ -168,7 +168,7 @@ fn floats(doc: &Value, binary: &[u8], index: usize, components: usize) -> Result
     Ok(out)
 }
 
-fn integers(doc: &Value, binary: &[u8], index: usize) -> Result<Vec<u32>> {
+pub(crate) fn integers(doc: &Value, binary: &[u8], index: usize) -> Result<Vec<u32>> {
     let (bytes, stride, kind, count) = accessor(doc, binary, index, 1)?;
     (0..count)
         .map(|i| {
@@ -185,6 +185,11 @@ fn integers(doc: &Value, binary: &[u8], index: usize) -> Result<Vec<u32>> {
 
 /// A material's base colour image (its factor applied), cut to TEXELS a side; a plain colour without one.
 fn base_color(doc: &Value, material: Option<u64>, binary: &[u8], images: &Path) -> Result<(u32, u32, Vec<u8>)> {
+    base_color_within(doc, material, binary, images, TEXELS)
+}
+
+/// [`base_color`] cut to `texels` a side.
+pub(crate) fn base_color_within(doc: &Value, material: Option<u64>, binary: &[u8], images: &Path, texels: usize) -> Result<(u32, u32, Vec<u8>)> {
     let pbr = material.map(|m| &doc["materials"][m as usize]["pbrMetallicRoughness"]);
     let factor: Vec<f32> = pbr.and_then(|p| p["baseColorFactor"].as_array()).map(|f| f.iter().filter_map(Value::as_f64).map(|x| x as f32).collect()).filter(|f: &Vec<f32>| f.len() == 4).unwrap_or_else(|| vec![1.0; 4]);
     let image = pbr.and_then(|p| p["baseColorTexture"]["index"].as_u64()).and_then(|t| doc["textures"][t as usize]["source"].as_u64()).map(|i| &doc["images"][i as usize]);
@@ -202,7 +207,7 @@ fn base_color(doc: &Value, material: Option<u64>, binary: &[u8], images: &Path) 
         _ => bail!("an image with neither a file nor bytes"),
     };
     let (w, h, rgba) = decode_png(&png)?;
-    let (tw, th) = if w.max(h) > TEXELS { ((w * TEXELS / w.max(h)).max(1), (h * TEXELS / w.max(h)).max(1)) } else { (w, h) };
+    let (tw, th) = if w.max(h) > texels { ((w * texels / w.max(h)).max(1), (h * texels / w.max(h)).max(1)) } else { (w, h) };
     let mut rgba = if (tw, th) == (w, h) { rgba } else { resample::resize_rgba(&rgba, (w, h), (tw, th), resample::Filter::Lanczos) };
     if factor.iter().any(|f| (f - 1.0).abs() > 1e-6) {
         for p in rgba.chunks_exact_mut(4) {

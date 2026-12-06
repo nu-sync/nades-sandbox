@@ -2078,3 +2078,55 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
 - **Decision:** `lineup_render` keeps libx264. `h264_videotoolbox` would take a call to about 3.0 s, but at −1.0 dB
   PSNR-Y, −0.013 SSIM and VMAF 88.2 against 93.5, with no hard cap on size: outside S52's bounds, as S41 found of its
   look. What is left for a clip is fewer frames to encode, which changes the video.
+
+## S66 · A throw from its player's perspective: `nades-demo` writes the track, the scene file (version 2) carries it
+
+- **Decision (2026-12-06, the user's request):** a recorded throw is shown from its player's perspective, from five
+  seconds before the throw to five after the grenade goes off. S31 stands for the app: it reads no demo. The reader is
+  a separate tool in the workspace, `nades-demo` (`crates/demo`, on the awpy crate), which lists a demo's throws and
+  writes one as a scene file; the scene file stays the one port, at version 2, with an optional `player` on a throw
+  (name, side, samples of feet, eye height, pitch, yaw and inputs, and the grenade's recorded `flight`).
+- **In the app:** the `player` view and shot move (the eye; S67 puts the game's hands in it), and the inputs painted on the frame
+  (`nades_render::hud`, a pass over the presented frame, so stills, RGBA and NV12 frames all carry it).
+- **The grenade is the recording's, not simulated.** Flown by the physics from the demo's own launch
+  (`m_vInitialPosition`, `m_vInitialVelocity`), five Mirage throws of the 2026-12-06 MOUZ–Spirit demo went off 0.02
+  (flash), 1.4 (molotov), 12 (HE), 29 and 232 units (smokes with six bounces) from where the demo has them. A clip of
+  what a player did must not land the grenade elsewhere, so a track's `flight` is the path and its end the detonation.
+- **Inputs are derived.** This demo's pawns carry no button mask (`m_nButtonDownMaskPrev` is absent): direction keys
+  are the velocity against the view, jump `m_nLastJumpTick` changing, duck `m_bDesiresDuck`/`m_bDucked`, walk
+  `m_bIsWalking`, the buttons the held grenade's `m_bPinPulled` and `m_flThrowStrength`.
+- **Checked:** throws on Mirage, Ancient and Dust2 written and rendered from the eye through the MCP's
+  `video_render`, frames looked at; the smoke and fire stand where the demo has them.
+- **Not built:** other players, sound.
+
+## S67 · The player view shows the game's own hands: a shared view-model pack, posed by the game's clips
+
+- **Decision (2026-12-06, the user's request, replacing S66's first stand-in figure and its view from behind):** from
+  a player's eye the frame shows what the game shows: the first-person arms, the player's gloves and what they hold.
+  They come from the game's files into a third kind of pack, `<packs>/shared/viewmodel.pack` (`nades-pack
+  --viewmodel`, `nades_pack::viewmodel`), read when a player's view is first shown (270 MB; start-up does not touch it).
+- **What the game has, and how it is read:** the arms are one skinned model (`weapon_arms`, 82 joints, with `wpn`,
+  the bone an item hangs from); a pair of gloves is its own model bound to the same bone names, with a `.viewmodel`
+  mesh; an item is the weapon's one model (CS2 has no separate view models). The first-person clips are
+  `animation/anims/viewmodel/<kind>/<item>/*.vnmclip_c` on `animation/skeletons/characters/viewmodel` plus the item's
+  own skeleton. Source 2 Viewer's CLI exports the models as `.glb` and decompiles a clip to the binary DMX (encoding
+  9) it was compiled from, which `crates/packer/src/dmx.rs` reads; its channels are sampled at the clip's 30 frames a
+  second. A clip's DMX and a model's glb agree bone for bone by name, the glb in metres with glTF's axes.
+- **Drawn:** on the CPU, a clip's bones at the moment, each model's joints from them (a joint the clip does not move,
+  such as a forearm's twist bones, keeps its place under its parent), 20–100 thousand vertices bound to them, then
+  placed at the eye, widened from the map's field of view to the player's `viewmodel_fov`, and drawn by the grenade
+  models' shader in the nearer half of the depth range, so that a wall the player stands against does not cut them.
+- **Which clip:** read off the track (`sim::held`): `draw` for a second when the held item changes, `idle` after;
+  for the thrown grenade `pullpin` from the first tick a mouse button is down, the `throwcharge_*` of that button
+  after it, the `throw_*` from the tick it comes up, the grenade gone from the hand at 0, and the next item 0.45 s on.
+- **From the demo** (`nades-demo`): the active weapon's item definition index a tick (`held`), the pawn's
+  `m_EconGloves` item (`gloves`), `m_flViewmodelFOV` and `m_flViewmodelOffsetX/Y/Z` (`viewmodel`). All three are
+  optional additions to scene version 2, which nothing had been written with yet.
+- **Fetched:** the 2026-12-06 game folder held no `pak01` archive; 171 of the depot's archives (17 GB, manifest
+  67499503218971311, DepotDownloader) hold the models, their textures and the clips.
+- **Checked:** throws on Mirage, Ancient and Dust2 rendered through `--render-video` and looked at: the grenade in
+  the hand, the pin pulled, the left hand out as the game holds a charged throw, the throw, then the knife, AWP or
+  MAC-10 coming up, as the demo's players held them.
+- **Not built:** paint kits (every glove and weapon wears its default material: skinned gloves are plain), the
+  sleeves of a player's agent (bare arms), the game's bob and sway, reloads, shots and inspections, the forearm's
+  twist, and the Push and Skeleton knives' textures, which the CLI does not write (drawn grey).

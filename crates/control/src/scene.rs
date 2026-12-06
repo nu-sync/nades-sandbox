@@ -14,6 +14,11 @@
 //! go, when it is not the movement's own (a jump-throw with forward held drifts at 30); `label` is the author's name
 //! for a throw. A reader takes
 //! any version it knows and refuses a newer one: a change of meaning is a new version.
+//!
+//! Version 2 adds `player` to a throw: a player's track around it ([`PlayerTrack`]), which another application writes
+//! (`nades-demo` reads one out of a demo). The app follows the track with the `player` view: the player's eye, with
+//! the game's hands and what the track says they `held`, and what they held down; with the track's `flight` the grenade is drawn where it was recorded
+//! flying and goes off where it did, instead of being simulated. A version 1 file reads as before.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -21,9 +26,13 @@ use serde::{Deserialize, Serialize};
 use crate::{ControlError, validate_map_id};
 
 pub const FORMAT: &str = "nades-sandbox-scene";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The most throws a scene holds.
 pub const MAX_THROWS: usize = 64;
+/// The most samples a player's track holds (64 seconds at CS2's 64 ticks a second).
+pub const MAX_SAMPLES: usize = 4096;
+/// A standing player's eye above their feet, units (46 crouched).
+pub const STANDING_EYE: f64 = 64.0;
 /// The latest start a throw may have, in seconds.
 pub const MAX_START: f64 = 120.0;
 /// The fastest a player moves along the view as they let go, units a second (a run is 245).
@@ -105,6 +114,165 @@ impl Click {
     }
 }
 
+/// The side a tracked player is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    T,
+    Ct,
+}
+
+/// Something a player holds down. A demo records no keys: `nades-demo` reads forward, back, left and right from which
+/// way the player moves against their view, and the rest from the player's and the grenade's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Input {
+    Forward,
+    Back,
+    Left,
+    Right,
+    Jump,
+    Crouch,
+    Walk,
+    /// The left button: a full throw's.
+    Attack,
+    /// The right button: an underhand lob's (both for a medium throw).
+    Attack2,
+}
+
+/// A player at one moment of their track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlayerSample {
+    /// Seconds from the moment the grenade leaves the hand: negative before it, within ±120.
+    pub t: f64,
+    /// The player's feet in Hammer units.
+    pub feet: [f64; 3],
+    /// The eye above the feet, units: 64 standing, 46 crouched, between on the way.
+    #[serde(default = "standing_eye")]
+    pub eye: f64,
+    /// Degrees, positive looking down.
+    pub pitch: f64,
+    pub yaw: f64,
+    /// What they hold down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<Input>,
+}
+
+fn standing_eye() -> f64 {
+    STANDING_EYE
+}
+
+/// A player around a throw, as another application recorded them: where they stood and looked from some seconds before
+/// the throw until some seconds after the grenade went off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlayerTrack {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<Side>,
+    /// The grenade's recorded flight, a row a moment: `[t, x, y, z]`, seconds from leaving the hand and where it was,
+    /// in time order from 0, ending where it went off. With two rows or more the grenade is drawn along it and what it
+    /// leaves grows from its end; without, the throw is simulated from its technique.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flight: Vec<[f64; 4]>,
+    /// What the player has in the hand, a row a change, in time order: from `t` (seconds from the grenade leaving the
+    /// hand) on, the item of that name. The first-person view draws it in the player's hands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Held>,
+    /// The player's gloves, by the game's name for them (`sporty_gloves`, `slick_gloves`, …); the side's own without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gloves: Option<String>,
+    /// How the player has the game draw their hands (`viewmodel_fov`, `viewmodel_offset_x/y/z`); the game's defaults
+    /// without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewmodel: Option<ViewModel>,
+    /// In time order, at most 4096.
+    pub samples: Vec<PlayerSample>,
+}
+
+/// What a player has in the hand from a moment on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Held {
+    /// Seconds from the grenade leaving the hand.
+    pub t: f64,
+    /// The game's name for the item, without `weapon_`: `smokegrenade`, `flashbang`, `hegrenade`, `molotov`,
+    /// `incgrenade`, `decoy`, `ak47`, `m4a1_silencer`, `usp_silencer`, `knife`, `knife_t`, `knife_karambit`, `c4`, …
+    pub item: String,
+}
+
+/// A player's view model settings, as the game's console has them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewModel {
+    /// `viewmodel_fov`: 54–68.
+    pub fov: f64,
+    /// `viewmodel_offset_x`, `_y`, `_z`.
+    pub offset: [f64; 3],
+}
+
+impl Default for ViewModel {
+    /// The game's own.
+    fn default() -> Self {
+        Self { fov: 60.0, offset: [1.0, 1.0, -1.0] }
+    }
+}
+
+impl PlayerTrack {
+    /// What the player has in the hand `t` seconds from the grenade leaving it.
+    pub fn holding(&self, t: f64) -> Option<&Held> {
+        self.held.iter().rev().find(|h| h.t <= t).or(self.held.first())
+    }
+
+    /// The seconds the track covers, from the grenade leaving the hand: its first and last samples'.
+    pub fn span(&self) -> Option<(f64, f64)> {
+        Some((self.samples.first()?.t, self.samples.last()?.t))
+    }
+
+    /// The player `t` seconds from the grenade leaving the hand: between two samples, on the line between them (the yaw
+    /// the short way round), holding what the earlier one holds; before the first or after the last, that one.
+    pub fn at(&self, t: f64) -> Option<PlayerSample> {
+        let k = self.samples.partition_point(|s| s.t <= t);
+        let (Some(a), Some(b)) = (self.samples.get(k.wrapping_sub(1)), self.samples.get(k)) else {
+            return self.samples.get(k.saturating_sub(1).min(self.samples.len().saturating_sub(1))).cloned();
+        };
+        let w = ((t - a.t) / (b.t - a.t).max(1e-9)).clamp(0.0, 1.0);
+        let mix = |x: f64, y: f64| x + (y - x) * w;
+        let turn = (b.yaw - a.yaw + 540.0).rem_euclid(360.0) - 180.0;
+        Some(PlayerSample { t, feet: std::array::from_fn(|i| mix(a.feet[i], b.feet[i])), eye: mix(a.eye, b.eye), pitch: mix(a.pitch, b.pitch), yaw: a.yaw + turn * w, inputs: a.inputs.clone() })
+    }
+
+    fn validated(self) -> Result<Self, ControlError> {
+        let invalid = |message: &str| ControlError::new("invalid_throw", message, false);
+        if self.samples.is_empty() || self.samples.len() > MAX_SAMPLES {
+            return Err(invalid("A player's track holds 1 to 4096 samples."));
+        }
+        let finite = |s: &PlayerSample| s.feet.iter().chain([&s.t, &s.eye, &s.pitch, &s.yaw]).all(|v| v.is_finite());
+        if !self.samples.iter().all(|s| finite(s) && s.t.abs() <= MAX_START && s.feet.iter().all(|v| v.abs() <= 65_536.0) && (0.0..=96.0).contains(&s.eye) && s.pitch.abs() <= 90.0) {
+            return Err(invalid("A track's samples are finite: t within ±120 s, feet within ±65536, the eye 0–96 above them, pitch within ±90°."));
+        }
+        if self.samples.windows(2).any(|w| w[1].t <= w[0].t) {
+            return Err(invalid("A track's samples are in time order."));
+        }
+        if self.flight.len() > MAX_SAMPLES || self.flight.iter().flatten().any(|v| !v.is_finite() || v.abs() > 65_536.0) || self.flight.first().is_some_and(|f| f[0] < 0.0) || self.flight.iter().any(|f| f[0] > MAX_START) || self.flight.windows(2).any(|w| w[1][0] <= w[0][0]) {
+            return Err(invalid("A track's flight is at most 4096 rows of [t, x, y, z], finite, in time order from 0 to at most 120 s."));
+        }
+        let named = |s: &str| !s.is_empty() && s.len() <= 48 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if self.held.len() > 256 || !self.held.iter().all(|h| h.t.is_finite() && h.t.abs() <= MAX_START && named(&h.item)) || self.held.windows(2).any(|w| w[1].t <= w[0].t) || self.gloves.as_deref().is_some_and(|g| !named(g)) {
+            return Err(invalid("A track's held items are at most 256 rows in time order, each item (and the gloves) a name of a-z, 0-9 and _."));
+        }
+        if self.viewmodel.is_some_and(|v| !(40.0..=90.0).contains(&v.fov) || v.offset.iter().any(|o| !o.is_finite() || o.abs() > 10.0)) {
+            return Err(invalid("A view model's fov is 40–90 and its offsets within ±10."));
+        }
+        if self.name.as_ref().is_some_and(|n| n.chars().count() > 64) {
+            return Err(invalid("A player's name holds at most 64 characters."));
+        }
+        Ok(self)
+    }
+}
+
 /// One throw placed in a scene.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -133,11 +301,14 @@ pub struct SceneThrow {
     /// The author's name for the throw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The player around the throw, as recorded (version 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player: Option<PlayerTrack>,
 }
 
 impl SceneThrow {
     pub fn new(grenade: Grenade, feet: [f64; 3], pitch: f64, yaw: f64) -> Self {
-        Self { grenade, feet, pitch, yaw, crouch: false, movement: Movement::Stand, click: Click::Left, speed: None, start: 0.0, label: None }
+        Self { grenade, feet, pitch, yaw, crouch: false, movement: Movement::Stand, click: Click::Left, speed: None, start: 0.0, label: None, player: None }
     }
 
     /// The throw with its yaw in [-180, 180), or why it cannot be thrown.
@@ -162,6 +333,7 @@ impl SceneThrow {
             return Err(invalid("A label holds at most 120 characters."));
         }
         self.yaw = (self.yaw + 180.0).rem_euclid(360.0) - 180.0;
+        self.player = self.player.map(PlayerTrack::validated).transpose()?;
         Ok(self)
     }
 }
@@ -322,7 +494,7 @@ impl LineupInput {
         if let Some(s) = self.speed {
             technique.speed = Some(s);
         }
-        let throw = SceneThrow { grenade, feet, pitch, yaw, crouch: technique.crouch, movement: technique.movement, click: technique.click, speed: technique.speed, start: 0.0, label: None }.validated()?;
+        let throw = SceneThrow { grenade, feet, pitch, yaw, crouch: technique.crouch, movement: technique.movement, click: technique.click, speed: technique.speed, start: 0.0, label: None, player: None }.validated()?;
         Ok((map, throw, technique))
     }
 }
@@ -368,6 +540,9 @@ pub struct ThrowInput {
     pub start: f64,
     #[serde(default)]
     pub label: Option<String>,
+    /// The player around the throw, as another application recorded them (a scene file's `player`).
+    #[serde(default)]
+    pub player: Option<PlayerTrack>,
 }
 
 impl ThrowInput {
@@ -378,13 +553,13 @@ impl ThrowInput {
             (None, Some(feet), Some(pitch), Some(yaw)) => (feet, pitch, yaw),
             _ => return Err(ControlError::new("invalid_throw", "Give the spot as `console` (setpos …; setang …) or as feet, pitch and yaw, not both.", false)),
         };
-        SceneThrow { grenade: self.grenade, feet, pitch, yaw, crouch: self.crouch, movement: self.movement, click: self.click, speed: self.speed, start: self.start, label: self.label }.validated()
+        SceneThrow { grenade: self.grenade, feet, pitch, yaw, crouch: self.crouch, movement: self.movement, click: self.click, speed: self.speed, start: self.start, label: self.label, player: self.player }.validated()
     }
 }
 
 impl From<SceneThrow> for ThrowInput {
     fn from(t: SceneThrow) -> Self {
-        Self { grenade: t.grenade, console: None, feet: Some(t.feet), pitch: Some(t.pitch), yaw: Some(t.yaw), crouch: t.crouch, movement: t.movement, click: t.click, speed: t.speed, start: t.start, label: t.label }
+        Self { grenade: t.grenade, console: None, feet: Some(t.feet), pitch: Some(t.pitch), yaw: Some(t.yaw), crouch: t.crouch, movement: t.movement, click: t.click, speed: t.speed, start: t.start, label: t.label, player: t.player }
     }
 }
 
@@ -443,6 +618,9 @@ pub struct ThrowReport {
     pub fire_flames: Option<usize>,
     /// The console commands that put a player in this throw's spot and view.
     pub practice: String,
+    /// The flight is its player track's recorded one, not simulated (its bounces are read off the recording's turns).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recorded: bool,
     /// How long the simulation took (ms).
     pub ms: f64,
 }
@@ -454,7 +632,7 @@ pub struct Scene {
     /// Always "nades-sandbox-scene".
     #[serde(default = "format")]
     pub format: String,
-    /// The format's version: 1.
+    /// The format's version: 2 (1 has no player tracks).
     #[serde(default = "version")]
     pub version: u32,
     /// A map ID such as de_mirage.
@@ -524,10 +702,12 @@ pub enum ViewName {
     Follow,
     /// Around what the throw left; it opens on a result shot that sees it.
     Orbit,
+    /// The tracked player's eye, moving as they did; the thrower's where the throw has no track.
+    Player,
 }
 
 impl ViewName {
-    pub const ALL: [ViewName; 4] = [ViewName::Free, ViewName::Thrower, ViewName::Follow, ViewName::Orbit];
+    pub const ALL: [ViewName; 5] = [ViewName::Free, ViewName::Thrower, ViewName::Follow, ViewName::Orbit, ViewName::Player];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -535,6 +715,7 @@ impl ViewName {
             ViewName::Thrower => "thrower",
             ViewName::Follow => "follow",
             ViewName::Orbit => "orbit",
+            ViewName::Player => "player",
         }
     }
 
@@ -546,6 +727,33 @@ impl ViewName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_players_track_reads_back_and_is_followed_between_its_samples() {
+        let sample = |t: f64, x: f64, yaw: f64, inputs: Vec<Input>| PlayerSample { t, feet: [x, 0.0, 0.0], eye: 64.0, pitch: 0.0, yaw, inputs };
+        let track = PlayerTrack { name: Some("someone".into()), side: Some(Side::Ct), flight: vec![[0.0, 1.0, 2.0, 3.0], [0.5, 40.0, 2.0, 9.0]], held: vec![Held { t: -1.0, item: "ak47".into() }, Held { t: -0.4, item: "smokegrenade".into() }], gloves: Some("sporty_gloves".into()), viewmodel: Some(ViewModel { fov: 68.0, offset: [2.5, 0.0, -1.5] }), samples: vec![sample(-1.0, 0.0, 170.0, vec![Input::Forward]), sample(0.0, 100.0, -170.0, vec![Input::Attack]), sample(2.0, 100.0, -170.0, vec![])] };
+        let mut scene = Scene::new("de_mirage");
+        scene.throws.push(SceneThrow { player: Some(track.clone()), ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) });
+        let text = scene.to_json();
+        assert!(text.contains("\"version\": 2") && text.contains("\"side\": \"ct\"") && text.contains("\"forward\""));
+        assert_eq!(Scene::parse(&text).unwrap(), scene);
+        // a version 1 file has no player and reads as version 2 does
+        assert_eq!(Scene::parse(r#"{"version":1,"map":"de_cache","throws":[{"grenade":"he","feet":[0,0,0],"pitch":0,"yaw":0}]}"#).unwrap().throws[0].player, None);
+        // halfway between two samples: halfway along, the yaw across ±180 the short way, the earlier one's inputs
+        let half = track.at(-0.5).unwrap();
+        assert_eq!((half.feet[0], half.inputs.as_slice()), (50.0, [Input::Forward].as_slice()));
+        assert!((half.yaw - 180.0).abs() < 1e-9, "{}", half.yaw);
+        assert_eq!((track.at(-9.0).unwrap().feet[0], track.at(9.0).unwrap().feet[0], track.span()), (0.0, 100.0, Some((-1.0, 2.0))));
+        // what is in the hand: the latest change at or before the moment
+        assert_eq!((track.holding(-0.5).unwrap().item.as_str(), track.holding(0.3).unwrap().item.as_str()), ("ak47", "smokegrenade"));
+        // out of order, or empty, is refused
+        let bad = |samples: Vec<PlayerSample>| Scene { throws: vec![SceneThrow { player: Some(PlayerTrack { samples, ..track.clone() }), ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) }], ..Scene::new("de_mirage") }.validated().unwrap_err().code;
+        assert_eq!(bad(vec![sample(1.0, 0.0, 0.0, vec![]), sample(0.5, 0.0, 0.0, vec![])]), "invalid_throw");
+        assert_eq!(bad(vec![]), "invalid_throw");
+        let backwards = PlayerTrack { flight: vec![[0.5, 0.0, 0.0, 0.0], [0.25, 1.0, 0.0, 0.0]], ..track.clone() };
+        assert_eq!(SceneThrow { player: Some(backwards), ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) }.validated().unwrap_err().code, "invalid_throw");
+        assert_eq!(ViewName::parse("player"), Some(ViewName::Player));
+    }
 
     #[test]
     fn a_scene_reads_back_as_written_and_fills_its_defaults() {
@@ -568,7 +776,7 @@ mod tests {
     fn a_scene_says_what_is_wrong_with_it() {
         let code = |text: &str| Scene::parse(text).unwrap_err();
         assert!(code(r#"{"format":"other","map":"de_cache"}"#).message.contains("format"));
-        assert!(code(r#"{"version":2,"map":"de_cache"}"#).message.contains("version 2"));
+        assert!(code(r#"{"version":3,"map":"de_cache"}"#).message.contains("version 3"));
         assert_eq!(code(r#"{"map":"../x"}"#).code, "invalid_map");
         assert_eq!(code(r#"{"map":"de_cache","throws":[{"grenade":"smoke","feet":[0,0,0],"pitch":95,"yaw":0}]}"#).code, "invalid_throw");
         assert_eq!(code(r#"{"map":"de_cache","throws":[{"grenade":"smoke","feet":[0,0,0],"pitch":0,"yaw":0,"start":-1}]}"#).code, "invalid_throw");

@@ -258,6 +258,9 @@ pub enum ShotMove {
     },
     /// A fixed camera for `seconds`.
     Hold { camera: CameraPose, seconds: f64 },
+    /// `throw`'s tracked player from now until their track ends, through their eye as the game shows it: what they
+    /// hold in their hands, the crosshair, and what they hold down on the frame. The throw needs a `player` track.
+    Player { throw: usize },
 }
 
 fn radius() -> f64 {
@@ -280,7 +283,7 @@ impl ShotMove {
     /// The throw it is about, if any.
     pub fn throw(&self) -> Option<usize> {
         match self {
-            ShotMove::Lineup { throw, .. } | ShotMove::Follow { throw, .. } | ShotMove::Orbit { throw, .. } | ShotMove::Thrower { throw, .. } => Some(*throw),
+            ShotMove::Lineup { throw, .. } | ShotMove::Follow { throw, .. } | ShotMove::Orbit { throw, .. } | ShotMove::Thrower { throw, .. } | ShotMove::Player { throw, .. } => Some(*throw),
             ShotMove::Hold { .. } => None,
         }
     }
@@ -288,7 +291,7 @@ impl ShotMove {
     /// Its length when it has one of its own (a follow lasts as long as the flight).
     pub fn seconds(&self) -> Option<f64> {
         match self {
-            ShotMove::Follow { .. } => None,
+            ShotMove::Follow { .. } | ShotMove::Player { .. } => None,
             ShotMove::Lineup { seconds, .. } => *seconds,
             ShotMove::Orbit { seconds, .. } | ShotMove::Thrower { seconds, .. } | ShotMove::Hold { seconds, .. } => Some(*seconds),
         }
@@ -328,6 +331,7 @@ impl VideoRequest {
                         return Err(invalid("An orbit's radius is 16–4000 units, its height within ±2000, its turn within ±3600°."));
                     }
                     ShotMove::Hold { camera, .. } => *camera = camera.clone().validated()?,
+                    ShotMove::Player { throw, .. } if self.scene.throws[*throw].player.is_none() => return Err(invalid("A player move needs a throw with a `player` track.")),
                     _ => {}
                 }
             }

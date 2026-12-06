@@ -30,7 +30,7 @@ drawn paths. The window shows only the 3D view (`--ui` or F1 for the developer s
 - Every packed map stays on the GPU within an 8 GiB budget (M4); `just bundle` makes a macOS app; the workspace
   checks and lints clean for Windows (DX12) and has not run there (S19–S23).
 - Packs come from the game's files alone: `nades-pack setup <map>` fetches a map from Steam's CS2 depot,
-  `nades-pack <map>` builds its pack, `nades-pack --effects` the smoke noise, fire flipbooks and grenade models once
+  `nades-pack <map>` builds its pack, `nades-pack --effects` the smoke noise, fire flipbooks and grenade models once (and `nades-pack --viewmodel` the first-person arms, gloves, weapons and their clips, for a player's view, S67)
   (S26, S29).
 
 History: the recorded-data features (the lineup library, cs2-throws files, the demo reader, `check`, `--data`, the
@@ -355,8 +355,8 @@ first frame, both steady-frame benches and peak memory with the load average bes
 - **Valve's assets stay on this machine.** Packs, exports and the game files live in the folders the settings name
   (docs/standalone-api.md §8: the packs folder, CS2's folder, the exports in the platform's cache). They are never
   committed, uploaded or shared; rendered images at most.
-- **Nothing reads recorded matches** (S31): throws come from the throw tool, scene files and the MCP tools; tests write
-  their own files.
+- **The app reads no recorded match** (S31): throws come from the throw tool, scene files and the MCP tools; tests
+  write their own files. `nades-demo` (S66) is the one reader of demos, and writes scene files.
 - **Nothing waits for a human:** a missing pack is built.
 
 ## 12. Risks and unknowns

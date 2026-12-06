@@ -38,6 +38,39 @@ S31 removed the recorded-data features from the app:
   and render images and videos, among them `lineup_render`, a lineup found online as an MP4 in one call. The window
   shows only the 3D view; `--ui` or F1 shows the developer shell with the throw tool and the scene's list.
 
+## A throw from its player's perspective (S66)
+
+A throw may carry a `player` track (scene file version 2): who threw it, where they stood and looked a sample at a
+time (`t` seconds from the grenade leaving the hand, feet, eye height, pitch, yaw, what they held down), and the
+grenade's recorded `flight` (`[t, x, y, z]` rows). The app then:
+
+- follows the track with the `player` view (`--view player`, key 5) and the `player` shot move, through the player's
+  eye with the crosshair;
+- draws what the game draws in their hands (S67): its first-person arms, the player's gloves, and the item the track's
+  `held` rows say they hold, posed by the game's own clips. An item comes up (`draw`) and is held (`idle`); the thrown
+  grenade's pin comes out while a mouse button is down (`pullpin`, then `throwcharge_high`, `_mid` or `_low` by the
+  button), it is thrown when the button comes up (`throw_overhand`, `throw_underhand`) and leaves the hand at 0; then
+  the next item comes up. The track's `viewmodel` (the player's `viewmodel_fov` and offsets) places the hands;
+- paints what they hold down on the frame: W A S D, jump, duck, walk, the two mouse buttons;
+- draws the grenade along the recorded flight and grows the smoke or fire where it ended, instead of simulating it
+  (`"recorded": true` in the throw's report; its bounces are read off the flight's turns).
+
+`nades-demo` (`crates/demo`) writes such scenes from a CS2 demo, read with [awpy](https://docs.rs/awpy):
+`nades-demo list match.dem` numbers the demo's throws, `nades-demo scene match.dem --throw n` writes one, from
+`--before` seconds (5) before the grenade leaves the hand until `--after` seconds (5) after it goes off, its track
+starting at 0 s on the scene's clock. A demo records each tick's entities, not the keys: forward, back, left and right
+are the way the player moves against their view (above 40 units a second), jump is the pawn's last jump, duck and walk
+its movement state, and the mouse buttons the grenade in the hand (pin pulled; throw strength 1 left, 0 right, between
+both). What is in the hand is the pawn's active weapon by its item number, the gloves the pawn's, the view model's
+settings the pawn's. The app itself reads no demo; the scene file is still its one port.
+
+The hands come from the shared view-model pack (`<packs>/shared/viewmodel.pack`, `nades-pack --viewmodel`): the
+arms (`weapons/models/shared/arms/weapon_arms`), ten pairs of gloves, six grenades, the guns, the knives and the C4,
+each exported by Source 2 Viewer's CLI with its skin, and each one's `draw`, `idle`, `pullpin` and `throw` clips
+(`animation/anims/viewmodel/…`), which the CLI decompiles to DMX and the packer samples a frame at a time. It is read
+when a player's view is first shown, not at start-up. Its archives are not among those `nades-pack setup <map>`
+fetches: the build names each `pak01` archive it lacks, to fetch with DepotDownloader (about 17 GB for everything).
+
 ## Contracts (crates)
 
 - `crates/physics` (`nades-physics`): `Throw` (grenade, feet, pitch, yaw, crouch, movement, click) → `release()` →
@@ -49,7 +82,7 @@ S31 removed the recorded-data features from the app:
   draws them), and `fire_flames_of(kind, detonation, collider)` for either grenade, since an incendiary's fire is
   smaller and shorter (S33).
 - The app: `crates/sandbox` holds the scene, the throw tool and the views; `crates/control`/`crates/mcp` the agent
-  tools. A scene file is versioned (`"format": "nades-sandbox-scene", "version": 1`).
+  tools. A scene file is versioned (`"format": "nades-sandbox-scene", "version": 2`; version 1 reads as before).
 
 ## Done when (per unit)
 

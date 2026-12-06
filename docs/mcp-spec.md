@@ -48,15 +48,15 @@ checkout or a separate manual. The headless path needs no window: `throws_simula
    visible instance. `diagnostics_get` explains errors or slow operations.
 6. `scene_get`, `scene_set`, `throw_add`, `throw_update` and `throw_remove` read and change the window's scene (each
    returns the scene with what every throw did, once simulated); `time_set` moves or plays its clock; `view_set` shows
-   a throw's view (thrower, follow, orbit) or the free camera; `camera_look_at` points the free camera at a point.
+   a throw's view (thrower, follow, orbit, player) or the free camera; `camera_look_at` points the free camera at a point.
 
-`scene` in the state describes the camera mode (free, thrower, follow, orbit), the number of throws and the selected
+`scene` in the state describes the camera mode (free, thrower, follow, orbit, player), the number of throws and the selected
 one, the clock and where it ends, playback and the effects showing (flight, smoke, fire, flash, he). `scene.loading`
 is true while a map switches in or throws are still being simulated; `scene.notice` explains failures. No tool
 description implies GPU or FPS measurement from CPU submission samples; actual GPU timing remains explicitly
 unavailable until measured.
 
-A scene is a map and its throws (the scene file, `nades-sandbox-scene` version 1, docs/simulator.md, reads as one): each
+A scene is a map and its throws (the scene file, `nades-sandbox-scene` version 2, docs/simulator.md, reads as one): each
 throw a grenade with its spot as CS2's console string (`"console": "setpos x y z; setang pitch yaw 0"`) or the
 player's feet (Hammer units, Z up) with pitch and yaw (degrees, positive pitch down, within ±89), crouch, movement
 (stand, walk, run, jumpthrow, run_jumpthrow), click (left, middle, right), speed (optional: the player's speed along
@@ -153,6 +153,14 @@ The camera may instead be a `shot`: moves played one after another.
   camera rises (up to 480 units) or tries nearer circles; it keeps 24 units from walls and open sky above it (no rooms
   the players never enter), and never comes nearer than what the throw left reaches.
 - `{"move": "thrower", "throw": k, "seconds": 2}` and `{"move": "hold", "camera": {…}, "seconds": 2}`.
+- `{"move": "player", "throw": k}`: the recorded player of a throw that carries a `player` track (a scene file written
+  by `nades-demo scene <demo> --throw n`, docs/simulator.md), from now until the track ends, through their eye as the
+  game shows it: the game's arms and gloves and what they hold (the grenade drawn, its pin pulled, thrown; the knife or
+  gun before and after), the crosshair, who they are, the seconds to or since the grenade left the hand, and the keys
+  they hold down. The grenade flies as the track's `flight` recorded it. A scene `nades-demo` wrote starts its track
+  at 0 s, so `"shot": [{"move": "player", "throw": 0}]` is the whole clip: five seconds before the throw to five after
+  the grenade goes off. The hands need the shared view-model pack (`nades-pack --viewmodel`); without it the view is
+  the same with no hands.
 
 With a shot the clip may end with it (`end_seconds` left out). Instead of a shot: `camera` (fixed), `camera_keyframes`
 (seconds from clip start, the first at 0, yaw the short way) or `view` of `throw` for the whole clip. `output` (an

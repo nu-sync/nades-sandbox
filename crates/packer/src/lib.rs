@@ -25,6 +25,8 @@ pub mod export;
 pub mod geometry;
 pub mod gltf;
 pub mod grenades;
+pub mod viewmodel;
+pub mod dmx;
 pub mod lump;
 pub mod ojson;
 pub mod materials;

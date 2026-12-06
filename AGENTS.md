@@ -6,8 +6,11 @@ nades-sandbox is a generic CS2 map and grenade simulator, driven by an agent thr
 the person says what they want, the agent places throws (CS2 console strings work), asks what they did, and renders
 images and videos; the window shows only the 3D view (`--ui` or F1 for the developer shell). Pick a map, stand
 somewhere, aim, choose how to throw, and see the grenade fly through the map, bounce and go off — the smoke filling around walls, the fire spreading over the floor,
-the flash, the HE. Nothing in it depends on recorded matches; lineup libraries, statistics and demo analysis belong to
-other applications ([docs/simulator.md](docs/simulator.md), decision S31). The maps are packed on this machine from
+the flash, the HE. The app depends on no recorded match; lineup libraries, statistics and demo analysis belong to
+other applications ([docs/simulator.md](docs/simulator.md), decision S31). One of them is in this workspace:
+`nades-demo` (`crates/demo`, S66) reads a CS2 demo with awpy and writes one of its throws as a scene file with the
+player's track, which the app plays from the player's eye as the game shows it: the game's own arms, gloves and
+weapon in their hands (the shared view-model pack, `nades-pack --viewmodel`, S67), their inputs on the frame. The maps are packed on this machine from
 CS2's files (`nades-pack setup <map>`, `nades-pack <map>`). The one generic port is the scene file (JSON: a map and its
 throws, `crates/control/src/scene.rs`), which other applications may write. The physics (`crates/physics`) and the
 effects (`crates/effects`) are used through their public API (`release`, `fly`, `practice_command`; `smoke_grid`,
@@ -28,8 +31,13 @@ cargo clippy --release --workspace --all-targets -- -D warnings
 ./target/release/nades-sandbox --scene <file.json> --time 4 --view orbit --throw 0 --render out.png   # a moment offscreen; what each throw did as JSON
 ./target/release/nades-sandbox --scene <file.json> --report       # what each throw did, no GPU (the MCP's throws_simulate)
 ./target/release/nades-sandbox --scene <file.json> --time 14 --size 2880x1800 --bench-offscreen 330   # a scene's frame time, its smoke in view
+./target/release/nades-demo list <match.dem> --player donk --grenade smoke   # a demo's throws, numbered
+./target/release/nades-demo scene <match.dem> --throw 22 --out throw.json    # one as a scene: the throw, its player's track, its recorded flight
+./target/release/nades-sandbox --scene throw.json --time 4.6 --view player --render pov.png   # the player's eye at a moment, their inputs on it
+just demo-video <match.dem> 22 throw.mp4                    # that throw from the player's perspective, 5 s before to 5 s after
 ./target/release/nades-pack de_cache                        # a map's pack (after any change to crates/pack or crates/packer)
 ./target/release/nades-pack --effects                       # the shared effects pack: the smoke noise and fire flipbooks
+./target/release/nades-pack --viewmodel                     # the shared view-model pack: first-person arms, gloves, weapons and their clips
 ./target/release/nades-pack setup de_vertigo                # fetch a map's files from Steam (DepotDownloader), once
 cargo run --release -p nades-packer --example physics_vs_awpy -- de_cache   # the pack's collider against awpy's mesh
 cargo run --release -p nades-packer --example lump_vs_export -- de_cache    # entities, post, sky, skybox against export_map.py's
@@ -53,14 +61,17 @@ cargo run --release -p nades-render --example upload_memory -- <packs>/de_cache.
 - **Valve's assets stay on this machine.** The game's files (the `[assets] game` folder), the geometry exports (the
   platform cache's `exports/`) and anything built from them (packs, the effects pack) are never committed, uploaded or shared. Rendered
   images at most. `.gitignore` refuses packs, glbs and `.vtex_c` files; keep it that way.
-- **Nothing reads recorded matches.** No demo, cs2-throws file or show-me-the-nades database is read by the app or its
-  tests; throws come from the throw tool, scene files and the MCP tools. Measuring the physics or effects against
+- **The app reads no recorded match.** No demo, cs2-throws file or show-me-the-nades database is read by the app
+  (`crates/sandbox`, `crates/mcp`, and what they depend on) or by any test; throws come from the throw tool, scene files
+  and the MCP tools. Demos are read by `nades-demo` alone, which only writes scene files (`crates/sandbox/tests/standalone.rs`
+  fails if another crate takes the demo parser or the app takes `nades-demo`); a demo is the user's data and is never
+  committed (`.gitignore` refuses `*.dem`). Measuring the physics or effects against
   recorded throws is those crates' own benches' business, with the recorded data local and uncommitted.
 - **Nothing names a sibling checkout.** No path dependency leaves the workspace and no default points at a
   show-me-the-nades checkout beside this one (`crates/sandbox/tests/standalone.rs` fails otherwise); a comparison with
   its web view takes the checkout as `--nades`.
-- **The scene file is a contract.** `crates/control/src/scene.rs` defines version 1; a change of meaning is a new
-  version, and readers refuse versions newer than they know.
+- **The scene file is a contract.** `crates/control/src/scene.rs` defines versions 1 and 2 (2 adds a throw's `player`
+  track); a change of meaning is a new version, and readers refuse versions newer than they know.
 - **Simulation stays off the first frame.** The collider, the effects files and every throw's simulation start after
   the first frame is presented; `--exit-after-first-frame` must not move.
 - **Numbers are measured, not assumed.** A performance claim needs alternated runs (n ≥ 5), the load average beside
@@ -73,6 +84,8 @@ cargo run --release -p nades-render --example upload_memory -- <packs>/de_cache.
 Run the tests and clippy above; `cargo test --release --workspace -- --ignored` adds the checks against the local
 packs, exports and game files. For anything in the simulator (`scene.rs`, `sim.rs`, `offscreen.rs`, the throws' layer),
 render scenes of every grenade kind offscreen on several maps (`--scene … --render`) and look at them; for anything in
+the player tracks (`crates/demo`, a throw's `player`, the player view and move, the view model, the inputs' overlay),
+write a few throws of a local demo as scenes (`nades-demo scene`), render each from the eye, and look at frames; for anything in
 the MCP or the shots (`shot.rs`), act as the agent over stdio (JSON-RPC, as `examples/verify.rs` does) and look at
 frames of the video it makes; and run
 `cargo run --release -p nades-mcp --example verify` with the window on screen. For anything on the start-up path, run

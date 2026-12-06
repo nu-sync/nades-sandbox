@@ -43,6 +43,22 @@ fn every_path_dependency_is_inside_the_workspace() {
     }
 }
 
+/// The app reads no recorded match (S31, S66): the demo parser is `nades-demo`'s alone, and nothing but the workspace's
+/// own manifest names `nades-demo`.
+#[test]
+fn only_the_demo_reader_reads_demos() {
+    let root = root();
+    let mut all = Vec::new();
+    files(&root, &mut all);
+    for manifest in all.iter().filter(|p| p.file_name().is_some_and(|n| n == "Cargo.toml")) {
+        let text = std::fs::read_to_string(manifest).unwrap();
+        let demo = manifest.parent().is_some_and(|dir| dir.ends_with("crates/demo"));
+        let depends_on = |name: &str| text.lines().any(|line| line.trim_start().starts_with(name) && line[line.find(name).unwrap() + name.len()..].trim_start().starts_with(['=', '.']));
+        assert!(demo || !depends_on("awpy"), "{}: only crates/demo reads demos", manifest.display());
+        assert!(demo || !depends_on("nades-demo"), "{}: the app does not take the demo reader", manifest.display());
+    }
+}
+
 #[test]
 fn nothing_names_a_sibling_show_me_the_nades_checkout() {
     let root = root();

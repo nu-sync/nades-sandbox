@@ -45,6 +45,10 @@ impl Shot {
                     let (b, start) = &placed[*throw];
                     (b.detonates_at(*start) + after_seconds - (clip_start + at)).max(0.1)
                 }
+                ShotMove::Player { throw, .. } => {
+                    let (b, start) = &placed[*throw];
+                    (b.tracked(*start).map_or(0.0, |(_, to)| to) - (clip_start + at)).max(0.1)
+                }
                 other => other.seconds().unwrap_or(1.0),
             };
             laid.push((at, at + seconds, m.clone()));
@@ -85,6 +89,15 @@ impl Shot {
         let (k, _) = self.playing(elapsed);
         match self.moves[k].2 {
             ShotMove::Lineup { throw, .. } => Some(throw),
+            _ => None,
+        }
+    }
+
+    /// The throw whose tracked player the camera looks through at `elapsed`.
+    pub fn player(&self, elapsed: f64) -> Option<usize> {
+        let (k, _) = self.playing(elapsed);
+        match self.moves[k].2 {
+            ShotMove::Player { throw } => Some(throw),
             _ => None,
         }
     }
@@ -148,6 +161,10 @@ impl Shot {
                 }
             }
             ShotMove::Thrower { throw, .. } => placed[throw].0.stage.thrower,
+            ShotMove::Player { throw } => {
+                let (b, start) = &placed[throw];
+                b.player_at(*start, t).map_or(b.stage.thrower, |p| sim::views::eye(&p))
+            }
             ShotMove::Hold { camera, .. } => {
                 let eye = DVec3::new(camera.position[0].into(), camera.position[1].into(), f64::from(camera.position[2]) + f64::from(camera.eye_height_units));
                 CsView { eye, pitch: camera.pitch_degrees.into(), yaw: camera.yaw_degrees.into(), fov: camera.vertical_fov_degrees.into() }
@@ -233,6 +250,21 @@ mod tests {
 
     fn placed() -> Vec<Placed> {
         vec![(Arc::new(sim::simulate(&SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -20.0, 0.0), None, DVec3::Z)), 0.5)]
+    }
+
+    #[test]
+    fn a_player_move_is_the_tracks_eye_until_the_track_ends() {
+        use nades_control::scene::{PlayerSample, PlayerTrack};
+        let sample = |t: f64, x: f64| PlayerSample { t, feet: [x, 0.0, 0.0], eye: 64.0, pitch: 5.0, yaw: 90.0, inputs: Vec::new() };
+        let track = PlayerTrack { name: None, side: None, flight: Vec::new(), held: Vec::new(), gloves: None, viewmodel: None, samples: vec![sample(-2.0, -200.0), sample(0.0, 0.0), sample(4.0, 0.0)] };
+        // the throw starts two seconds in, so the track starts with the scene
+        let throw = SceneThrow { start: 2.0, player: Some(track), ..SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -20.0, 90.0) };
+        let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 2.0)];
+        let mut shot = Shot::new(&[ShotMove::Player { throw: 0 }], &placed, 0.0, None);
+        assert!((shot.seconds() - 6.0).abs() < 1e-9, "{}", shot.seconds());
+        assert_eq!(shot.player(1.0), Some(0));
+        let walking = shot.camera(1.0, &placed, 0.0, None);
+        assert!(walking.eye.distance(DVec3::new(-100.0, 0.0, 64.0)) < 1e-9 && walking.yaw == 90.0, "{walking:?}");
     }
 
     #[test]

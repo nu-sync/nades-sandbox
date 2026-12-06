@@ -66,7 +66,7 @@ pub struct Flipbook {
 /// A byte vector as serde's bytes, which postcard writes exactly as it writes a sequence of `u8` (the length as a
 /// varint, then the bytes), so the pack's file is the same; but it reads them in one copy rather than one call a byte.
 /// The effects pack's 36 MB took a still 24-26 ms to read byte by byte, 9-10 ms this way.
-mod bytes {
+pub(crate) mod bytes {
     pub fn serialize<S: serde::Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(v)
     }

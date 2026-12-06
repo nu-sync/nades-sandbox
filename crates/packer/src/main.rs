@@ -11,13 +11,13 @@ use anyhow::{Context as _, Result, bail};
 use nades_pack::scene::{AlphaMode, Semantic, TextureFormat, TextureSource};
 use nades_packer::{Flags, Inputs, Report, build};
 
-const USAGE: &str = "usage: nades-pack <map> | --effects | setup <map>... [--depotdownloader <path>]   [--packs <dir>] [--game <dir>] [--s2v <Source2Viewer-CLI>] [--bunx <bunx>] [--export <glb>] [--unpacked <game/csgo>] [--work <dir>] [--out <pack>]";
+const USAGE: &str = "usage: nades-pack <map> | --effects | --viewmodel | setup <map>... [--depotdownloader <path>]   [--packs <dir>] [--game <dir>] [--s2v <Source2Viewer-CLI>] [--bunx <bunx>] [--export <glb>] [--unpacked <game/csgo>] [--work <dir>] [--out <pack>]";
 
 fn main() -> Result<()> {
     let started = Instant::now();
     let mut args = std::env::args().skip(1);
     let target = match args.next() {
-        Some(t) if t == "--effects" || !t.starts_with('-') => t,
+        Some(t) if t == "--effects" || t == "--viewmodel" || !t.starts_with('-') => t,
         _ => bail!("{USAGE}"),
     };
     let mut flags = Flags::default();
@@ -40,6 +40,9 @@ fn main() -> Result<()> {
     }
     if target == "--effects" {
         return effects(&flags, moved, started);
+    }
+    if target == "--viewmodel" {
+        return viewmodel(&flags, moved, started);
     }
     if target == "setup" {
         return setup(&flags, moved, started);
@@ -77,6 +80,33 @@ fn setup(flags: &Flags, moved: Vec<(String, PathBuf)>, started: Instant) -> Resu
         for line in &done.fetched {
             println!("  fetched {line}");
         }
+    }
+    Ok(())
+}
+
+/// `--viewmodel`: the game's first-person arms, gloves, held items and their clips, from `pak01`, into the shared
+/// view-model pack.
+fn viewmodel(flags: &Flags, moved: Vec<(String, PathBuf)>, started: Instant) -> Result<()> {
+    let inputs = Inputs::with("viewmodel", flags)?;
+    let cli = inputs.cli().with_context(|| nades_packer::no_cli(&inputs))?;
+    let out = match moved.into_iter().find(|(f, _)| f == "--out") {
+        Some((_, out)) => out,
+        None => nades_config::viewmodel_pack(&nades_config::packs(flags.packs.as_deref())?.path),
+    };
+    let models = nades_packer::viewmodel::build(cli, &inputs.pak(), &std::env::temp_dir())?;
+    models.validate().map_err(anyhow::Error::msg)?;
+    let bytes = models.to_bytes();
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let source = nades_pack::Source { map: "viewmodel".into(), game_build: nades_packer::game_build(&inputs.game), export_hash: format!("{:016x}", nades_packer::fnv1a(&bytes)) };
+    nades_pack::write(&out, source.clone(), &[(nades_pack::SectionKind::ViewModels, &bytes)]).with_context(|| format!("writing {}", out.display()))?;
+    println!("viewmodel: {} ({}) in {:.2} s, game build {}", out.display(), mb(std::fs::metadata(&out)?.len()), started.elapsed().as_secs_f64(), source.game_build);
+    let size = |m: &nades_pack::viewmodel::Skinned| format!("{} parts, {} vertices, {} joints", m.parts.len(), m.parts.iter().map(|p| p.positions.len()).sum::<usize>(), m.joints.len());
+    println!("  arms: {}", size(&models.arms));
+    println!("  gloves: {}", models.gloves.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
+    for item in &models.items {
+        println!("  {}: {}; clips {}", item.name, size(&item.model), item.clips.iter().map(|c| format!("{} {:.2} s", c.name, c.seconds())).collect::<Vec<_>>().join(", "));
     }
     Ok(())
 }
