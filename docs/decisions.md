@@ -2186,3 +2186,56 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
   the run (they never were). After the close-up the player's eye plays again, hands and keys with it, from the aim
   to the release, and the chase leaves from there. The option is `until_aim`. Seen on torzsi's jump-thrown molotov
   on Mirage: the close-up is from the ground 0.2 s before the release, then the jump, then the chase.
+
+## S70 · A fire falls off an edge to the floor it can see below
+
+- **Reported ([#7](https://github.com/nu-sync/nades-sandbox/issues/7)):** a molotov on Mirage's A-site box burned on
+  top of the box and nowhere else; in the game the fire comes down onto the floor around it. S33's rule kept a child
+  flame only where the floor was at most 56 units below its parent, so nothing left a box or a ledge.
+- **What recorded fires do** (show-me-the-nades' 26,978 fires, 422,290 flames; the game's code was not read):
+  - 10.8% of fires have a flame more than 56 units below the first, 4.8% more than 100, 0.4% more than 200.
+  - The range is horizontal: the farthest flame is 150 units from the first on the map (molotov) however far it
+    fell; in three dimensions it reaches 290 (99.9%).
+  - The fire goes on below: a fire that falls puts a median of 3 flames down and up to 15 of its 16; two thirds of
+    fallen flames have another fallen flame as their nearest earlier one.
+  - How often a flame steps down a given height, against a simulated fire allowed any drop, is about 0.6–0.8 from 60
+    to 110 units, about 0.45 at 160–170, under 0.3 past 180 and nothing past 230. A plain deeper limit does not give
+    that: at 150 it puts 2,708 flames down where the recorded fires put 2,016 (5,585 molotovs), at 250, 3,232.
+  - On the A box itself: 84 recorded fires start on it (top at −38, floor at −170); 81 fall, a median of 8 flames.
+- **The rule:** a child's floor may lie up to `FALL` (200) below its parent. Past `DROP` (56, a slope or a step, as
+  before) the child must be in sight from the parent's waist (`WAIST`, 12 units up, to the child's waist). A flame
+  back from an edge has the edge in the way; the taller the drop, the nearer the edge the parent must stand, which is
+  the falling share above. A fallen flame spreads like any other. The range, the spacing and the schedule are
+  unchanged, and so is every fire that meets no drop over 56 (the same draws).
+- **Measured** (`cargo run --release -p nades-effects --example fire_drops -- <export>`, every recorded fire that
+  burned 4 s; coverage as S33, recorded covered by simulated / the reverse):
+
+  | | S33 | now |
+  |---|---|---|
+  | molotovs, all 12,315 | 0.743 / 0.754 | 0.750 / 0.751 |
+  | molotovs whose recorded fire fell, 1,077 | 0.611 / 0.697 | 0.673 / 0.668 |
+  | of those, the simulated fell too | 292 | 664 |
+  | molotovs only the simulated fell in | 18 | 97 |
+  | flames fallen, recorded / simulated | 4,417 / 906 | 4,417 / 3,816 |
+  | incendiaries, all 11,032 | 0.796 / 0.745 | 0.798 / 0.744 |
+  | incendiaries whose recorded fire fell, 396 | 0.658 / 0.721 | 0.714 / 0.709 |
+
+  Steps down by height, molotov, 10-unit bins from 80 to 220, recorded then simulated:
+  282 151 110 250 365 278 101 74 257 15 18 10 10 8 / 218 155 130 255 401 195 58 55 273 17 23 14 5 5.
+  - Per map (`effects_check --per-map 400`, molotov): Ancient 0.757/0.752 → 0.760/0.754, Anubis 0.747/0.769 →
+    0.748/0.766, Cache 0.720/0.713 → 0.728/0.716, Dust II 0.759/0.768 → 0.758/0.767, Inferno 0.743/0.755 →
+    0.751/0.754, Mirage 0.750/0.768 → 0.761/0.761, Nuke 0.724/0.749 → 0.731/0.733. Nuke's simulated flames are
+    covered less (−0.016): it has the most edges, and ours fall at some the recorded did not.
+  - By spot (`--near <map>:<x>:<y>`, fires starting within 45 units; fell recorded / simulated, median flames
+    below): Mirage A box 36 / 34 of 49, 8 / 9; Nuke hut roof 166 / 159 of 167, 4 / 4; Inferno 30 / 28 of 30,
+    12 / 14; Dust II B boxes 23 / 22 of 23, 4 / 3; Mirage B 47 / 40 of 48, 4 / 3; Cache 28 / 16 of 45, 1 / 0.
+- **Tried:** the sight from 8 units up (fewer falls: 3,376 flames, fell-fire coverage 0.668 / 0.673), from 16
+  (4,024; 0.674 / 0.663), from 24, 40 and 64 (too many); `FALL` of 180 and 220 (the same scores; 200 fits the bins
+  from 170 to 220 best); no sight test at any limit (above).
+- **Left:** recorded fires fall earlier in the fire (slots 3–5) and ours later, and ours more often puts ten or more
+  flames down: the game's tree is not ours. Flames catch on the same schedule whether or not they fell. Where the
+  awpy mesh lacks a prop the game burns on, the recorded fire steps 40–80 down and ours cannot.
+- **Seen:** the issue's molotov from one camera before and after (fire on the box top alone; fire on the top and on
+  the floor on both open sides), and the fall at Nuke's hut, Inferno and Dust II's B boxes.
+- **Checks:** `fire.rs`'s tests (a ledge the fire sees over, a floor too wide to see past, a 240-unit drop, stairs);
+  `tests/fixture.rs` unchanged and passing.

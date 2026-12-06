@@ -43,6 +43,7 @@ just demo-video <match.dem> 22 throw.mp4                    # that throw: the pl
 cargo run --release -p nades-packer --example physics_vs_awpy -- de_cache   # the pack's collider against awpy's mesh
 cargo run --release -p nades-packer --example lump_vs_export -- de_cache    # entities, post, sky, skybox against export_map.py's
 cargo run --release -p nades-packer --example effects_vs_web                # the effects against cs2_effects.py's
+cargo run --release -p nades-effects --example fire_drops -- <export>      # fires that fall off edges, simulated against recorded (S70)
 cargo run --release -p nades-render --example nv12_vs_ffmpeg                # a video's NV12 from the GPU against FFmpeg's, byte for byte
 cargo run --release -p nades-packer --example pack_diff -- <a.pack> <b.pack>  # what differs between two packs of a map
 python3 bench/startup.py                                    # first frame (median of 9), steady frames, memory, load averages
