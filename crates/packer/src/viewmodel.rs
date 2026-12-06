@@ -122,33 +122,132 @@ fn cli_run(cli: &Path, pak: &Path, work: &Path, args: &[&str]) -> Result<()> {
 fn export(cli: &Path, pak: &Path, work: &Path, entry: &str) -> Result<Skinned> {
     let glb = work.join("model.glb");
     cli_run(cli, pak, work, &["-f", entry, "-d", "--gltf_export_format", "glb", "--gltf_export_materials", "--gltf_textures_adapt", "-o", &glb.to_string_lossy()])?;
-    let model = read(&std::fs::read(&glb).with_context(|| format!("{entry} exported nothing"))?, work)?;
+    let bytes = std::fs::read(&glb).with_context(|| format!("{entry} exported nothing"))?;
+    let lacked = lacked_archives(&bytes, work, pak);
+    ensure!(lacked.is_empty(), "{entry}'s textures are in {}, which the game folder lacks or holds damaged", lacked.into_iter().collect::<Vec<_>>().join(", "));
+    let model = read(&bytes, work)?;
     ensure!(!model.parts.is_empty(), "{entry} exported no skinned mesh");
     Ok(model)
+}
+
+/// The `pak01` archives behind the textures the export named and did not write: those the game folder lacks, and
+/// those it holds whose bytes for the texture read wrong (holes from a download cut short). The CLI passes over
+/// such a texture without a word, and the part would be drawn grey. The image's file name is the texture entry's
+/// (`<name>.png` from `…/<name>.vtex_c`), which the index places in an archive; a texture that reads right and
+/// still was not written is the CLI's own doing, and stays grey.
+fn lacked_archives(glb: &[u8], images: &Path, pak: &Path) -> std::collections::BTreeSet<String> {
+    let json = glb.get(12..16).map(|h| u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize).and_then(|n| glb.get(20..20 + n));
+    let Some(doc) = json.and_then(|j| serde_json::from_slice::<Value>(j).ok()) else { return Default::default() };
+    let unwritten: Vec<String> = doc["images"].as_array().into_iter().flatten().filter_map(|i| i["uri"].as_str()).filter(|uri| !images.join(uri).is_file()).filter_map(|uri| Some(format!("/{}.vtex_c", uri.strip_suffix(".png")?))).collect();
+    if unwritten.is_empty() {
+        return Default::default();
+    }
+    let Ok(index) = nades_source2::vpk::Vpk::open(pak) else { return Default::default() };
+    index
+        .entries()
+        .iter()
+        .filter(|e| e.archive != nades_source2::vpk::IN_DIRECTORY && unwritten.iter().any(|u| e.path.ends_with(u.as_str())))
+        .filter(|e| !index.archive_path(e.archive).is_file() || index.read_checked(&e.path).is_err())
+        .filter_map(|e| Some(index.archive_path(e.archive).file_name()?.to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// The view models being made, a piece at a time: a piece that exported is kept, so that a round after more of the
+/// game's archives are fetched ([`crate::setup::viewmodel`]) exports only what failed before.
+pub struct Builder<'a> {
+    pub cli: &'a Path,
+    pub pak: &'a Path,
+    dir: std::path::PathBuf,
+    /// The items wanted, of [`ITEMS`].
+    wanted: &'a [(&'a str, &'a str, &'a str)],
+    arms: Option<Skinned>,
+    gloves: Vec<Option<Skinned>>,
+    items: Vec<Option<Item>>,
+}
+
+impl<'a> Builder<'a> {
+    pub fn new(cli: &'a Path, pak: &'a Path, dir: &Path, wanted: &'a [(&'a str, &'a str, &'a str)]) -> Self {
+        Self { cli, pak, dir: dir.join(format!("nades-viewmodel-{}", std::process::id())), wanted, arms: None, gloves: vec![None; GLOVES.len()], items: vec![None; wanted.len()] }
+    }
+
+    /// Exports every piece not made yet; what could not be, each as a piece's name and why.
+    pub fn round(&mut self) -> Vec<(String, String)> {
+        let mut failed = Vec::new();
+        let mut note = |name: &str, e: anyhow::Error| failed.push((name.to_string(), format!("{e:#}")));
+        if self.arms.is_none() {
+            match export(self.cli, self.pak, &self.dir.join("arms"), ARMS) {
+                Ok(m) => self.arms = Some(m),
+                Err(e) => note("arms", e),
+            }
+        }
+        for (k, (name, model)) in GLOVES.iter().enumerate().filter(|(k, _)| self.gloves[*k].is_none()).collect::<Vec<_>>() {
+            match export(self.cli, self.pak, &self.dir.join(model), &format!("agents/models/shared/arms/{model}/{model}.vmdl_c")) {
+                Ok(m) => self.gloves[k] = Some(m),
+                Err(e) => note(name, e),
+            }
+        }
+        for (k, (name, model, folder)) in self.wanted.iter().enumerate().filter(|(k, _)| self.items[*k].is_none()).collect::<Vec<_>>() {
+            let made = export(self.cli, self.pak, &self.dir.join(name), &format!("weapons/models/{model}.vmdl_c")).and_then(|model| Ok(Item { name: (*name).into(), model, clips: clips(self.cli, self.pak, &self.dir.join(format!("{name}-clips")), folder)? }));
+            match made {
+                Ok(item) => self.items[k] = Some(item),
+                Err(e) => note(name, e),
+            }
+        }
+        failed
+    }
+
+    /// What was made: the arms are needed; gloves and items that never exported are left out.
+    pub fn finish(mut self) -> Result<ViewModels> {
+        let gloves = GLOVES.iter().zip(std::mem::take(&mut self.gloves)).filter_map(|((name, _), m)| Some((name.to_string(), m?))).collect();
+        Ok(ViewModels { version: VERSION, arms: self.arms.take().context("the first-person arms did not export")?, gloves, items: std::mem::take(&mut self.items).into_iter().flatten().collect() })
+    }
+}
+
+impl Drop for Builder<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 /// Everything `cli` can export from `pak`, in scratch folders under `dir`; a pair of gloves or an item it cannot is
 /// left out, said on stderr.
 pub fn build(cli: &Path, pak: &Path, dir: &Path) -> Result<ViewModels> {
-    let dir = dir.join(format!("nades-viewmodel-{}", std::process::id()));
-    let arms = export(cli, pak, &dir.join("arms"), ARMS).context("the first-person arms")?;
-    let mut gloves = Vec::new();
-    for (name, model) in GLOVES {
-        match export(cli, pak, &dir.join(model), &format!("agents/models/shared/arms/{model}/{model}.vmdl_c")) {
-            Ok(m) => gloves.push((name.to_string(), m)),
-            Err(e) => eprintln!("viewmodel: {name}: {e:#} (the arms' own gloves are drawn)"),
-        }
+    let mut builder = Builder::new(cli, pak, dir, &ITEMS);
+    for (name, why) in builder.round() {
+        eprintln!("viewmodel: {name}: {why} ({})", if name == "arms" { "nothing can be drawn without them" } else { "left out: the hands are empty or wear the arms' own gloves" });
     }
-    let mut items = Vec::new();
-    for (name, model, clips) in ITEMS {
-        let made = export(cli, pak, &dir.join(name), &format!("weapons/models/{model}.vmdl_c")).and_then(|model| Ok(Item { name: name.into(), model, clips: self::clips(cli, pak, &dir.join(format!("{name}-clips")), clips)? }));
-        match made {
-            Ok(item) => items.push(item),
-            Err(e) => eprintln!("viewmodel: {name}: {e:#} (the hands are empty while it is held)"),
-        }
+    builder.finish()
+}
+
+/// The `pak01` entries the view models are made from, as far as their names say: the models, each item's clips and
+/// the skeletons. Their textures are named by the models' materials, which only an export finds.
+pub fn entries(pak: &nades_source2::vpk::Vpk, wanted: &[(&str, &str, &str)]) -> Vec<String> {
+    let mut exact: Vec<String> = vec![ARMS.to_string()];
+    exact.extend(GLOVES.iter().map(|(_, model)| format!("agents/models/shared/arms/{model}/{model}.vmdl_c")));
+    exact.extend(wanted.iter().map(|(_, model, _)| format!("weapons/models/{model}.vmdl_c")));
+    let mut under: Vec<String> = vec!["animation/skeletons/".to_string()];
+    under.extend(wanted.iter().map(|(_, _, folder)| format!("animation/anims/viewmodel/{folder}/")));
+    pak.entries().iter().map(|e| &e.path).filter(|p| exact.iter().any(|x| x == *p) || under.iter().any(|u| p.starts_with(u.as_str()))).cloned().collect()
+}
+
+/// Writes the pack, whole or not at all (a `.partial` beside it, then renamed), and returns its size.
+pub fn write(out: &Path, models: &ViewModels, game: &Path) -> Result<u64> {
+    models.validate().map_err(anyhow::Error::msg)?;
+    let bytes = models.to_bytes();
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(ViewModels { version: VERSION, arms, gloves, items })
+    let source = nades_pack::Source { map: "viewmodel".into(), game_build: crate::game_build(game), export_hash: format!("{:016x}", crate::fnv1a(&bytes)) };
+    nades_pack::write(out, source, &[(nades_pack::SectionKind::ViewModels, &bytes)]).with_context(|| format!("writing {}", out.display()))?;
+    Ok(std::fs::metadata(out)?.len())
+}
+
+/// One line a piece of what a pack holds.
+pub fn describe(models: &ViewModels) -> Vec<String> {
+    let size = |m: &Skinned| format!("{} parts, {} vertices, {} joints", m.parts.len(), m.parts.iter().map(|p| p.positions.len()).sum::<usize>(), m.joints.len());
+    let mut lines = vec![format!("arms: {}", size(&models.arms)), format!("gloves: {}", models.gloves.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "))];
+    lines.extend(models.items.iter().map(|item| format!("{}: {}; clips {}", item.name, size(&item.model), item.clips.iter().map(|c| format!("{} {:.2} s", c.name, c.seconds())).collect::<Vec<_>>().join(", "))));
+    lines
 }
 
 /// A skinned model from a `.glb` whose images are files in `images`: the meshes named `….viewmodel` where the model
