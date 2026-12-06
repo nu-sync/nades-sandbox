@@ -1,7 +1,8 @@
 //! A molotov's or incendiary's spread, simulated on the collider: CS2's inferno grows a tree of flames out from where
-//! the grenade broke, each a step from an earlier one, over floors and stairs but not through walls or off drops, no
-//! closer to another than a minimum spacing and no further than a range from the first. The numbers are measured from
-//! recorded fires (S33).
+//! the grenade broke, each a step from an earlier one, over floors and stairs but not through walls, no closer to
+//! another than a minimum spacing and no further than a range from the first. A flame at an edge sends a child down
+//! to the floor it can see below (off a box, a ledge), and the fire goes on from there. The numbers are measured from
+//! recorded fires (S33, S70).
 
 use glam::DVec3;
 use nades_scene::collider::Collider;
@@ -46,10 +47,12 @@ impl Spread {
     }
 }
 
-/// How far up a flame climbs to a child (stairs, a kerb) and how far down it follows a slope or step before the drop
-/// stops it.
+/// How far up a flame climbs to a child (stairs, a kerb) and how far down it follows a slope or step.
 pub const CLIMB: f64 = 40.0;
 pub const DROP: f64 = 56.0;
+/// How far down a child falls off an edge. Past `DROP` it must be in sight of its parent: a flame back from the edge
+/// has the edge in the way, and the taller the drop the nearer the edge it must be.
+pub const FALL: f64 = 200.0;
 /// Height above the floor the spread tests walls at.
 const WAIST: f64 = 12.0;
 /// How far below the detonation the first flame finds its floor.
@@ -108,13 +111,21 @@ pub fn flames_with(spread: &Spread, detonation: DVec3, collider: &Collider) -> V
         if (target - first).truncate().length() > spread.range {
             continue;
         }
-        let Some(z) = collider.floor_below(DVec3::new(target.x, target.y, from.z + CLIMB + WAIST), CLIMB + WAIST + DROP) else { continue };
+        let Some(z) = collider.floor_below(DVec3::new(target.x, target.y, from.z + CLIMB + WAIST), CLIMB + WAIST + FALL) else { continue };
         let child = DVec3::new(target.x, target.y, z);
         // a wall between the parent and the child stops it: the way is open at the parent's waist, or, up stairs, at
         // the child's
         let open_at = |height: f64| !collider.blocked(DVec3::new(from.x, from.y, height + WAIST), dir, length);
         if !(open_at(from.z) || (z > from.z && open_at(z))) {
             continue;
+        }
+        // off an edge: only to a floor the parent sees from its waist
+        if z < from.z - DROP {
+            let eye = from + DVec3::Z * WAIST;
+            let to = child + DVec3::Z * WAIST - eye;
+            if collider.blocked(eye, to.normalize(), to.length()) {
+                continue;
+            }
         }
         if at.iter().any(|p| p.distance(child) < spread.spacing) {
             continue;
@@ -175,10 +186,25 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_stops_it_and_stairs_do_not() {
-        // the floor ends 40 units to the +x side, 160 units above the ground below
-        let ledge = world(|x, _, z| z < 8 || (z < 16 && x < 18));
-        let fire = flames(FireKind::Molotov, DVec3::new(0.0, 0.0, 10.0), &ledge);
+    fn a_fire_falls_off_a_ledge_it_can_see_over_and_goes_on_below() {
+        // the floor ends 40 units to the +x side, 80 units above the ground below; the grenade breaks 4 from the edge
+        let ledge = world(|x, _, z| z < 12 || (z < 16 && x < 18));
+        let fire = flames(FireKind::Molotov, DVec3::new(36.0, 0.0, 10.0), &ledge);
+        let below: Vec<&Flame> = fire.iter().filter(|f| f.pos[2] < -40.0).collect();
+        assert!(below.len() >= 2 && below.len() < fire.len(), "{:?}", fire.iter().map(|f| f.pos).collect::<Vec<_>>());
+        assert!(below.iter().all(|f| (f.pos[2] + 80.0).abs() < 1e-6 && x_of(f) > 40.0));
+        assert!(fire.iter().all(|f| (DVec3::from_array(f.pos).truncate() - glam::DVec2::new(36.0, 0.0)).length() <= 150.0 + 1e-9), "the fall does not count against the range");
+        // from the middle of a wide floor the edge hides the ground: nothing falls from 180 units back
+        let wide = world(|x, _, z| z < 12 || (z < 16 && x < 22));
+        let far: Vec<Flame> = flames(FireKind::Incendiary, DVec3::new(-60.0, 0.0, 10.0), &wide);
+        assert!(far.iter().all(|f| f.pos[2].abs() < 1e-6), "{:?}", far.iter().map(|f| f.pos).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_taller_drop_stops_it_and_stairs_do_not() {
+        // the floor ends 40 units to the +x side, 240 units above the ground below
+        let cliff = world(|x, _, z| z < 4 || (z < 16 && x < 18));
+        let fire = flames(FireKind::Molotov, DVec3::new(0.0, 0.0, 10.0), &cliff);
         assert!(fire.iter().all(|f| f.pos[2].abs() < 1e-6), "{:?}", fire.iter().map(|f| f.pos).collect::<Vec<_>>());
         // stairs up to +x: a 20-unit step every 40 units
         let stairs = world(|x, _, z| z < 16 + ((x - 16).max(0) / 2).min(4));
