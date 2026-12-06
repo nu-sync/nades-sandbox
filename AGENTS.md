@@ -10,7 +10,7 @@ the flash, the HE. The app depends on no recorded match; lineup libraries, stati
 other applications ([docs/simulator.md](docs/simulator.md), decision S31). One of them is in this workspace:
 `nades-demo` (`crates/demo`, S66) reads a CS2 demo with awpy and writes one of its throws as a scene file with the
 player's track, which the app plays from the player's eye as the game shows it: the game's own arms, gloves and
-weapon in their hands (the shared view-model pack, `nades-pack --viewmodel`, S67), their inputs on the frame. The maps are packed on this machine from
+weapon in their hands (the shared view-model pack, `nades-pack setup viewmodel`, S67, S68), their inputs on the frame. The maps are packed on this machine from
 CS2's files (`nades-pack setup <map>`, `nades-pack <map>`). The one generic port is the scene file (JSON: a map and its
 throws, `crates/control/src/scene.rs`), which other applications may write. The physics (`crates/physics`) and the
 effects (`crates/effects`) are used through their public API (`release`, `fly`, `practice_command`; `smoke_grid`,
@@ -34,10 +34,11 @@ cargo clippy --release --workspace --all-targets -- -D warnings
 ./target/release/nades-demo list <match.dem> --player donk --grenade smoke   # a demo's throws, numbered
 ./target/release/nades-demo scene <match.dem> --throw 22 --out throw.json    # one as a scene: the throw, its player's track, its recorded flight
 ./target/release/nades-sandbox --scene throw.json --time 4.6 --view player --render pov.png   # the player's eye at a moment, their inputs on it
-just demo-video <match.dem> 22 throw.mp4                    # that throw from the player's perspective, 5 s before to 5 s after
+just demo-video <match.dem> 22 throw.mp4                    # that throw: the player's eye for 5 s, then the aim and the grenade followed, the round's other grenades on the map
 ./target/release/nades-pack de_cache                        # a map's pack (after any change to crates/pack or crates/packer)
 ./target/release/nades-pack --effects                       # the shared effects pack: the smoke noise and fire flipbooks
-./target/release/nades-pack --viewmodel                     # the shared view-model pack: first-person arms, gloves, weapons and their clips
+./target/release/nades-pack setup viewmodel                 # the shared view-model pack, from nothing: fetches its archives, builds it; run again, it does what is left
+./target/release/nades-pack --viewmodel                     # the view-model pack's build alone, from archives already fetched
 ./target/release/nades-pack setup de_vertigo                # fetch a map's files from Steam (DepotDownloader), once
 cargo run --release -p nades-packer --example physics_vs_awpy -- de_cache   # the pack's collider against awpy's mesh
 cargo run --release -p nades-packer --example lump_vs_export -- de_cache    # entities, post, sky, skybox against export_map.py's
@@ -78,6 +79,11 @@ cargo run --release -p nades-render --example upload_memory -- <packs>/de_cache.
   them (`sysctl -n vm.loadavg`), and the stage marks. A newly built binary's first launch includes macOS checking the
   executable (0.3–14 s here, longer under load); leave that run out of medians.
 - **Commit only when asked.**
+- **A pull request carries its own evidence.** The repository (`nu-sync/nades-sandbox`) is public and has no CI, so
+  the description is the record: the result in the title, numbers as main beside the branch, each change by its
+  decision's number (S53…), a "Checked" list of the commands run and a "Not run" list (`gh pr view 4` and `6` are the
+  pattern). A change to what the app draws attaches a still or clip of it (`gh pr create --attach`); only the app's
+  own renders are uploaded, and a reference from the game is linked, never uploaded.
 
 ## Before claiming a change works
 

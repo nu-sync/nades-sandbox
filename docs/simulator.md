@@ -45,7 +45,13 @@ time (`t` seconds from the grenade leaving the hand, feet, eye height, pitch, ya
 grenade's recorded `flight` (`[t, x, y, z]` rows). The app then:
 
 - follows the track with the `player` view (`--view player`, key 5) and the `player` shot move, through the player's
-  eye with the crosshair;
+  eye with the crosshair; a video goes from that eye into the lineup's flow as the grenade leaves the hand (the
+  `player` move `until_aim`, then the `lineup` move `after_player`: the clock held on a close-up of the aim, taken
+  before a jump-throw's jump or a run-up, the player's eye again until the release, the grenade followed, what it
+  leaves), with nothing of the player drawn once the grenade has left the hand (S69);
+- shows the round's other grenades: `nades-demo scene` writes every throw of the round that is in the air, or whose
+  smoke or fire could still stand, while the player is watched, each with its recorded flight at its own second on
+  the scene's clock, which begins with the earliest of them (S69);
 - draws what the game draws in their hands (S67): its first-person arms, the player's gloves, and the item the track's
   `held` rows say they hold, posed by the game's own clips. An item comes up (`draw`) and is held (`idle`); the thrown
   grenade's pin comes out while a mouse button is down (`pullpin`, then `throwcharge_high`, `_mid` or `_low` by the
@@ -64,12 +70,13 @@ its movement state, and the mouse buttons the grenade in the hand (pin pulled; t
 both). What is in the hand is the pawn's active weapon by its item number, the gloves the pawn's, the view model's
 settings the pawn's. The app itself reads no demo; the scene file is still its one port.
 
-The hands come from the shared view-model pack (`<packs>/shared/viewmodel.pack`, `nades-pack --viewmodel`): the
+The hands come from the shared view-model pack (`<packs>/shared/viewmodel.pack`, `nades-pack setup viewmodel`): the
 arms (`weapons/models/shared/arms/weapon_arms`), ten pairs of gloves, six grenades, the guns, the knives and the C4,
 each exported by Source 2 Viewer's CLI with its skin, and each one's `draw`, `idle`, `pullpin` and `throw` clips
 (`animation/anims/viewmodel/…`), which the CLI decompiles to DMX and the packer samples a frame at a time. It is read
 when a player's view is first shown, not at start-up. Its archives are not among those `nades-pack setup <map>`
-fetches: the build names each `pak01` archive it lacks, to fetch with DepotDownloader (about 17 GB for everything).
+fetches: `nades-pack setup viewmodel` fetches them and builds the pack in one command that can be run again at any
+point (about 17 GB of archives for everything, 4.3 GB with `--grenades-only`; [docs/setup.md](setup.md)).
 
 ## Contracts (crates)
 

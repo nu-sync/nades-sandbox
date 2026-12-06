@@ -33,14 +33,14 @@ video $request $output='scene.mp4': build
 demo-throws $demo *args:
     cargo run --release --bin nades-demo -- list "$demo" {{ args }}
 
-# One of a demo's throws as a video from its player's perspective, their hands and weapon as the game draws them (needs `nades-pack --viewmodel` once): 5 s before the throw to 5 s after it goes off.
+# One of a demo's throws as a video from its player's perspective, their hands and weapon as the game draws them (needs `just viewmodel` once), the round's other grenades on the map: from 5 s before the throw through their eye, then, as it leaves the hand, the close-up of the aim and the grenade followed to what it leaves.
 demo-video $demo $throw $output='throw.mp4' $size='1280x720' $fps='30': build
     #!/usr/bin/env bash
     set -euo pipefail
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
     ./target/release/nades-demo scene "$demo" --throw "$throw" --out "$work/scene.json"
-    python3 -c 'import json,sys; w,h=sys.argv[2].split("x"); json.dump({"scene": json.load(open(sys.argv[1])), "shot": [{"move": "player", "throw": 0}], "width": int(w), "height": int(h), "fps": int(sys.argv[3])}, open(sys.argv[4], "w"))' "$work/scene.json" "$size" "$fps" "$work/request.json"
+    python3 -c 'import json,sys; w,h=sys.argv[2].split("x"); json.dump({"scene": json.load(open(sys.argv[1])), "shot": [{"move": "player", "throw": 0, "until_aim": True}, {"move": "lineup", "throw": 0, "after_player": True}], "width": int(w), "height": int(h), "fps": int(sys.argv[3])}, open(sys.argv[4], "w"))' "$work/scene.json" "$size" "$fps" "$work/request.json"
     ./target/release/nades-sandbox --render-video "$work/request.json" | ffmpeg -hide_banner -loglevel error -y -f image2pipe -vcodec png -framerate "$fps" -i pipe:0 -an -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$output"
 
 # Render the bare map from a CS2 console camera (comma-separated position and angles).
@@ -74,6 +74,10 @@ pack $map='de_cache': build
 effects: build
     ./target/release/nades-pack --effects
 
+# Everything a player's view needs, from nothing: fetches the view models' archives and builds their pack. Run it again at any time; `just viewmodel --grenades-only` is the small one (4.3 GB instead of 17).
+viewmodel *args: build
+    ./target/release/nades-pack setup viewmodel {{ args }}
+
 # Show the settings, the tools packing needs and the packed maps.
 doctor:
     #!/usr/bin/env bash
@@ -97,6 +101,7 @@ doctor:
         echo "packed maps:"
         for p in "$packs"/*.pack; do [ -e "$p" ] && printf '  %-12s %s\n' "$(basename "$p" .pack)" "$(du -h "$p" | cut -f1)"; done
         ok "shared effects pack" "$packs/shared/effects.pack"
+        ok "shared view-model pack (just viewmodel)" "$packs/shared/viewmodel.pack"
     fi
 
 # Build the macOS app bundle (target/release/bundle/macos/Nades Sandbox.app), signed for this machine.

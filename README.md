@@ -40,8 +40,10 @@ Through MCP, for more control:
   grenade, an orbit of the result) and cameras;
 - **scene files** (JSON, `"format": "nades-sandbox-scene"`, version 2), the generic port other applications can write;
 - **a throw from its player's perspective**: `nades-demo` reads a CS2 demo and writes one of its throws as a scene file
-  with the player's track; the app plays it through their eye, the game's arms, gloves and weapon in their hands, from five seconds before the
-  throw to five after the grenade goes off, with the keys they hold down on the frame (`just demo-video match.dem 22`).
+  with the player's track; the app plays it through their eye, the game's arms, gloves and weapon in their hands and the keys they hold down on
+  the frame, from five seconds before the throw, with the round's other smokes and fires on the map as they saw them;
+  as the grenade leaves the hand the video stops on what they aimed at, then follows the grenade to what it leaves
+  (`just demo-video match.dem 22`).
 
 `--ui` (or F1 in the window) shows the developer shell: the throw tool with its preview arc, the scene's list, the
 selected throw, the clock and an Arcs switch for the flight paths. `nades-pack --effects` packs the grenades' world
@@ -76,7 +78,7 @@ cargo clippy --release --workspace --all-targets
 ./target/release/nades-pack setup de_mirage   # fetch the map's files from Steam, once
 ./target/release/nades-pack de_mirage         # build its pack
 ./target/release/nades-pack --effects         # once: the smoke noise and fire flipbooks every map shares
-./target/release/nades-pack --viewmodel       # once, for a player's view: the game's first-person arms, gloves, weapons and clips
+./target/release/nades-pack setup viewmodel   # once, for a player's view: fetches and builds the game's first-person arms, gloves, weapons and clips
 ./target/release/nades-sandbox --map de_mirage
 ```
 

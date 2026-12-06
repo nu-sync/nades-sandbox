@@ -157,10 +157,17 @@ The camera may instead be a `shot`: moves played one after another.
   by `nades-demo scene <demo> --throw n`, docs/simulator.md), from now until the track ends, through their eye as the
   game shows it: the game's arms and gloves and what they hold (the grenade drawn, its pin pulled, thrown; the knife or
   gun before and after), the crosshair, who they are, the seconds to or since the grenade left the hand, and the keys
-  they hold down. The grenade flies as the track's `flight` recorded it. A scene `nades-demo` wrote starts its track
-  at 0 s, so `"shot": [{"move": "player", "throw": 0}]` is the whole clip: five seconds before the throw to five after
-  the grenade goes off. The hands need the shared view-model pack (`nades-pack --viewmodel`); without it the view is
-  the same with no hands.
+  they hold down. The grenade flies as the track's `flight` recorded it. With `"until_aim": true` the move ends
+  at the aim: the last moment in the 1.5 s before the release when the player stood still (before a jump-throw's
+  jump or a run-up's first step), else the release. A player move that opens the shot starts the scene's clock where the track starts:
+  a scene `nades-demo` wrote begins its clock with the earliest of the round's other grenades still on the map, so
+  their smoke and fire stand as the player saw them. `{"move": "lineup", "throw": k, "after_player": true}` after it
+  is the lineup video from the aim on, from the player's own eye: the clock held while the camera closes in on
+  what they lined up, then their eye again (hands and keys with it) through the jump or run-up to the release, then
+  the grenade followed through the air, what it leaves, and the turn round it; nothing of the player is drawn once
+  the grenade has left the hand. So `"shot": [{"move": "player", "throw": 0, "until_aim": true}, {"move": "lineup", "throw": 0, "after_player": true}]`
+  is a demo's throw as `just demo-video` plays it. The hands need the shared view-model pack
+  (`nades-pack setup viewmodel`); without it the view is the same with no hands.
 
 With a shot the clip may end with it (`end_seconds` left out). Instead of a shot: `camera` (fixed), `camera_keyframes`
 (seconds from clip start, the first at 0, yaw the short way) or `view` of `throw` for the whole clip. `output` (an

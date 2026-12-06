@@ -2130,3 +2130,59 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
 - **Not built:** paint kits (every glove and weapon wears its default material: skinned gloves are plain), the
   sleeves of a player's agent (bare arms), the game's bob and sway, reloads, shots and inspections, the forearm's
   twist, and the Push and Skeleton knives' textures, which the CLI does not write (drawn grey).
+
+## S68 · `nades-pack setup viewmodel` goes from nothing to the pack, and can be killed and run again
+
+- **Asked for:** clear instructions for the game files the player's view needs, a way for someone new to get them,
+  and whether a small amount of data could be kept in git instead. Nothing of Valve's is committed (the first working
+  rule); the answer is a command that fetches and builds, asks nothing, and does only what is left when run again.
+- **What it does:** `crates/packer/src/setup.rs` `viewmodel`: the pack is read first, and a pack holding everything
+  wanted ends the run (10 ms); else the settings are checked together and every missing one said with what to set;
+  then the index, the archives the index names, rounds of the export, the pack. `--grenades-only` wants the arms, the
+  gloves and the six grenades.
+- **Measured, fresh folders, grenades only:** 44 archives, 4.3 GB, a 36 MB pack, 100 s and 133 s for two runs (the
+  second killed 1.5 s into its first archives and run again). Two fresh runs wrote the same pack, byte for byte.
+- **Found by modelling it** ([docs/models/ViewmodelSetup.tla](models/ViewmodelSetup.tla), checked with TLC): a fetch
+  that skips archives already on disk never ends in a pack once a download is killed, because DepotDownloader sets a
+  file to its full size before filling it. Seen here: a run killed mid-download left four archives at 100 MB each
+  with 0 MB written, and an archive with holes fails every export with a checksum error that names no archive. Hence
+  the journal (`.nades-fetching`: a fetch's lines, written before, struck after; the next fetch takes them along and
+  passes `-validate`), which `setup <map>` shares, and the check of every archive against the index when an export
+  fails naming none. The model holds with either and fails with neither; the implementation has both.
+- **Found by running it fresh:** an export whose texture archive is missing writes no texture and says nothing, and
+  the part was drawn grey as if exported. An export now fails when an image it named was not written and the index
+  places that texture in an archive the folder lacks, or in one whose bytes for it fail their checksum.
+- **Verified in the implementation, not only the model:** the checklist with no settings; a fresh run; a run killed
+  mid-download and run again; a run over a built pack; one and three archives replaced by holes of the same size
+  (fetched again, the same bytes as before, the same pack). Not exercised: a kill during the pack's write (the pack
+  is written beside itself and renamed, as every pack is), and a full, non-grenades fresh run (17 GB; the full pack
+  on this machine was built before this command, through the same builder).
+
+## S69 · A demo's throw is shown with the round's other grenades, and cuts to the lineup's flow at the release
+
+- **Asked for (review of twelve recordings):** an enemy smoke that stood in front of the player was not there, which
+  loses what the player was reacting to; and after the grenade leaves the hand the video should pause, close in on
+  where they aimed, and follow the grenade to where it lands, with no hands or player elements from there.
+- **The other grenades:** `nades-demo scene` adds every other throw of the same round that overlaps the watched
+  seconds: in the air, or gone off at most 22 s (smoke) or 7.5 s (fire) before. Each is a throw with its recorded
+  flight and one sample, thrown from where its flight begins. The scene's clock begins with the earliest of them, so
+  no start is negative and the format is unchanged (still version 2); the first throw is still the watched one.
+- **The clock:** a shot that opens with a `player` move starts where that throw's track starts, so a request need
+  not know how far into the scene that is.
+- **The cut:** `player` takes `until_aim`, `lineup` takes `after_player`: the lineup's sequence without its spot
+  and its turn down to the aim, begun at the player's recorded eye at the release (not the technique's standing eye
+  at the take-off spot, and with no jump of its own), the clock held at the release rather than at the throw's start.
+  Everything after is the lineup video as it was: 3 s on the close-up, 1.2 s back out, the chase, the bloom, the turn.
+- **Seen in twelve recordings (three maps):** the smokes and fires of others are in view from the eye and in the
+  result; the cut does not move the camera. Also seen, and left: a player standing in a smoke aims at grey; a chase
+  through a smoke is grey for a few frames; the turn round what an HE or flash left can pass under or through the
+  map, as S36 says of every lineup video.
+- **Not modelled:** a smoke an HE opened or a fire a smoke put out (each is drawn whole for its time), decoys'
+  sounds, the other players.
+- **The aim is not always the release (second review):** a jump-throw is lined up standing and let go in the air, so
+  a close-up at the release showed the view from mid-jump, not the lineup. The cut is now at the aim
+  (`shot::aim_lead`): the last sample in the 1.5 s before the release at which the player moved under 15 units a
+  second and was not in a jump; the release itself for a standing throw (they are still there) and for a throw on
+  the run (they never were). After the close-up the player's eye plays again, hands and keys with it, from the aim
+  to the release, and the chase leaves from there. The option is `until_aim`. Seen on torzsi's jump-thrown molotov
+  on Mirage: the close-up is from the ground 0.2 s before the release, then the jump, then the chase.
