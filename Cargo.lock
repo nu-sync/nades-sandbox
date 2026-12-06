@@ -162,6 +162,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "awpy"
+version = "3.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46ff50ee85c9425c113cfe95484d2f09f163611519a8eb419d920e559aa3da6c"
+dependencies = [
+ "anyhow",
+ "awpy-proto",
+ "memmap2",
+ "pbdems2",
+ "prost",
+ "serde",
+ "serde_json",
+ "snap",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "awpy-proto"
+version = "0.2.11228971+2000943"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b144ae9a4472cd4c20a66447046dcce42f8fe6d87a1f3b0fde8146e83c169aef"
+dependencies = [
+ "bytes",
+ "prost",
+ "prost-types",
+ "serde",
+]
+
+[[package]]
 name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1778,6 +1807,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nades-demo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "awpy",
+ "nades-control",
+ "nades-physics",
+ "serde_json",
+]
+
+[[package]]
 name = "nades-effects"
 version = "0.1.0"
 dependencies = [
@@ -2511,6 +2551,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
+name = "pbdems2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2d5e6c0ae818c9c9fafa832c1511c8f9c7e111e4983de37f8713c924acf3e03"
+dependencies = [
+ "rustc-hash 2.1.3",
+ "serde",
+ "snap",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "peniko"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2689,6 +2741,38 @@ name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
+
+[[package]]
+name = "prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+dependencies = [
+ "bytes",
+ "prost-derive",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+dependencies = [
+ "anyhow",
+ "itertools",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "prost-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
+dependencies = [
+ "prost",
+]
 
 [[package]]
 name = "pulp"
@@ -3316,6 +3400,12 @@ checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"

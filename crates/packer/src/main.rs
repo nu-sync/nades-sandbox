@@ -11,13 +11,13 @@ use anyhow::{Context as _, Result, bail};
 use nades_pack::scene::{AlphaMode, Semantic, TextureFormat, TextureSource};
 use nades_packer::{Flags, Inputs, Report, build};
 
-const USAGE: &str = "usage: nades-pack <map> | --effects | setup <map>... [--depotdownloader <path>]   [--packs <dir>] [--game <dir>] [--s2v <Source2Viewer-CLI>] [--bunx <bunx>] [--export <glb>] [--unpacked <game/csgo>] [--work <dir>] [--out <pack>]";
+const USAGE: &str = "usage: nades-pack <map> | --effects | --viewmodel | setup <map>... | setup viewmodel [--grenades-only]   [--depotdownloader <path>] [--packs <dir>] [--game <dir>] [--s2v <Source2Viewer-CLI>] [--bunx <bunx>] [--export <glb>] [--unpacked <game/csgo>] [--work <dir>] [--out <pack>]";
 
 fn main() -> Result<()> {
     let started = Instant::now();
     let mut args = std::env::args().skip(1);
     let target = match args.next() {
-        Some(t) if t == "--effects" || !t.starts_with('-') => t,
+        Some(t) if t == "--effects" || t == "--viewmodel" || !t.starts_with('-') => t,
         _ => bail!("{USAGE}"),
     };
     let mut flags = Flags::default();
@@ -25,6 +25,10 @@ fn main() -> Result<()> {
     while let Some(flag) = args.next() {
         if target == "setup" && !flag.starts_with('-') {
             moved.push(("map".into(), PathBuf::from(flag)));
+            continue;
+        }
+        if target == "setup" && flag == "--grenades-only" {
+            moved.push((flag, PathBuf::new()));
             continue;
         }
         let value = PathBuf::from(args.next().with_context(|| format!("{flag} needs a value\n{USAGE}"))?);
@@ -40,6 +44,9 @@ fn main() -> Result<()> {
     }
     if target == "--effects" {
         return effects(&flags, moved, started);
+    }
+    if target == "--viewmodel" {
+        return viewmodel(&flags, moved, started);
     }
     if target == "setup" {
         return setup(&flags, moved, started);
@@ -62,7 +69,14 @@ fn main() -> Result<()> {
 fn setup(flags: &Flags, moved: Vec<(String, PathBuf)>, started: Instant) -> Result<()> {
     let maps: Vec<String> = moved.iter().filter(|(f, _)| f == "map").map(|(_, m)| m.to_string_lossy().into_owned()).collect();
     if maps.is_empty() {
-        bail!("usage: nades-pack setup <map>... [--depotdownloader <DepotDownloader>]\n{USAGE}");
+        bail!("usage: nades-pack setup <map>... | setup viewmodel [--grenades-only]   [--depotdownloader <DepotDownloader>]\n{USAGE}");
+    }
+    if maps.iter().any(|m| m == "viewmodel") {
+        setup_viewmodel(flags, &moved, started)?;
+    }
+    let maps: Vec<String> = maps.into_iter().filter(|m| m != "viewmodel").collect();
+    if maps.is_empty() {
+        return Ok(());
     }
     let tool = nades_config::asset(nades_config::Asset::DepotDownloader, flags.depotdownloader.as_deref())?
         .context("DepotDownloader is not set: pass --depotdownloader <path>, or set NADES_SANDBOX_DEPOTDOWNLOADER or [tools] depotdownloader")?
@@ -77,6 +91,87 @@ fn setup(flags: &Flags, moved: Vec<(String, PathBuf)>, started: Instant) -> Resu
         for line in &done.fetched {
             println!("  fetched {line}");
         }
+    }
+    Ok(())
+}
+
+/// `setup viewmodel`: everything a player's view needs, from nothing to the pack, in one command that can be run
+/// again at any point (`nades_packer::setup::viewmodel`). What is not set is said all at once, with what to set.
+fn setup_viewmodel(flags: &Flags, moved: &[(String, PathBuf)], started: Instant) -> Result<()> {
+    use nades_config::Asset;
+    use nades_packer::viewmodel::{GLOVES, ITEMS};
+    let grenades = moved.iter().any(|(f, _)| f == "--grenades-only");
+    // the grenades are the first six items
+    let wanted = if grenades { &ITEMS[..6] } else { &ITEMS[..] };
+    let what = format!("the first-person arms, {} pairs of gloves and {}", GLOVES.len(), if grenades { "the 6 grenades".to_string() } else { format!("all {} held items", ITEMS.len()) });
+    let out = match moved.iter().find(|(f, _)| f == "--out") {
+        Some((_, out)) => out.clone(),
+        None => nades_config::viewmodel_pack(&nades_config::packs(flags.packs.as_deref())?.path),
+    };
+    println!("setup viewmodel: {what}, into {}", out.display());
+    if nades_packer::setup::holds(&out, wanted) {
+        println!("  already built: the pack holds them all. Nothing to do.");
+        return Ok(());
+    }
+    let game = nades_config::asset(Asset::Game, flags.game.as_deref())?;
+    let s2v = nades_config::asset(Asset::S2v, flags.s2v.as_deref())?;
+    let tool = nades_config::asset(Asset::DepotDownloader, flags.depotdownloader.as_deref())?;
+    let config = nades_config::config_file().map_or_else(|| "the config file".to_string(), |c| c.display().to_string());
+    let mut missing = Vec::new();
+    let mut check = |asset: Asset, setting: &Option<nades_config::Setting>, file: bool, how: &str| match setting {
+        Some(s) if !file || s.path.is_file() => println!("  ok       {} ({})", s.path.display(), s.from(asset)),
+        Some(s) => missing.push(format!("  MISSING  {}: nothing at {} ({}). {how}", asset.key(), s.path.display(), s.from(asset))),
+        None => missing.push(format!("  MISSING  {}: not set. {how}", asset.key())),
+    };
+    check(Asset::Game, &game, false, "Name any folder with room for the game's archives (about 4 GB for the grenades, 17 GB for everything); it need not exist.");
+    check(Asset::S2v, &s2v, true, "Download Source 2 Viewer's CLI from https://github.com/ValveResourceFormat/ValveResourceFormat/releases and name its executable.");
+    check(Asset::DepotDownloader, &tool, true, "Download DepotDownloader from https://github.com/SteamRE/DepotDownloader/releases and name its executable.");
+    if !missing.is_empty() {
+        for line in &missing {
+            println!("{line}");
+        }
+        bail!(
+            "{} setting(s) to make, then run this again. In {config}:\n\n[assets]\ngame = \"~/.cache/nades/cs2/depot\"\n\n[tools]\ns2v = \"~/.cache/nades/tools/s2v/Source2Viewer-CLI\"\ndepotdownloader = \"~/.cache/nades/tools/depotdownloader/DepotDownloader\"\n\n(or {}, {}, {}; docs/setup.md has the details)",
+            missing.len(),
+            Asset::Game.flag(),
+            Asset::S2v.flag(),
+            Asset::DepotDownloader.flag()
+        );
+    }
+    let (game, s2v, tool) = (game.expect("checked").path, s2v.expect("checked").path, tool.expect("checked").path);
+    const STEPS: [&str; 4] = ["the game's index", "the models' and clips' archives", "the export", "the pack"];
+    let mut say = |step: usize, line: String| println!("  {step}/4 {:<32} {line}", STEPS[step - 1]);
+    let done = nades_packer::setup::viewmodel(&game, &s2v, &tool, &out, wanted, &mut say)?;
+    println!("  done in {:.0} s: {} file(s) fetched, game build {}. A player's view now shows hands; running this again does nothing.", started.elapsed().as_secs_f64(), done.fetched.len(), nades_packer::game_build(&game));
+    for line in &done.lines {
+        println!("    {line}");
+    }
+    Ok(())
+}
+
+/// `--viewmodel`: the game's first-person arms, gloves, held items and their clips, from `pak01`, into the shared
+/// view-model pack.
+fn viewmodel(flags: &Flags, moved: Vec<(String, PathBuf)>, started: Instant) -> Result<()> {
+    let inputs = Inputs::with("viewmodel", flags)?;
+    let cli = inputs.cli().with_context(|| nades_packer::no_cli(&inputs))?;
+    let out = match moved.into_iter().find(|(f, _)| f == "--out") {
+        Some((_, out)) => out,
+        None => nades_config::viewmodel_pack(&nades_config::packs(flags.packs.as_deref())?.path),
+    };
+    ensure_pak(&inputs)?;
+    let models = nades_packer::viewmodel::build(cli, &inputs.pak(), &std::env::temp_dir())?;
+    let size = nades_packer::viewmodel::write(&out, &models, &inputs.game)?;
+    println!("viewmodel: {} ({}) in {:.2} s, game build {}", out.display(), mb(size), started.elapsed().as_secs_f64(), nades_packer::game_build(&inputs.game));
+    for line in nades_packer::viewmodel::describe(&models) {
+        println!("  {line}");
+    }
+    Ok(())
+}
+
+/// The game's index must be there before anything is exported from it.
+fn ensure_pak(inputs: &Inputs) -> Result<()> {
+    if !inputs.pak().is_file() {
+        bail!("{} is not there: `nades-pack setup viewmodel` fetches what the view models need and builds their pack", inputs.pak().display());
     }
     Ok(())
 }

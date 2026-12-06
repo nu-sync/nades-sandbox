@@ -113,6 +113,17 @@ fn model_vertex(in: ModelIn) -> ModelOut {
     return ModelOut(frame.view_proj * world, (m * vec4<f32>(in.normal, 0.0)).xyz, in.uv, world.xyz);
 }
 
+// what the player holds, from their eye: the same model, kept in the nearer half of the depth range (reversed, 1 the
+// nearest), so that no wall the player stands against cuts through the hands
+@vertex
+fn viewmodel_vertex(in: ModelIn) -> ModelOut {
+    let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
+    let world = m * vec4<f32>(in.position, 1.0);
+    var clip = frame.view_proj * world;
+    clip.z = 0.5 * clip.z + 0.5 * clip.w;
+    return ModelOut(clip, (m * vec4<f32>(in.normal, 0.0)).xyz, in.uv, world.xyz);
+}
+
 @fragment
 fn model(in: ModelOut) -> @location(0) vec4<f32> {
     // the base colour is sRGB-encoded in a linear texture

@@ -16,6 +16,7 @@
 
 pub mod effects;
 pub mod scene;
+pub mod viewmodel;
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -51,6 +52,8 @@ pub enum SectionKind {
     /// What a grenade bounces off, in the Collider's AWMH layout: the map's physics welded but not clustered, its
     /// grenade clips kept and its player clips, sky, glass, windows and `passbullets` left out (S40).
     GrenadeCollider,
+    /// The shared view-model pack's one section: a [`viewmodel::ViewModels`] (postcard).
+    ViewModels,
 }
 
 /// Where the pack came from, so a new export or a game update rebuilds it.
@@ -170,6 +173,12 @@ impl Pack {
     }
 
     /// The effects of the shared effects pack, checked.
+    /// The shared view-model pack's models.
+    pub fn view_models(&self) -> Result<viewmodel::ViewModels, PackError> {
+        let bytes = self.section(SectionKind::ViewModels).ok_or_else(|| PackError::Scene("the pack has no ViewModels section".into()))?;
+        viewmodel::ViewModels::from_bytes(bytes).map_err(PackError::Scene)
+    }
+
     pub fn effects(&self) -> Result<effects::Effects, PackError> {
         let bytes = self.section(SectionKind::Effects).ok_or_else(|| PackError::Scene("the pack has no Effects section".into()))?;
         let effects = effects::Effects::from_bytes(bytes).map_err(|e| PackError::Scene(format!("unreadable effects: {e}")))?;

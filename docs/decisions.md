@@ -2079,6 +2079,114 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
   PSNR-Y, −0.013 SSIM and VMAF 88.2 against 93.5, with no hard cap on size: outside S52's bounds, as S41 found of its
   look. What is left for a clip is fewer frames to encode, which changes the video.
 
+## S66 · A throw from its player's perspective: `nades-demo` writes the track, the scene file (version 2) carries it
+
+- **Decision (2026-12-06, the user's request):** a recorded throw is shown from its player's perspective, from five
+  seconds before the throw to five after the grenade goes off. S31 stands for the app: it reads no demo. The reader is
+  a separate tool in the workspace, `nades-demo` (`crates/demo`, on the awpy crate), which lists a demo's throws and
+  writes one as a scene file; the scene file stays the one port, at version 2, with an optional `player` on a throw
+  (name, side, samples of feet, eye height, pitch, yaw and inputs, and the grenade's recorded `flight`).
+- **In the app:** the `player` view and shot move (the eye; S67 puts the game's hands in it), and the inputs painted on the frame
+  (`nades_render::hud`, a pass over the presented frame, so stills, RGBA and NV12 frames all carry it).
+- **The grenade is the recording's, not simulated.** Flown by the physics from the demo's own launch
+  (`m_vInitialPosition`, `m_vInitialVelocity`), five Mirage throws of the 2026-12-06 MOUZ–Spirit demo went off 0.02
+  (flash), 1.4 (molotov), 12 (HE), 29 and 232 units (smokes with six bounces) from where the demo has them. A clip of
+  what a player did must not land the grenade elsewhere, so a track's `flight` is the path and its end the detonation.
+- **Inputs are derived.** This demo's pawns carry no button mask (`m_nButtonDownMaskPrev` is absent): direction keys
+  are the velocity against the view, jump `m_nLastJumpTick` changing, duck `m_bDesiresDuck`/`m_bDucked`, walk
+  `m_bIsWalking`, the buttons the held grenade's `m_bPinPulled` and `m_flThrowStrength`.
+- **Checked:** throws on Mirage, Ancient and Dust2 written and rendered from the eye through the MCP's
+  `video_render`, frames looked at; the smoke and fire stand where the demo has them.
+- **Not built:** other players, sound.
+
+## S67 · The player view shows the game's own hands: a shared view-model pack, posed by the game's clips
+
+- **Decision (2026-12-06, the user's request, replacing S66's first stand-in figure and its view from behind):** from
+  a player's eye the frame shows what the game shows: the first-person arms, the player's gloves and what they hold.
+  They come from the game's files into a third kind of pack, `<packs>/shared/viewmodel.pack` (`nades-pack
+  --viewmodel`, `nades_pack::viewmodel`), read when a player's view is first shown (270 MB; start-up does not touch it).
+- **What the game has, and how it is read:** the arms are one skinned model (`weapon_arms`, 82 joints, with `wpn`,
+  the bone an item hangs from); a pair of gloves is its own model bound to the same bone names, with a `.viewmodel`
+  mesh; an item is the weapon's one model (CS2 has no separate view models). The first-person clips are
+  `animation/anims/viewmodel/<kind>/<item>/*.vnmclip_c` on `animation/skeletons/characters/viewmodel` plus the item's
+  own skeleton. Source 2 Viewer's CLI exports the models as `.glb` and decompiles a clip to the binary DMX (encoding
+  9) it was compiled from, which `crates/packer/src/dmx.rs` reads; its channels are sampled at the clip's 30 frames a
+  second. A clip's DMX and a model's glb agree bone for bone by name, the glb in metres with glTF's axes.
+- **Drawn:** on the CPU, a clip's bones at the moment, each model's joints from them (a joint the clip does not move,
+  such as a forearm's twist bones, keeps its place under its parent), 20–100 thousand vertices bound to them, then
+  placed at the eye, widened from the map's field of view to the player's `viewmodel_fov`, and drawn by the grenade
+  models' shader in the nearer half of the depth range, so that a wall the player stands against does not cut them.
+- **Which clip:** read off the track (`sim::held`): `draw` for a second when the held item changes, `idle` after;
+  for the thrown grenade `pullpin` from the first tick a mouse button is down, the `throwcharge_*` of that button
+  after it, the `throw_*` from the tick it comes up, the grenade gone from the hand at 0, and the next item 0.45 s on.
+- **From the demo** (`nades-demo`): the active weapon's item definition index a tick (`held`), the pawn's
+  `m_EconGloves` item (`gloves`), `m_flViewmodelFOV` and `m_flViewmodelOffsetX/Y/Z` (`viewmodel`). All three are
+  optional additions to scene version 2, which nothing had been written with yet.
+- **Fetched:** the 2026-12-06 game folder held no `pak01` archive; 171 of the depot's archives (17 GB, manifest
+  67499503218971311, DepotDownloader) hold the models, their textures and the clips.
+- **Checked:** throws on Mirage, Ancient and Dust2 rendered through `--render-video` and looked at: the grenade in
+  the hand, the pin pulled, the left hand out as the game holds a charged throw, the throw, then the knife, AWP or
+  MAC-10 coming up, as the demo's players held them.
+- **Not built:** paint kits (every glove and weapon wears its default material: skinned gloves are plain), the
+  sleeves of a player's agent (bare arms), the game's bob and sway, reloads, shots and inspections, the forearm's
+  twist, and the Push and Skeleton knives' textures, which the CLI does not write (drawn grey).
+
+## S68 · `nades-pack setup viewmodel` goes from nothing to the pack, and can be killed and run again
+
+- **Asked for:** clear instructions for the game files the player's view needs, a way for someone new to get them,
+  and whether a small amount of data could be kept in git instead. Nothing of Valve's is committed (the first working
+  rule); the answer is a command that fetches and builds, asks nothing, and does only what is left when run again.
+- **What it does:** `crates/packer/src/setup.rs` `viewmodel`: the pack is read first, and a pack holding everything
+  wanted ends the run (10 ms); else the settings are checked together and every missing one said with what to set;
+  then the index, the archives the index names, rounds of the export, the pack. `--grenades-only` wants the arms, the
+  gloves and the six grenades.
+- **Measured, fresh folders, grenades only:** 44 archives, 4.3 GB, a 36 MB pack, 100 s and 133 s for two runs (the
+  second killed 1.5 s into its first archives and run again). Two fresh runs wrote the same pack, byte for byte.
+- **Found by modelling it** ([docs/models/ViewmodelSetup.tla](models/ViewmodelSetup.tla), checked with TLC): a fetch
+  that skips archives already on disk never ends in a pack once a download is killed, because DepotDownloader sets a
+  file to its full size before filling it. Seen here: a run killed mid-download left four archives at 100 MB each
+  with 0 MB written, and an archive with holes fails every export with a checksum error that names no archive. Hence
+  the journal (`.nades-fetching`: a fetch's lines, written before, struck after; the next fetch takes them along and
+  passes `-validate`), which `setup <map>` shares, and the check of every archive against the index when an export
+  fails naming none. The model holds with either and fails with neither; the implementation has both.
+- **Found by running it fresh:** an export whose texture archive is missing writes no texture and says nothing, and
+  the part was drawn grey as if exported. An export now fails when an image it named was not written and the index
+  places that texture in an archive the folder lacks, or in one whose bytes for it fail their checksum.
+- **Verified in the implementation, not only the model:** the checklist with no settings; a fresh run; a run killed
+  mid-download and run again; a run over a built pack; one and three archives replaced by holes of the same size
+  (fetched again, the same bytes as before, the same pack). Not exercised: a kill during the pack's write (the pack
+  is written beside itself and renamed, as every pack is), and a full, non-grenades fresh run (17 GB; the full pack
+  on this machine was built before this command, through the same builder).
+
+## S69 · A demo's throw is shown with the round's other grenades, and cuts to the lineup's flow at the release
+
+- **Asked for (review of twelve recordings):** an enemy smoke that stood in front of the player was not there, which
+  loses what the player was reacting to; and after the grenade leaves the hand the video should pause, close in on
+  where they aimed, and follow the grenade to where it lands, with no hands or player elements from there.
+- **The other grenades:** `nades-demo scene` adds every other throw of the same round that overlaps the watched
+  seconds: in the air, or gone off at most 22 s (smoke) or 7.5 s (fire) before. Each is a throw with its recorded
+  flight and one sample, thrown from where its flight begins. The scene's clock begins with the earliest of them, so
+  no start is negative and the format is unchanged (still version 2); the first throw is still the watched one.
+- **The clock:** a shot that opens with a `player` move starts where that throw's track starts, so a request need
+  not know how far into the scene that is.
+- **The cut:** `player` takes `until_aim`, `lineup` takes `after_player`: the lineup's sequence without its spot
+  and its turn down to the aim, begun at the player's recorded eye at the release (not the technique's standing eye
+  at the take-off spot, and with no jump of its own), the clock held at the release rather than at the throw's start.
+  Everything after is the lineup video as it was: 3 s on the close-up, 1.2 s back out, the chase, the bloom, the turn.
+- **Seen in twelve recordings (three maps):** the smokes and fires of others are in view from the eye and in the
+  result; the cut does not move the camera. Also seen, and left: a player standing in a smoke aims at grey; a chase
+  through a smoke is grey for a few frames; the turn round what an HE or flash left can pass under or through the
+  map, as S36 says of every lineup video.
+- **Not modelled:** a smoke an HE opened or a fire a smoke put out (each is drawn whole for its time), decoys'
+  sounds, the other players.
+- **The aim is not always the release (second review):** a jump-throw is lined up standing and let go in the air, so
+  a close-up at the release showed the view from mid-jump, not the lineup. The cut is now at the aim
+  (`shot::aim_lead`): the last sample in the 1.5 s before the release at which the player moved under 15 units a
+  second and was not in a jump; the release itself for a standing throw (they are still there) and for a throw on
+  the run (they never were). After the close-up the player's eye plays again, hands and keys with it, from the aim
+  to the release, and the chase leaves from there. The option is `until_aim`. Seen on torzsi's jump-thrown molotov
+  on Mirage: the close-up is from the ground 0.2 s before the release, then the jump, then the chase.
+
 ## S70 · A fire falls off an edge to the floor it can see below
 
 - **Reported ([#7](https://github.com/nu-sync/nades-sandbox/issues/7)):** a molotov on Mirage's A-site box burned on

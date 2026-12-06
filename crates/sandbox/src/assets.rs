@@ -305,6 +305,25 @@ pub fn effects() -> (Vec<u8>, bool, Option<nades_render::throw::Flipbooks>) {
     }
 }
 
+/// The game's view models from the shared view-model pack, for the player view; none (said once on stderr) where the
+/// pack is not built, and the player view then shows no hands.
+pub fn view_models() -> Option<std::sync::Arc<nades_pack::viewmodel::ViewModels>> {
+    // read when a player's view is first shown, once: no other view needs them
+    static MODELS: std::sync::OnceLock<Option<std::sync::Arc<nades_pack::viewmodel::ViewModels>>> = std::sync::OnceLock::new();
+    MODELS
+        .get_or_init(|| {
+            let path = nades_config::viewmodel_pack(packs());
+            match nades_pack::Pack::open(&path).map_err(anyhow::Error::from).and_then(|pack| Ok(pack.view_models()?)) {
+                Ok(models) => Some(std::sync::Arc::new(models)),
+                Err(e) => {
+                    eprintln!("view models: {} ({e:#}; `nades-pack setup viewmodel` fetches and builds it): the player view shows no hands", path.display());
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

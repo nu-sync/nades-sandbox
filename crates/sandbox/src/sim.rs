@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec3;
-use nades_control::scene::{Click, Grenade, Movement, SceneThrow};
+use nades_control::scene::{Click, Grenade, Movement, PlayerSample, SceneThrow};
 use nades_render::Gpu;
 use nades_render::map::{FrameEffects, Map, PointLight};
 use nades_render::smoke::SmokeFrame;
@@ -70,8 +70,11 @@ pub fn physics_throw(t: &SceneThrow) -> nades_physics::Throw {
 
 /// What a throw's simulation depends on: everything but its start and label.
 pub fn key(t: &SceneThrow) -> String {
-    let t = SceneThrow { start: 0.0, label: None, ..t.clone() };
-    format!("{:?}", (t.grenade, t.feet.map(f64::to_bits), t.pitch.to_bits(), t.yaw.to_bits(), t.crouch, t.movement, t.click, t.speed.map(f64::to_bits)))
+    // a track's flight is the throw's when it has one (its ends say which); the rest says whose track the built throw
+    // carries
+    let ends = |f: &[[f64; 4]]| (f.len(), f.first().map(|r| r.map(f64::to_bits)), f.last().map(|r| r.map(f64::to_bits)));
+    let track = t.player.as_ref().map(|p| (ends(&p.flight), p.samples.len(), p.span().map(|(a, b)| (a.to_bits(), b.to_bits())), &p.name, p.side));
+    format!("{:?}", (t.grenade, t.feet.map(f64::to_bits), t.pitch.to_bits(), t.yaw.to_bits(), t.crouch, t.movement, t.click, t.speed.map(f64::to_bits), track))
 }
 
 /// The thrower's eye as they set up the throw: their feet, 64 up standing, 46 crouched.
@@ -116,6 +119,22 @@ impl Built {
         self.detonates_at(start) + self.stage.duration
     }
 
+    /// Seconds on the scene's clock when the grenade leaves the hand, for a throw starting at `start`.
+    pub fn releases_at(&self, start: f64) -> f64 {
+        start + self.path.release.t
+    }
+
+    /// The scene's seconds its player's track covers, when it has one.
+    pub fn tracked(&self, start: f64) -> Option<(f64, f64)> {
+        let (from, to) = self.throw.player.as_ref()?.span()?;
+        Some((self.releases_at(start) + from, self.releases_at(start) + to))
+    }
+
+    /// Its tracked player at `t` on the scene's clock (before the track, its first sample; after it, its last).
+    pub fn player_at(&self, start: f64, t: f64) -> Option<PlayerSample> {
+        self.throw.player.as_ref()?.at(t - self.releases_at(start))
+    }
+
     /// How far what it left reaches from where a camera looks at it: its smoke's or fire's farthest point.
     pub fn reach(&self) -> f64 {
         self.stage.body.iter().map(|p| p.distance(self.stage.focus)).fold(0.0, f64::max)
@@ -142,6 +161,7 @@ impl Built {
             smoke_voxels: self.stage.cloud.as_ref().map(|c| c.count),
             fire_flames: self.stage.fire.as_ref().map(|f| f.flames.len()),
             practice: nades_physics::practice_command(&physics_throw(&self.throw)),
+            recorded: recorded_flight(&self.throw).is_some(),
             ms: self.ms,
         }
     }
@@ -176,7 +196,11 @@ fn simulate_as(t: &SceneThrow, colliders: Option<&Colliders>, toward_sun: Option
     let started = Instant::now();
     let throw = physics_throw(t);
     let release = nades_physics::release(&throw);
-    let path = nades_physics::fly(&release, throw.grenade, colliders.map(|c| &c.flight));
+    // a recorded flight is the throw's own, from the moment the technique lets go; else the physics flies it
+    let path = match recorded_flight(t) {
+        Some(flight) => recorded_path(flight, release.t),
+        None => nades_physics::fly(&release, throw.grenade, colliders.map(|c| &c.flight)),
+    };
     let collider = colliders.map(|c| &c.sight);
     let det = path.detonation;
     let cloud = match (t.grenade, collider) {
@@ -198,6 +222,33 @@ fn simulate_as(t: &SceneThrow, colliders: Option<&Colliders>, toward_sun: Option
     let mut hasher = std::hash::DefaultHasher::new();
     key(t).hash(&mut hasher);
     Built { throw: t.clone(), path, stage, volume, result, id: hasher.finish(), ms: started.elapsed().as_secs_f64() * 1e3 }
+}
+
+/// A throw's recorded flight, when its player's track has one long enough to draw.
+fn recorded_flight(t: &SceneThrow) -> Option<&[[f64; 4]]> {
+    t.player.as_ref().map(|p| p.flight.as_slice()).filter(|f| f.len() >= 2)
+}
+
+/// A recorded flight as the physics' path, let go `released` seconds after the throw starts: its rows as the points,
+/// its end as the detonation, and a bounce wherever it turns more sharply than gravity alone turns a grenade.
+fn recorded_path(flight: &[[f64; 4]], released: f64) -> nades_physics::Path {
+    let points: Vec<(f64, DVec3)> = flight.iter().map(|&[t, x, y, z]| (released + t, DVec3::new(x, y, z))).collect();
+    // the velocity over each step, and so each turn between two steps
+    let steps: Vec<DVec3> = points.windows(2).map(|w| (w[1].1 - w[0].1) / (w[1].0 - w[0].0)).collect();
+    let mut bounces: Vec<nades_physics::Bounce> = Vec::new();
+    for (turn, &(t, pos)) in steps.windows(2).zip(&points[1..]) {
+        // what gravity adds in a tick is a few units a second; a surface takes tens. One bounce is a turn over two
+        // ticks' rows at most: the tick it hits in, and the one it leaves in
+        let turned = turn[1] - turn[0];
+        let fresh = bounces.last().is_none_or(|b| t - b.t > 0.04);
+        if fresh && turned.length() > 60.0 && turn[0].length() > 30.0 {
+            bounces.push(nades_physics::Bounce { t, pos, normal: turned.normalize() });
+        }
+    }
+    let (first, last) = (points[0], points[points.len() - 1]);
+    // at rest on a floor at the end (a smoke, a decoy, a fire's start), the surface is the last bounce's
+    let normal = bounces.last().filter(|b| b.pos.distance(last.1) < 8.0).map(|b| b.normal);
+    nades_physics::Path { release: nades_physics::Release { t: first.0, p0: first.1, v0: steps[0] }, points, bounces, detonation: nades_physics::Detonation { t: last.0, pos: last.1, normal } }
 }
 
 /// The views of a throw as CS2 cameras, at `t` on the scene's clock.
@@ -252,11 +303,18 @@ pub mod views {
         CsView { eye, pitch, yaw, fov: vertical_fov() }
     }
 
+    /// A tracked player's eye.
+    pub fn eye(p: &PlayerSample) -> CsView {
+        CsView { eye: DVec3::from_array(p.feet) + DVec3::Z * p.eye, pitch: p.pitch.clamp(-89.0, 89.0), yaw: p.yaw, fov: vertical_fov() }
+    }
+
     /// `view` of `b` at its local time, `orbit` once it moves.
     pub fn camera(view: ViewName, b: &Built, local: f64, orbit: Option<&Orbit>, collider: Option<&Collider>) -> Option<CsView> {
         match view {
             ViewName::Free => None,
             ViewName::Thrower => Some(b.stage.thrower),
+            // the throw's own clock: its detonation less its release is the flight
+            ViewName::Player => Some(b.throw.player.as_ref().and_then(|p| p.at(local + b.path.detonation.t - b.path.release.t)).map_or(b.stage.thrower, |p| eye(&p))),
             ViewName::Follow => Some(follow(b, local, collider)),
             ViewName::Orbit => Some(orbit.map_or_else(|| result(b), Orbit::view)),
         }
@@ -275,6 +333,97 @@ pub type Placed = (Arc<Built>, f64);
 pub struct FrameOptions {
     pub accumulated: u32,
     pub lineup_flash: Option<usize>,
+    /// The throw whose player the camera looks through: what they hold is drawn in their hands.
+    pub pov: Option<usize>,
+}
+
+/// The game's name for a grenade as an item.
+fn item_of(grenade: Grenade) -> &'static str {
+    match grenade {
+        Grenade::Smoke => "smokegrenade",
+        Grenade::Flash => "flashbang",
+        Grenade::He => "hegrenade",
+        Grenade::Molotov => "molotov",
+        Grenade::Incendiary => "incgrenade",
+        Grenade::Decoy => "decoy",
+    }
+}
+
+/// Seconds a clip takes to hand over to the next.
+const BLEND: f64 = 0.12;
+/// Seconds an item takes to come up (the game's draw clips).
+const DRAWN: f64 = 1.0;
+/// Seconds a grenade's pin takes to come out.
+const PULLED: f64 = 0.97;
+/// Seconds of the throw's follow-through before the next item comes up.
+const FOLLOWED: f64 = 0.45;
+
+/// What a throw's tracked player has in their hands `t` seconds from the grenade leaving them, as the game would
+/// play it (S67): an item comes up (`draw`) and is held (`idle`); the thrown grenade's pin is pulled while a mouse
+/// button is down (`pullpin`, then `throwcharge_*` by the button), it is thrown when the button comes up
+/// (`throw_overhand`, `throw_underhand` for the right button) and leaves the hand at 0; then the next item comes up.
+pub fn held(throw: &SceneThrow, t: f64) -> Option<nades_render::viewmodel::Pose> {
+    use nades_control::scene::Input;
+    use nades_render::viewmodel::{Playing, Pose};
+    let track = throw.player.as_ref()?;
+    let view = track.viewmodel.unwrap_or_default();
+    let playing = |clip: &str, seconds: f64, looped: bool| Playing { clip: clip.into(), seconds: seconds.max(0.0) as f32, looped };
+    let pose = |item: &str, shown: bool, now: Playing, before: Option<(Playing, f64)>| Pose {
+        gloves: track.gloves.clone(),
+        item: item.into(),
+        shown,
+        now,
+        before: before.filter(|(_, mix)| *mix < 1.0).map(|(p, mix)| (p, mix.clamp(0.0, 1.0) as f32)),
+        fov: view.fov as f32,
+        offset: view.offset.map(|o| o as f32),
+    };
+    // an item coming up, then held
+    let carried = |item: &str, since: f64| match since < DRAWN {
+        true => pose(item, true, playing("draw", since, false), None),
+        false => pose(item, true, playing("idle", since - DRAWN, true), Some((playing("draw", DRAWN, false), (since - DRAWN) / BLEND))),
+    };
+    // when the button went down and came up before the grenade left
+    let pressed = |s: &PlayerSample| s.inputs.iter().any(|i| matches!(i, Input::Attack | Input::Attack2));
+    let before: Vec<&PlayerSample> = track.samples.iter().filter(|s| s.t <= 0.0).collect();
+    let (pull, release) = match before.iter().rposition(|s| pressed(s)) {
+        Some(up) => (before[before[..=up].iter().rposition(|s| !pressed(s)).map_or(0, |d| d + 1)].t, before.get(up + 1).map_or(0.0, |s| s.t)),
+        None => (-0.1, -0.1),
+    };
+    let (charge, swing) = match throw.click {
+        Click::Left => ("throwcharge_high", "throw_overhand"),
+        Click::Middle => ("throwcharge_mid", "throw_overhand"),
+        Click::Right => ("throwcharge_low", "throw_underhand"),
+    };
+    // the grenade thrown, and since when it was in the hand: the track's `held` row at the throw, else the whole track
+    let first = track.samples.first()?.t;
+    let thrown = track.held.iter().rposition(|h| h.t < 0.0);
+    // (what is held as the track begins has been up a while: its idle starts with the track)
+    let since_before = first - DRAWN;
+    let (item, taken) = thrown.map_or((item_of(throw.grenade), since_before), |k| (track.held[k].item.as_str(), if track.held[k].t <= first { since_before } else { track.held[k].t }));
+    let earlier = thrown.is_some_and(|k| track.holding(t).is_some_and(|h| h.t < track.held[k].t));
+    if earlier {
+        let h = track.holding(t)?;
+        return Some(carried(&h.item, t - if h.t <= first { since_before } else { h.t }));
+    }
+    let wound = |held: f64| match held < PULLED {
+        true => playing("pullpin", held, false),
+        false => playing(charge, held - PULLED, true),
+    };
+    Some(if t < pull {
+        carried(item, t - taken)
+    } else if t < release {
+        let held = t - pull;
+        let from = if held < PULLED { (playing("idle", pull - taken - DRAWN, true), held / BLEND) } else { (playing("pullpin", PULLED, false), (held - PULLED) / BLEND) };
+        pose(item, true, wound(held), Some(from))
+    } else if t < release + FOLLOWED {
+        pose(item, t < 0.0, playing(swing, t - release, false), Some((wound(release - pull), (t - release) / 0.06)))
+    } else {
+        // what comes up next: the row after the thrown grenade's, once the throw is followed through; the same
+        // grenade again where the player has another
+        let next = track.holding(t).filter(|h| h.t >= 0.0);
+        let since = t - next.map_or(release, |h| h.t).max(release + FOLLOWED);
+        carried(next.map_or(item, |h| h.item.as_str()), since)
+    })
 }
 
 fn flash_marker_time(local: f64) -> f64 {
@@ -290,6 +439,13 @@ pub fn show(gpu: &Gpu, map: &mut Map, throws: &[Placed], t: f64, eye: &nades_ren
         let marker_time = if options.lineup_flash == Some(i) && stage.burst.is_some_and(|b| b.flash) { flash_marker_time(*local) } else { *local };
         (*stage, marker_time)
     }).collect();
+    if options.pov.is_some()
+        && !map.throw.has_view_models()
+        && let Some(models) = crate::assets::view_models()
+    {
+        map.throw.set_view_models(models);
+    }
+    map.throw.set_held(options.pov.and_then(|k| throws.get(k)).and_then(|(b, start)| held(&b.throw, t - b.releases_at(*start))));
     map.throw.set_moment(&gpu.device, &gpu.queue, &marker_moment, eye, size);
     let clouds: Vec<(u64, &nades_scene::smoke::Cloud, &[u8], Option<SmokeFrame>)> = throws
         .iter()
@@ -348,6 +504,21 @@ pub fn end(throws: &[Placed]) -> f64 {
     throws.iter().map(|(b, start)| b.ends_at(*start)).fold(1.0, f64::max)
 }
 
+/// What the frame carries over the picture for throw `k`'s tracked player at `t` on the scene's clock, for a frame
+/// `size` pixels across: who they are, what they hold down, and (through their eye) the crosshair.
+pub fn hud(throws: &[Placed], k: usize, t: f64, size: (u32, u32), crosshair: bool) -> Vec<nades_render::hud::Rect> {
+    let Some((b, start)) = throws.get(k) else { return Vec::new() };
+    let (Some(track), Some(p)) = (b.throw.player.as_ref(), b.player_at(*start, t)) else { return Vec::new() };
+    let mut rects = crate::hud::keys(&p.inputs, size);
+    let since = t - b.releases_at(*start);
+    let label = format!("{}{}  {}{:.1}S", track.name.as_deref().map(|n| format!("{n}  ")).unwrap_or_default(), b.throw.grenade.name(), if since < 0.0 { "-" } else { "+" }, since.abs());
+    crate::hud::label(&mut rects, &label, size);
+    if crosshair {
+        rects.extend(crate::offscreen::crosshair_paints(size.0, size.1).map(|(at, color)| nades_render::hud::Rect { at: at.map(|v| v as f32), color, alpha: 1.0 }));
+    }
+    rects
+}
+
 /// The point on the map under the cursor: a ray from `camera` through `(x, y)` of a view `size` points across (0..1
 /// each way from its top left), to the first surface the collider has.
 pub fn pick(collider: &Collider, camera: &CsView, (x, y): (f64, f64), aspect: f64) -> Option<DVec3> {
@@ -393,6 +564,60 @@ mod tests {
         assert!(active(&placed, 0.5).is_empty(), "nothing before it is thrown");
         assert!(end(&placed) > 2.0 + det);
         assert!(!smoking(&placed, 3.0));
+    }
+
+    #[test]
+    fn the_hands_play_the_draw_the_pin_the_throw_and_the_next_item() {
+        use nades_control::scene::{Held, Input, PlayerTrack};
+        // a knife, the smoke taken 2 s before it leaves the hand, the left button down from −1.5 s to −0.1 s, then the AK
+        let sample = |t: f64| PlayerSample { t, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, inputs: if (-1.5..-0.1).contains(&t) { vec![Input::Attack] } else { Vec::new() } };
+        let rows = [(-5.0, "knife_karambit"), (-2.0, "smokegrenade"), (0.0, "ak47")].map(|(t, item)| Held { t, item: item.into() }).to_vec();
+        let track = PlayerTrack { name: None, side: None, flight: Vec::new(), held: rows, gloves: Some("sporty_gloves".into()), viewmodel: None, samples: (-50..=30).map(|i| sample(f64::from(i) / 10.0)).collect() };
+        let throw = SceneThrow { player: Some(track), ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) };
+        let at = |t: f64| {
+            let p = held(&throw, t).unwrap();
+            (p.item, p.now.clip, (p.now.seconds * 100.0).round() / 100.0, p.shown)
+        };
+        let is = |item: &str, clip: &str, seconds: f32, shown: bool| (item.to_string(), clip.to_string(), seconds, shown);
+        // held since before the track began: no draw
+        assert_eq!(at(-4.0), is("knife_karambit", "idle", 1.0, true));
+        assert_eq!(at(-1.8), is("smokegrenade", "draw", 0.2, true));
+        assert_eq!(at(-1.2), is("smokegrenade", "pullpin", 0.3, true));
+        assert_eq!(at(-0.3), is("smokegrenade", "throwcharge_high", 0.23, true));
+        // the button is up at −0.1: the throw, the grenade in the hand until 0
+        assert_eq!(at(-0.05), is("smokegrenade", "throw_overhand", 0.05, true));
+        assert_eq!(at(0.2), is("smokegrenade", "throw_overhand", 0.3, false));
+        // the AK comes up once the throw is followed through, 0.45 s after the button came up
+        assert_eq!(at(0.55), is("ak47", "draw", 0.2, true));
+        assert_eq!((held(&throw, 0.0).unwrap().gloves.as_deref(), held(&throw, 0.0).unwrap().fov), (Some("sporty_gloves"), 60.0));
+        // the right button throws underhand
+        assert_eq!(held(&SceneThrow { click: Click::Right, ..throw.clone() }, -0.05).unwrap().now.clip, "throw_underhand");
+        assert_eq!(held(&SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0), 0.0), None);
+    }
+
+    #[test]
+    fn a_recorded_flight_is_the_throws_path_and_its_end_the_detonation() {
+        use nades_control::scene::{PlayerSample, PlayerTrack};
+        // a row a tick: twenty ticks down onto a floor at z 0, twenty up off it, slower
+        let tick = 1.0 / 64.0;
+        let down = (0..=20).map(|k| [f64::from(k) * tick, f64::from(k) * 4.0, 0.0, 80.0 - f64::from(k) * 4.0]);
+        let up = (1..=20).map(|k| [f64::from(20 + k) * tick, 80.0 + f64::from(k) * 2.0, 0.0, f64::from(k) * 1.5]);
+        let flight: Vec<[f64; 4]> = down.chain(up).collect();
+        let track = PlayerTrack { name: None, side: None, flight, held: Vec::new(), gloves: None, viewmodel: None, samples: vec![PlayerSample { t: 0.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, inputs: Vec::new() }] };
+        let throw = SceneThrow { movement: Movement::Jumpthrow, player: Some(track), ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) };
+        let b = simulate(&throw, None, DVec3::Z);
+        // a jump-throw lets go 0.107 s after it starts, and the recording runs from there
+        let released = nades_physics::JUMPTHROW_RELEASE_T;
+        assert_eq!((b.path.release.t, b.path.release.p0), (released, DVec3::new(0.0, 0.0, 80.0)));
+        assert_eq!((b.path.detonation.t, b.path.detonation.pos), (released + 40.0 * tick, DVec3::new(120.0, 0.0, 30.0)));
+        // one bounce, where it turns, off a surface that faces up
+        assert_eq!(b.path.bounces.len(), 1, "{:?}", b.path.bounces);
+        assert!(b.path.bounces[0].pos == DVec3::new(80.0, 0.0, 0.0) && b.path.bounces[0].normal.z > 0.9, "{:?}", b.path.bounces);
+        assert!(b.report(0, 0.0).recorded && !simulate(&SceneThrow { player: None, ..throw.clone() }, None, DVec3::Z).report(0, 0.0).recorded);
+        // another recording of the same spot is another simulation
+        let mut other = throw.clone();
+        other.player.as_mut().unwrap().flight[40][1] = 170.0;
+        assert_ne!(key(&other), key(&throw));
     }
 
     #[test]

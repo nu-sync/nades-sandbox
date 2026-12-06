@@ -38,7 +38,12 @@ Through MCP, for more control:
   follow, orbit, thrower, hold moves);
 - **a window**, secondary, showing only the 3D view: scenes, the clock, views (free, the thrower's eye, following the
   grenade, an orbit of the result) and cameras;
-- **scene files** (JSON, `"format": "nades-sandbox-scene"`, version 1), the generic port other applications can write.
+- **scene files** (JSON, `"format": "nades-sandbox-scene"`, version 2), the generic port other applications can write;
+- **a throw from its player's perspective**: `nades-demo` reads a CS2 demo and writes one of its throws as a scene file
+  with the player's track; the app plays it through their eye, the game's arms, gloves and weapon in their hands and the keys they hold down on
+  the frame, from five seconds before the throw, with the round's other smokes and fires on the map as they saw them;
+  as the grenade leaves the hand the video stops on what they aimed at, then follows the grenade to what it leaves
+  (`just demo-video match.dem 22`).
 
 `--ui` (or F1 in the window) shows the developer shell: the throw tool with its preview arc, the scene's list, the
 selected throw, the clock and an Arcs switch for the flight paths. `nades-pack --effects` packs the grenades' world
@@ -73,6 +78,7 @@ cargo clippy --release --workspace --all-targets
 ./target/release/nades-pack setup de_mirage   # fetch the map's files from Steam, once
 ./target/release/nades-pack de_mirage         # build its pack
 ./target/release/nades-pack --effects         # once: the smoke noise and fire flipbooks every map shares
+./target/release/nades-pack setup viewmodel   # once, for a player's view: fetches and builds the game's first-person arms, gloves, weapons and clips
 ./target/release/nades-sandbox --map de_mirage
 ```
 
@@ -91,7 +97,7 @@ did as JSON lines (its release, bounces, where and when it went off, its smoke's
 ```
 
 ```json
-{"format": "nades-sandbox-scene", "version": 1, "map": "de_mirage",
+{"format": "nades-sandbox-scene", "version": 2, "map": "de_mirage",
  "throws": [{"grenade": "smoke", "feet": [1250.0, 0.0, -166.3], "pitch": -20.0, "yaw": 180.0,
              "crouch": false, "movement": "jumpthrow", "click": "left", "start": 0.0}]}
 ```
@@ -107,6 +113,8 @@ just scene smokes.json            # open a scene file in the window
 just simulate smokes.json 4 shot.png orbit 0   # a scene's moment offscreen, with what each throw did
 just report smokes.json            # what each throw did, simulated with no GPU
 just video request.json out.mp4    # a scene's video from a request (a shot: follow, then orbit), with FFmpeg
+just demo-throws match.dem --player donk   # a demo's grenade throws, numbered
+just demo-video match.dem 22 throw.mp4     # throw 22 from its player's perspective, their hands and weapon as the game draws them
 just bundle                       # the macOS app: target/release/bundle/macos/Nades Sandbox.app
 just check                        # justfile formatting, tests and Clippy (warnings as errors)
 just startup                      # startup, steady frames and memory (window on screen)
@@ -161,6 +169,7 @@ The [MCP specification](docs/mcp-spec.md) defines the tools and their success cr
 | `crates/scene` | what the renderer draws of a throw: its stage (flight, cloud, fire, burst, the result shot), CS2's cameras, the collider, the smoke's cloud and light, the fire |
 | `crates/control` | the scene file, throw inputs (console strings) and reports, video shots, cameras, scene state and the app-control commands, shared by the app and the MCP server |
 | `crates/mcp` | the agent tools, managed processes and real protocol verification |
+| `crates/demo` | `nades-demo`: a CS2 demo's throws (awpy), and one as a scene file with its player's track and the grenade's recorded flight; the only crate that reads a demo |
 | `crates/render` | GPU renderer, materials, lighting, post-processing, the throws' layer and the smoke's composite |
 | `crates/pack` | per-map pack format, writer and memory-mapped reader |
 | `crates/source2` | VTEX textures and VPK archives |

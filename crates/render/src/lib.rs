@@ -3,6 +3,8 @@
 //! curve and the colour lookup table ([`post`]). Over it, the shown throw: its flight, bursts and fire ([`throw`]) and
 //! its smoke ([`smoke`]). [`view`] holds the camera; [`yuv`] turns a presented frame into a video encoder's NV12.
 
+pub mod hud;
+pub mod viewmodel;
 pub mod map;
 pub mod memory;
 pub mod post;

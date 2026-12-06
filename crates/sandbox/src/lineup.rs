@@ -104,21 +104,53 @@ pub struct Sequence {
     turn: f64,
     /// From the release on, RATE a second: how far each pose moves off what its near plane would cut.
     shifts: Vec<DVec3>,
+    /// It begins at a player's own eye at their aim (a shot's player move before it): no spot, no turn down to the
+    /// aim and no jump of its own; the scene's clock held at the aim through the close-up, then the player's eye
+    /// again until the release.
+    entered: Option<Entry>,
+    /// Video seconds where an entered video's close-up ends and the player's run-up to the release begins.
+    out: f64,
+}
+
+/// A player's eye from their aim to the release ([`crate::shot::aim_lead`]): `seconds` long (0 for a throw let go
+/// where it was aimed), a pose at even steps, the first at the aim and the last at the release.
+pub struct Entry {
+    pub seconds: f64,
+    pub eyes: Vec<CsView>,
+}
+
+impl Entry {
+    fn at(&self, since: f64) -> CsView {
+        let n = self.eyes.len() - 1;
+        if n == 0 || self.seconds <= 0.0 {
+            return self.eyes[n];
+        }
+        let f = (since / self.seconds).clamp(0.0, 1.0) * n as f64;
+        let i = (f.floor() as usize).min(n - 1);
+        let (a, b, w) = (self.eyes[i], self.eyes[i + 1], f - i as f64);
+        let turn = (b.yaw - a.yaw + 540.0).rem_euclid(360.0) - 180.0;
+        CsView { eye: a.eye.lerp(b.eye, w), pitch: lerp(a.pitch, b.pitch, w), yaw: a.yaw + turn * w, fov: a.fov }
+    }
 }
 
 impl Sequence {
     /// The video of `b` (a throw starting at `start` on the scene's clock), framed against the map's `collider`;
     /// `length` stretches or shrinks every phase but the flight to make the video that long.
-    pub fn new(b: &Built, start: f64, collider: Option<&Collider>, length: Option<f64>) -> Self {
+    /// `entry` is a player's eye from their aim to the release, for the video from the aim on (the close-up first).
+    pub fn new(b: &Built, start: f64, collider: Option<&Collider>, length: Option<f64>, entry: Option<Entry>) -> Self {
         let f = framing(b);
         let air = (b.path.detonation.t - b.path.release.t).max(0.2);
-        let base = SPOT + AIM + ZOOM + THROW + f.bloom + f.turn;
+        let lead = if entry.is_some() { 0.0 } else { SPOT + AIM };
+        let base = lead + ZOOM + THROW + f.bloom + f.turn;
         let k = length.map_or(1.0, |l| ((l - air) / base).clamp(0.3, 3.0));
-        let (spot, aim, zoom, release) = (SPOT * k, (SPOT + AIM) * k, (SPOT + AIM + ZOOM) * k, (SPOT + AIM + ZOOM + THROW) * k);
+        let (spot, aim) = if entry.is_some() { (0.0, 0.0) } else { (SPOT * k, (SPOT + AIM) * k) };
+        // the close-up ends where a thrower's video lets go; a player's then runs up to their own release
+        let (zoom, out) = (aim + ZOOM * k, aim + (ZOOM + THROW) * k);
+        let release = out + entry.as_ref().map_or(0.0, |e| e.seconds.max(0.0));
         let detonate = release + air;
         let bloom = detonate + f.bloom * k;
         let turn = f.turn * k;
-        let thrower = b.stage.thrower;
+        let thrower = entry.as_ref().map_or(b.stage.thrower, |e| e.eyes[e.eyes.len() - 1]);
         // the jump moves the hand by what it moves the eye: the release against a standing one's
         let standing = nades_physics::Throw { movement: nades_physics::Movement::Stand, ..crate::sim::physics_throw(&b.throw) };
         let jumped = if b.path.release.t > 0.0 { b.path.release.p0 - nades_physics::release(&standing).p0 } else { DVec3::ZERO };
@@ -174,7 +206,7 @@ impl Sequence {
         let from = near().find(|&k| seen(k) && shows(k)).or_else(|| near().find(|&k| shows(k))).or_else(|| near().find(|&k| seen(k))).unwrap_or(chased.round());
         let sweep = Some(Sweep { from, steps: -(BEARINGS as f64) });
         let pull = sweep.as_ref().map(|s| circle.at(s.at(0.0))).map(|to| collider.map_or(Pull::Straight(to), |c| Pull::plan(c, end_eye, to)));
-        let mut sequence = Self { thrower, spot, aim, zoom, release, detonate, bloom, end: bloom + turn, released_at: b.path.release.t, jumped, takeoff, start, air, chase_eyes, chase_looks, raw_looks, focus, marks, circle, sweep, pull, turn, shifts: Vec::new() };
+        let mut sequence = Self { thrower, spot, aim, zoom, release, detonate, bloom, end: bloom + turn, released_at: b.path.release.t, jumped, takeoff, start, air, chase_eyes, chase_looks, raw_looks, focus, marks, circle, sweep, pull, turn, shifts: Vec::new(), entered: entry, out };
         // last, every pose of the chase and the pull moved off the surfaces its near plane would cut, eased
         if let Some(c) = collider {
             let n = ((bloom - release) * RATE).ceil() as usize + 1;
@@ -204,7 +236,11 @@ impl Sequence {
 
     /// The scene's clock at `v` seconds into the video: held at the throw's start until it is thrown, then running.
     pub fn scene_time(&self, v: f64) -> f64 {
-        self.start + (v - (self.release - self.released_at)).max(0.0)
+        match &self.entered {
+            // held at the player's aim through the close-up, then running up to the release and on
+            Some(e) => self.start + self.released_at - e.seconds.max(0.0) + (v - self.out).max(0.0),
+            None => self.start + (v - (self.release - self.released_at)).max(0.0),
+        }
     }
 
     /// Seconds into the video of one of its moments.
@@ -221,9 +257,15 @@ impl Sequence {
         }
     }
 
-    /// Whether the crosshair shows: until the grenade leaves the hand.
+    /// Whether the crosshair shows: until the grenade leaves the hand (a player's run-up carries its own).
     pub fn crosshair(&self, v: f64) -> bool {
-        v < self.release
+        v < self.release && !self.through_eye(v)
+    }
+
+    /// Whether the camera is a player's own eye, as they jump or run up to the release after the close-up: what they
+    /// hold and press is drawn as in a player move.
+    pub fn through_eye(&self, v: f64) -> bool {
+        self.entered.is_some() && v >= self.out && v < self.release
     }
 
     /// The camera `v` seconds into the video.
@@ -250,7 +292,8 @@ impl Sequence {
 
     /// The camera `v` seconds into the video, and what it looks at once the grenade is thrown.
     fn pose(&self, v: f64) -> (CsView, Option<DVec3>) {
-        let t = self.thrower;
+        // a player's close-up is of where they aimed from; their release may be a jump later
+        let t = self.entered.as_ref().map_or(self.thrower, |e| e.eyes[0]);
         let aim = |fov: f64| CsView { fov, ..t };
         if v < self.spot {
             // where to stand: level, along the throw's way
@@ -261,6 +304,12 @@ impl Sequence {
         }
         if v < self.zoom {
             return (aim(zoom(vertical_fov(), AIM_FOV, smootherstep((v - self.aim) / ZOOM_IN.min(self.zoom - self.aim)))), None);
+        }
+        if let Some(e) = self.entered.as_ref().filter(|_| v < self.release) {
+            if v >= self.out {
+                return (e.at(v - self.out), None);
+            }
+            return (aim(zoom(AIM_FOV, vertical_fov(), smootherstep((v - self.zoom) / ZOOM_OUT.min(self.out - self.zoom)))), None);
         }
         if v < self.release {
             let fov = zoom(AIM_FOV, vertical_fov(), smootherstep((v - self.zoom) / ZOOM_OUT.min(self.release - self.zoom)));
@@ -327,7 +376,7 @@ impl Sequence {
     /// jump-throw's jump to where it lets go at the speed it lets go with. The game's take-off is a kick from rest;
     /// this one begins RISE early and gathers speed instead.
     fn jump(&self, before: f64) -> (DVec3, DVec3) {
-        if self.released_at <= 0.0 || before >= RISE {
+        if self.entered.is_some() || self.released_at <= 0.0 || before >= RISE {
             return (self.thrower.eye, DVec3::ZERO);
         }
         let t = self.released_at;
@@ -729,7 +778,7 @@ mod tests {
             let t = SceneThrow { movement, speed, ..SceneThrow::new(grenade, feet, pitch, yaw) };
             let b = sim::simulate(&t, Some(physics), DVec3::Z);
             let started = std::time::Instant::now();
-            let s = Sequence::new(&b, 0.0, Some(sight), None);
+            let s = Sequence::new(&b, 0.0, Some(sight), None, None);
             let planned = started.elapsed().as_secs_f64() * 1e3;
             let a = s.audit(sight, 60.0);
             lineups += 1;
@@ -764,7 +813,7 @@ mod tests {
     #[test]
     fn the_video_shows_the_spot_the_aim_the_flight_and_the_result_with_the_crosshair_until_the_release() {
         let b = sim::simulate(&SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -20.0, 90.0), None, DVec3::Z);
-        let s = Sequence::new(&b, 0.0, None, None);
+        let s = Sequence::new(&b, 0.0, None, None, None);
         let air = b.path.detonation.t - b.path.release.t;
         assert!((s.seconds() - (SPOT + AIM + ZOOM + THROW + air + 1.0 + 5.0)).abs() < 1e-9);
         // the spot level, the aim on the setang, the aim point zoomed, the release the thrower's own view
@@ -786,12 +835,12 @@ mod tests {
         // nothing jumps from one frame to the next at 120 a second, and nothing starts or stops dead
         smooth_throughout(&s);
         let jumping = sim::simulate(&SceneThrow { movement: nades_control::scene::Movement::Jumpthrow, ..SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -30.0, 90.0) }, None, DVec3::Z);
-        let j = Sequence::new(&jumping, 0.0, None, None);
+        let j = Sequence::new(&jumping, 0.0, None, None, None);
         smooth_throughout(&j);
         // a jump-throw's eye rises with the jump, from the thrower's eye to where it lets go
         assert!((j.camera(j.release - 1e-6).eye - b_eye_at_release(&jumping)).length() < 0.01);
         // a longer video stretches the phases, not the flight
-        let long = Sequence::new(&b, 0.0, None, Some(30.0));
+        let long = Sequence::new(&b, 0.0, None, Some(30.0), None);
         assert!((long.seconds() - 30.0).abs() < 1e-6 && (long.detonate - long.release - air).abs() < 1e-9);
     }
 

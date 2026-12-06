@@ -259,6 +259,7 @@ impl Sandbox {
                 map.throw.set_flipbooks(&gpu.device, books);
             }
         }
+
     }
 
     /// Picks `name`: shown in this frame when it is on the GPU; else shown when its background open arrives, or loaded
@@ -422,7 +423,7 @@ impl Sandbox {
                         s.show_view(s.view, Some(k));
                     }
                 }
-                Action::Edit(k, t) => s.edit(k, t),
+                Action::Edit(k, t) => s.edit(k, *t),
                 Action::Reaim(k) => {
                     if let (Some(camera), Some(old)) = (camera.filter(|_| self.free), s.scene.throws.get(k).cloned()) {
                         let mut t = s.tool.throw_from(&camera);
@@ -505,7 +506,7 @@ impl Sandbox {
         if !force && self.accumulated >= nades_render::smoke::ACCUMULATE && sim::smoking(&placed, t) {
             return None;
         }
-        Some(sim::show(gpu, map, &placed, t, eye, size, sim::FrameOptions { accumulated: self.accumulated, lineup_flash: None }))
+        Some(sim::show(gpu, map, &placed, t, eye, size, sim::FrameOptions { accumulated: self.accumulated, lineup_flash: None, pov: (!self.free && self.scene.view == ViewName::Player).then(|| self.scene.selected.unwrap_or(0)) }))
     }
 
     /// Whether frames must keep coming: the clock playing, a smoke still averaging, throws being simulated, a copy note

@@ -28,14 +28,26 @@ impl Shot {
     /// Lays `moves` out for a clip starting at `clip_start` on the scene's clock: a follow lasts until its throw goes off
     /// (and its `after_seconds`), at least a tenth of a second.
     pub fn new(moves: &[ShotMove], placed: &[Placed], clip_start: f64, collider: Option<&Collider>) -> Self {
+        // a shot that opens through a player's eye opens where their track does
+        let clip_start = match moves.first() {
+            Some(ShotMove::Player { throw, .. }) => placed[*throw].0.tracked(placed[*throw].1).map_or(clip_start, |(from, _)| from.max(clip_start)),
+            _ => clip_start,
+        };
         let mut at = 0.0;
         let mut laid = Vec::new();
         let mut sequences = Vec::new();
         for m in moves {
             let sequence = match m {
-                ShotMove::Lineup { throw, seconds } => {
+                ShotMove::Lineup { throw, seconds, after_player } => {
                     let (b, start) = &placed[*throw];
-                    Some(crate::lineup::Sequence::new(b, *start, collider, *seconds))
+                    let entry = after_player.then(|| b.throw.player.as_ref()).flatten().map(|track| {
+                        // the player's eye from the aim to the release, a pose every 1/120 s
+                        let lead = aim_lead(track);
+                        let n = (lead * 120.0).ceil() as usize;
+                        (0..=n).filter_map(|i| track.at(if n == 0 { 0.0 } else { -lead + lead * i as f64 / n as f64 })).map(|p| sim::views::eye(&p)).collect::<Vec<_>>()
+                    });
+                    let entry = entry.filter(|eyes| !eyes.is_empty()).map(|eyes| crate::lineup::Entry { seconds: b.throw.player.as_ref().map_or(0.0, aim_lead), eyes });
+                    Some(crate::lineup::Sequence::new(b, *start, collider, *seconds, entry))
                 }
                 _ => None,
             };
@@ -44,6 +56,11 @@ impl Shot {
                 ShotMove::Follow { throw, after_seconds } => {
                     let (b, start) = &placed[*throw];
                     (b.detonates_at(*start) + after_seconds - (clip_start + at)).max(0.1)
+                }
+                ShotMove::Player { throw, until_aim } => {
+                    let (b, start) = &placed[*throw];
+                    let end = if *until_aim { b.releases_at(*start) - b.throw.player.as_ref().map_or(0.0, aim_lead) } else { b.tracked(*start).map_or(0.0, |(_, to)| to) };
+                    (end - (clip_start + at)).max(0.1)
                 }
                 other => other.seconds().unwrap_or(1.0),
             };
@@ -89,6 +106,17 @@ impl Shot {
         }
     }
 
+    /// The throw whose tracked player the camera looks through at `elapsed`: in a player move, and in a lineup move
+    /// that came from one while the player jumps or runs up to the release.
+    pub fn player(&self, elapsed: f64) -> Option<usize> {
+        let (k, u) = self.playing(elapsed);
+        match self.moves[k].2 {
+            ShotMove::Player { throw, .. } => Some(throw),
+            ShotMove::Lineup { throw, .. } if self.sequences[k].as_ref().is_some_and(|s| s.through_eye(u)) => Some(throw),
+            _ => None,
+        }
+    }
+
     /// Whether the crosshair shows at `elapsed`: in a lineup move, until its grenade leaves the hand.
     pub fn crosshair(&self, elapsed: f64) -> bool {
         let (k, u) = self.playing(elapsed);
@@ -116,7 +144,8 @@ impl Shot {
     }
 
     /// The camera at `elapsed` seconds into the clip; frames are asked for in order.
-    pub fn camera(&mut self, elapsed: f64, placed: &[Placed], clip_start: f64, collider: Option<&Collider>) -> CsView {
+    pub fn camera(&mut self, elapsed: f64, placed: &[Placed], collider: Option<&Collider>) -> CsView {
+        let clip_start = self.clip_start;
         let (k, _) = self.playing(elapsed);
         let (from, _, m) = self.moves[k].clone();
         let began = *self.began[k].get_or_insert_with(|| self.last.unwrap_or_else(|| first_camera(&m, placed)));
@@ -148,6 +177,10 @@ impl Shot {
                 }
             }
             ShotMove::Thrower { throw, .. } => placed[throw].0.stage.thrower,
+            ShotMove::Player { throw, .. } => {
+                let (b, start) = &placed[throw];
+                b.player_at(*start, t).map_or(b.stage.thrower, |p| sim::views::eye(&p))
+            }
             ShotMove::Hold { camera, .. } => {
                 let eye = DVec3::new(camera.position[0].into(), camera.position[1].into(), f64::from(camera.position[2]) + f64::from(camera.eye_height_units));
                 CsView { eye, pitch: camera.pitch_degrees.into(), yaw: camera.yaw_degrees.into(), fov: camera.vertical_fov_degrees.into() }
@@ -156,6 +189,21 @@ impl Shot {
         self.last = Some(camera);
         camera
     }
+}
+
+/// How long before the grenade leaves the hand the player lined the throw up: seconds back to the last sample, in
+/// the 1.5 s before the release, at which they stood still (under 15 units a second, not in a jump). Nothing for a
+/// throw let go standing, or one thrown on the move with no still moment before it.
+pub fn aim_lead(track: &nades_control::scene::PlayerTrack) -> f64 {
+    const WITHIN: f64 = 1.5;
+    const STILL: f64 = 15.0;
+    let before: Vec<&nades_control::scene::PlayerSample> = track.samples.iter().filter(|s| s.t <= 0.0 && s.t >= -WITHIN).collect();
+    let still = |k: usize| {
+        let (a, b) = (before[k - 1], before[k]);
+        let moved = DVec3::from_array(b.feet).distance(DVec3::from_array(a.feet));
+        moved / (b.t - a.t).max(1e-6) < STILL && !b.inputs.contains(&nades_control::scene::Input::Jump)
+    };
+    (1..before.len()).rev().find(|&k| still(k)).map_or(0.0, |k| -before[k].t)
 }
 
 /// Where a shot that opens on `m` starts from: an orbit's own start, else its throw's thrower.
@@ -236,9 +284,87 @@ mod tests {
     }
 
     #[test]
+    fn a_player_move_is_the_tracks_eye_until_the_track_ends() {
+        use nades_control::scene::{PlayerSample, PlayerTrack};
+        let sample = |t: f64, x: f64| PlayerSample { t, feet: [x, 0.0, 0.0], eye: 64.0, pitch: 5.0, yaw: 90.0, inputs: Vec::new() };
+        let track = PlayerTrack { name: None, side: None, flight: Vec::new(), held: Vec::new(), gloves: None, viewmodel: None, samples: vec![sample(-2.0, -200.0), sample(0.0, 0.0), sample(4.0, 0.0)] };
+        // the throw starts two seconds in, so the track starts with the scene
+        let throw = SceneThrow { start: 2.0, player: Some(track), ..SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -20.0, 90.0) };
+        let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 2.0)];
+        let mut shot = Shot::new(&[ShotMove::Player { throw: 0, until_aim: false }], &placed, 0.0, None);
+        assert!((shot.seconds() - 6.0).abs() < 1e-9, "{}", shot.seconds());
+        assert_eq!(shot.player(1.0), Some(0));
+        let walking = shot.camera(1.0, &placed, None);
+        assert!(walking.eye.distance(DVec3::new(-100.0, 0.0, 64.0)) < 1e-9 && walking.yaw == 90.0, "{walking:?}");
+    }
+
+    /// A demo's throw as its video plays it: the player's eye up to the release, then the lineup from there on. The
+    /// shot opens where the track does though the scene's clock began earlier (another throw's smoke was already
+    /// out), the cut keeps the camera and the clock where they were, the clock waits through the close-up, and
+    /// nothing of the player is drawn after the cut.
+    #[test]
+    fn a_player_move_until_the_release_hands_its_eye_and_clock_to_the_lineup() {
+        use nades_control::scene::{PlayerSample, PlayerTrack};
+        let sample = |t: f64, x: f64| PlayerSample { t, feet: [x, 0.0, 0.0], eye: 60.0, pitch: -12.0, yaw: 90.0, inputs: Vec::new() };
+        let flight = (0..=20).map(|i| [f64::from(i) / 10.0, 0.0, f64::from(i) * 30.0, 60.0]).collect();
+        // walking up to the release: no still moment, so the aim is the release
+        let track = PlayerTrack { name: None, side: None, flight, held: Vec::new(), gloves: None, viewmodel: None, samples: vec![sample(-2.0, -200.0), sample(0.0, 7.0), sample(4.0, 7.0)] };
+        assert_eq!(aim_lead(&track), 0.0);
+        // thrown 12 s into the scene: the track starts at 10
+        let throw = SceneThrow { start: 12.0, player: Some(track), ..SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -20.0, 90.0) };
+        let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 12.0)];
+        let moves = [ShotMove::Player { throw: 0, until_aim: true }, ShotMove::Lineup { throw: 0, seconds: None, after_player: true }];
+        let mut shot = Shot::new(&moves, &placed, 0.0, None);
+        assert!((shot.scene_time(0.0) - 10.0).abs() < 1e-9, "{}", shot.scene_time(0.0));
+        assert_eq!((shot.player(1.9), shot.player(2.1)), (Some(0), None));
+        let before = shot.camera(2.0 - 1e-6, &placed, None);
+        let after = shot.camera(2.0, &placed, None);
+        // the recorded eye, not the technique's standing one at the throw's feet
+        assert!(after.eye.distance(DVec3::new(7.0, 0.0, 60.0)) < 1e-6 && after.pitch == -12.0, "{after:?}");
+        assert!(before.eye.distance(after.eye) < 1e-3 && (before.yaw - after.yaw).abs() < 1e-6);
+        // the clock waits at the release while the camera closes in on the aim, then runs
+        assert!((shot.scene_time(2.0) - 12.0).abs() < 1e-9 && (shot.scene_time(4.0) - 12.0).abs() < 1e-9);
+        assert!(shot.camera(4.0, &placed, None).fov < after.fov && shot.crosshair(4.0));
+        let end = shot.seconds();
+        assert!(shot.scene_time(end) > 14.0 && !shot.crosshair(end - 0.1));
+    }
+
+    /// A jump-throw: the player stands, lined up, then jumps and lets go in the air. The close-up is of where they
+    /// stood, the clock held there; then their eye again, hands and all, through the jump to the release.
+    #[test]
+    fn a_jump_throws_close_up_is_before_the_jump() {
+        use nades_control::scene::{Input, PlayerSample, PlayerTrack};
+        let sample = |t: f64, z: f64, jump: bool| PlayerSample { t, feet: [0.0, 0.0, z], eye: 64.0, pitch: -30.0, yaw: 0.0, inputs: if jump { vec![Input::Jump] } else { Vec::new() } };
+        // still until 0.25 s before the release, then rising
+        let mut samples: Vec<PlayerSample> = (-64..=-16).map(|i| sample(f64::from(i) / 64.0, 0.0, false)).collect();
+        samples.extend((-15..=0).map(|i| sample(f64::from(i) / 64.0, f64::from(i + 16) * 3.0, true)));
+        samples.push(sample(3.0, 0.0, false));
+        let flight = (0..=20).map(|i| [f64::from(i) / 10.0, f64::from(i) * 30.0, 0.0, 112.0]).collect();
+        let track = PlayerTrack { name: None, side: None, flight, held: Vec::new(), gloves: None, viewmodel: None, samples };
+        assert!((aim_lead(&track) - 0.25).abs() < 1e-9, "{}", aim_lead(&track));
+        let throw = SceneThrow { start: 5.0, player: Some(track), ..SceneThrow::new(Grenade::Molotov, [0.0, 0.0, 0.0], -30.0, 0.0) };
+        let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 5.0)];
+        let moves = [ShotMove::Player { throw: 0, until_aim: true }, ShotMove::Lineup { throw: 0, seconds: None, after_player: true }];
+        let mut shot = Shot::new(&moves, &placed, 0.0, None);
+        // the track, and so the shot, opens a second before the release; the cut is at the aim
+        let cut = 1.0 - 0.25;
+        // the close-up: from the ground, the clock held, nothing of the player on the frame
+        let close = shot.camera(cut + 2.0, &placed, None);
+        assert!((close.eye.z - 64.0).abs() < 1e-9 && close.fov < nades_scene::camera::vertical_fov() && shot.player(cut + 2.0).is_none());
+        assert!((shot.scene_time(cut + 2.0) - 4.75).abs() < 1e-9, "{}", shot.scene_time(cut + 2.0));
+        // then the jump through their eye until the grenade leaves the hand
+        let release = (0..2000).map(|i| cut + f64::from(i) / 100.0).find(|e| (shot.scene_time(*e) - 5.0).abs() < 0.006).expect("the release");
+        let jumping = release - 0.1;
+        assert_eq!(shot.player(jumping), Some(0));
+        let air = shot.camera(jumping, &placed, None);
+        assert!(air.eye.z > 64.0 + 20.0 && air.fov == nades_scene::camera::vertical_fov(), "{air:?}");
+        assert!(shot.player(release + 0.05).is_none());
+    }
+
+    #[test]
     fn only_lineup_moves_hold_their_own_flash_marker() {
         let placed = placed();
-        let moves = [ShotMove::Lineup { throw: 0, seconds: None }, ShotMove::Thrower { throw: 0, seconds: 2.0 }];
+        let moves = [ShotMove::Lineup { throw: 0, seconds: None, after_player: false }, ShotMove::Thrower { throw: 0, seconds: 2.0 }];
         let shot = Shot::new(&moves, &placed, 0.0, None);
         assert_eq!(shot.lineup_throw(0.0), Some(0));
         assert_eq!(shot.lineup_throw(shot.seconds() - 1.0), None);
@@ -255,7 +381,7 @@ mod tests {
         let mut eyes = Vec::new();
         let mut elapsed = 0.0;
         while elapsed < shot.seconds() {
-            eyes.push((elapsed, shot.camera(elapsed, &placed, 0.0, None)));
+            eyes.push((elapsed, shot.camera(elapsed, &placed, None)));
             elapsed += 1.0 / 30.0;
         }
         // once eased in, the orbit holds its radius and height and looks at the focus, going once round
@@ -286,7 +412,7 @@ mod tests {
         let sight = Collider::new(walls.into_iter().flatten().collect());
         let throw = SceneThrow { movement: nades_control::scene::Movement::Jumpthrow, ..SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -10.0, 0.0) };
         let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 0.5)];
-        let moves = [ShotMove::Lineup { throw: 0, seconds: None }, ShotMove::Orbit { throw: 0, radius: 300.0, height: 100.0, seconds: 2.0, degrees: 90.0, start_degrees: None }];
+        let moves = [ShotMove::Lineup { throw: 0, seconds: None, after_player: false }, ShotMove::Orbit { throw: 0, radius: 300.0, height: 100.0, seconds: 2.0, degrees: 90.0, start_degrees: None }];
         let fps = 60.0;
         let plan = |collider: Option<&Collider>| Shot::new(&moves, &placed, 0.0, collider);
         let (free, sighted) = (plan(None), plan(Some(&sight)));
@@ -304,7 +430,7 @@ mod tests {
                         (shot, swapped) = (plan(Some(&sight)), true);
                     }
                     let elapsed = i as f64 / fps;
-                    (shot.camera(elapsed, &placed, 0.0, Some(&sight)), shot.scene_time(elapsed), shot.crosshair(elapsed), shot.lineup_throw(elapsed))
+                    (shot.camera(elapsed, &placed, Some(&sight)), shot.scene_time(elapsed), shot.crosshair(elapsed), shot.lineup_throw(elapsed))
                 })
                 .collect::<Vec<_>>()
         };

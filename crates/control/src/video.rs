@@ -221,10 +221,17 @@ pub enum ShotMove {
     /// what it lines up with, the throw, the camera after the grenade through the air to where it lands, the effect
     /// blooming, one slow turn round it. Its phases scale with the flight and the effect; `seconds` makes the whole
     /// video that long instead. The scene's clock waits for the throw.
+    ///
+    /// `after_player` is the lineup video from the player's aim on, for a shot whose move before it is the throw's
+    /// `player` move with `until_aim`: it begins at the player's own eye as recorded at the aim, the scene's clock
+    /// held there, with the close-up of what they lined up; then their eye again through the jump or the run-up
+    /// until the grenade leaves the hand, and on as above. The throw needs a `player` track.
     Lineup {
         throw: usize,
         #[serde(default)]
         seconds: Option<f64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        after_player: bool,
     },
     /// Behind `throw`'s grenade from now until it goes off (and `after_seconds` more, looking at what it left).
     Follow {
@@ -258,6 +265,18 @@ pub enum ShotMove {
     },
     /// A fixed camera for `seconds`.
     Hold { camera: CameraPose, seconds: f64 },
+    /// `throw`'s tracked player from now until their track ends, through their eye as the game shows it: what they
+    /// hold in their hands, the crosshair, and what they hold down on the frame. The throw needs a `player` track.
+    /// With `until_aim` it ends at the aim: the last moment in the 1.5 s before the grenade leaves the hand when the
+    /// player stood still, before a jump-throw's jump or a run-up's first step; the release itself when they never
+    /// did (a throw on the run) or still do (a standing throw). A player move that opens the shot starts the
+    /// scene's clock where the track starts, when that is after the clip's start: what other throws left before then
+    /// is there as the player saw it.
+    Player {
+        throw: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        until_aim: bool,
+    },
 }
 
 fn radius() -> f64 {
@@ -280,7 +299,7 @@ impl ShotMove {
     /// The throw it is about, if any.
     pub fn throw(&self) -> Option<usize> {
         match self {
-            ShotMove::Lineup { throw, .. } | ShotMove::Follow { throw, .. } | ShotMove::Orbit { throw, .. } | ShotMove::Thrower { throw, .. } => Some(*throw),
+            ShotMove::Lineup { throw, .. } | ShotMove::Follow { throw, .. } | ShotMove::Orbit { throw, .. } | ShotMove::Thrower { throw, .. } | ShotMove::Player { throw, .. } => Some(*throw),
             ShotMove::Hold { .. } => None,
         }
     }
@@ -288,7 +307,7 @@ impl ShotMove {
     /// Its length when it has one of its own (a follow lasts as long as the flight).
     pub fn seconds(&self) -> Option<f64> {
         match self {
-            ShotMove::Follow { .. } => None,
+            ShotMove::Follow { .. } | ShotMove::Player { .. } => None,
             ShotMove::Lineup { seconds, .. } => *seconds,
             ShotMove::Orbit { seconds, .. } | ShotMove::Thrower { seconds, .. } | ShotMove::Hold { seconds, .. } => Some(*seconds),
         }
@@ -328,6 +347,8 @@ impl VideoRequest {
                         return Err(invalid("An orbit's radius is 16–4000 units, its height within ±2000, its turn within ±3600°."));
                     }
                     ShotMove::Hold { camera, .. } => *camera = camera.clone().validated()?,
+                    ShotMove::Player { throw, .. } if self.scene.throws[*throw].player.is_none() => return Err(invalid("A player move needs a throw with a `player` track.")),
+                    ShotMove::Lineup { throw, after_player: true, .. } if self.scene.throws[*throw].player.is_none() => return Err(invalid("A lineup move after a player needs a throw with a `player` track.")),
                     _ => {}
                 }
             }
@@ -335,7 +356,7 @@ impl VideoRequest {
                 return Err(invalid("A shot lasts at most 60 seconds."));
             }
         } else if self.camera.is_none() && self.camera_keyframes.is_empty() && self.view.is_none() && !self.scene.throws.is_empty() {
-            self.shot = vec![ShotMove::Lineup { throw: self.throw.unwrap_or(0), seconds: None }];
+            self.shot = vec![ShotMove::Lineup { throw: self.throw.unwrap_or(0), seconds: None, after_player: false }];
         } else if self.end_seconds.is_none() {
             return Err(invalid("Give end_seconds, or a shot the clip ends with."));
         }
@@ -558,7 +579,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<VideoRequest>(both).unwrap().validated().unwrap_err().code, "invalid_video");
         // with no camera at all, a throw's lineup video
         let plain = serde_json::from_value::<VideoRequest>(serde_json::json!({"scene":scene})).unwrap().validated().unwrap();
-        assert_eq!(plain.shot, [ShotMove::Lineup { throw: 0, seconds: None }]);
+        assert_eq!(plain.shot, [ShotMove::Lineup { throw: 0, seconds: None, after_player: false }]);
         let stills = serde_json::json!({"scene":scene,"stills":[{"at":"aim_point","path":"/tmp/a.png"},{"at":2.5,"path":"/tmp/b.png"}]});
         let stills = serde_json::from_value::<VideoRequest>(stills).unwrap().validated().unwrap().stills;
         assert_eq!((stills[0].at, stills[1].at), (StillAt::Moment(Moment::AimPoint), StillAt::Seconds(2.5)));

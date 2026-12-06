@@ -34,7 +34,7 @@ pub enum Action {
     /// A throw from the camera, with the tool's settings.
     Throw,
     Select(usize),
-    Edit(usize, SceneThrow),
+    Edit(usize, Box<SceneThrow>),
     /// Throw `k` from where the camera stands and looks.
     Reaim(usize),
     Duplicate(usize),
@@ -136,7 +136,7 @@ fn keys(ui: &egui::Ui, status: &Status<'_>, actions: &mut Vec<Action>) {
         if i.key_pressed(egui::Key::Escape) {
             actions.push(Action::View(ViewName::Free));
         }
-        for (key, view) in [(egui::Key::Num1, ViewName::Free), (egui::Key::Num2, ViewName::Thrower), (egui::Key::Num3, ViewName::Follow), (egui::Key::Num4, ViewName::Orbit)] {
+        for (key, view) in [(egui::Key::Num1, ViewName::Free), (egui::Key::Num2, ViewName::Thrower), (egui::Key::Num3, ViewName::Follow), (egui::Key::Num4, ViewName::Orbit), (egui::Key::Num5, ViewName::Player)] {
             if i.key_pressed(key) {
                 actions.push(Action::View(view));
             }
@@ -167,6 +167,7 @@ fn top_bar(ui: &mut egui::Ui, status: &Status<'_>, actions: &mut Vec<Action>) {
                 (ViewName::Thrower, "Thrower", "The selected throw's eye as it lets go (2)"),
                 (ViewName::Follow, "Follow", "Behind the grenade in flight, then over what it left (3)"),
                 (ViewName::Orbit, "Orbit", "Around what the throw left: drag to turn, scroll to zoom (4)"),
+                (ViewName::Player, "Player", "The tracked player's eye, moving as they did, where the throw has a track (5)"),
             ] {
                 let enabled = view == ViewName::Free || s.viewed().is_some();
                 if ui.add_enabled(enabled, egui::Button::selectable(shown == view, label)).on_hover_text(hint).clicked() {
@@ -309,7 +310,7 @@ fn right(ui: &mut egui::Ui, status: &Status<'_>, actions: &mut Vec<Action>) {
         ui.end_row();
     });
     if edited != *t {
-        actions.push(Action::Edit(k, edited));
+        actions.push(Action::Edit(k, Box::new(edited)));
     }
     ui.horizontal(|ui| {
         if ui.button("Re-aim").on_hover_text("Throw it from where the camera stands and looks").clicked() {

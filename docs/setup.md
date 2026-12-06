@@ -56,6 +56,57 @@ cargo build --release
 ./target/release/nades-sandbox --map de_cache
 ```
 
+## The player's view: one command
+
+A demo's throw seen from its player's eye (`nades-demo scene`, `just demo-video`) draws the game's own arms, gloves and
+held items, from the shared view-model pack. One command makes it, from nothing:
+
+```sh
+./target/release/nades-pack setup viewmodel                   # everything a player can hold: about 17 GB of archives, a 270 MB pack
+./target/release/nades-pack setup viewmodel --grenades-only   # the arms, the gloves and the six grenades: 4.3 GB, 36 MB, under 2 minutes
+```
+
+It asks nothing. It needs three settings (the game folder, which may be empty or not exist; Source 2 Viewer's CLI;
+DepotDownloader) and, where one is not made, lists every one that is missing with what to put in `config.toml`, then
+stops. Otherwise it goes through four steps and says each: the game's index, the archives the index places the models
+and clips in, rounds of the export (a model's textures are named by its materials, which only an export reads; an
+export that lacks an archive names it, it is fetched, and the pieces that failed are tried again), the pack.
+
+Run it again at any time. With the pack built it does nothing (10 ms); after a run that was stopped or killed it does
+what is left. `--grenades-only` first and everything later works too: what is fetched stays.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Check
+    Check --> Done: the pack holds everything wanted
+    Check --> Settings: it does not
+    Settings --> [*]: something is not set (says what, changes nothing)
+    Settings --> Index
+    Index --> Archives: pak01_dir.vpk is there, an unfinished fetch is finished
+    Archives --> Export: the models' and clips' archives are there
+    Export --> Fetch: pieces failed, naming archives (or archives read wrong)
+    Fetch --> Export: only the failed pieces again
+    Export --> Pack: every piece exported
+    Pack --> Done: written beside itself, then renamed
+    Done --> [*]
+    note right of Fetch
+        Killed anywhere: run it again.
+        A fetch is written to the journal
+        before it starts and struck after.
+    end note
+```
+
+Two things make a killed run safe to repeat. DepotDownloader sets a file to its full size before filling it, so an
+archive whose download was cut short looks whole and is not: every fetch is first written to `.nades-fetching` in the
+game folder, and the next fetch, of this command or of `setup <map>`, finishes what is listed there and has it checked.
+And where an export fails without naming an archive, every archive is checked against the index's checksums and one
+that reads wrong is fetched again. [The setup as a state machine](models/ViewmodelSetup.tla) (TLA+) says what was
+checked: with either safeguard a run killed at any step ends in a whole pack when run again, the pack is only ever
+made from whole archives, and a run over a built pack touches nothing; with neither, a download killed once fails
+every later export.
+
+`nades-pack --viewmodel` is the build alone, from a game folder that already has the archives.
+
 The packer prints what it found and what it left out. Without the CLI a pack has no collider (the result shot falls
 back to an overview, the smoke is unlit), no light probes, sky or post-processing, and lightmapping follows the web
 view's rule; without the effects pack the smoke and fire draw the web view's stand-ins.

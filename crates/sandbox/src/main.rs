@@ -40,6 +40,7 @@ mod clock;
 mod offscreen;
 mod collider;
 mod control;
+mod hud;
 mod resident;
 mod scene;
 mod shell;
@@ -130,7 +131,7 @@ fn args() -> Result<Args> {
             "--packs" => args.packs = Some(it.next().context("--packs needs a folder")?.into()),
             "--scene" => args.scene = Some(it.next().context("--scene needs a scene file")?.into()),
             "--time" => args.time = Some(it.next().and_then(|t| t.parse().ok()).filter(|t: &f64| t.is_finite() && *t >= 0.0).context("--time needs seconds on the scene's clock")?),
-            "--view" => args.view = Some(it.next().as_deref().and_then(nades_control::scene::ViewName::parse).context("--view needs free, thrower, follow or orbit")?),
+            "--view" => args.view = Some(it.next().as_deref().and_then(nades_control::scene::ViewName::parse).context("--view needs free, thrower, follow, orbit or player")?),
             "--throw" => args.throw = Some(it.next().and_then(|n| n.parse().ok()).context("--throw needs a throw's index in the scene")?),
             "--arcs" => args.arcs = true,
             "--report" => args.report = true,
@@ -420,7 +421,13 @@ fn bench_offscreen(args: &Args, frames: usize) -> Result<()> {
 /// Writes a copied frame (rows padded to 256 bytes, four bytes a texel) as an 8-bit RGB PNG; `order` picks red, green
 /// and blue from each texel.
 /// `targets`' frame through the present pass into a texture of `size`, written as a PNG.
-fn write_frame(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, (width, height): (u32, u32), out: &Path) -> Result<()> {
+#[cfg(test)]
+fn write_frame(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, size: (u32, u32), out: &Path) -> Result<()> {
+    write_frame_with(gpu, map, targets, size, out, &mut |_, _| {})
+}
+
+/// [`write_frame`], `over` painting on the frame once the scene is presented into it.
+fn write_frame_with(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, (width, height): (u32, u32), out: &Path, over: &mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView)) -> Result<()> {
     let output = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("render"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -441,6 +448,7 @@ fn write_frame(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, (widt
         });
         map.present(&mut pass, targets);
     }
+    over(&mut encoder, &output.create_view(&Default::default()));
     let row = row_bytes(width);
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("render"), size: u64::from(row * height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     encoder.copy_texture_to_buffer(
