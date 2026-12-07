@@ -51,8 +51,9 @@ models with the smoke noise and the fire's flipbooks; without them a grenade fli
 
 The flight comes from `crates/physics` (CS2's release model, bounces, fuses), the smoke's grid and the fire's flames
 from `crates/effects`, both against the map's own collider; the smoke and fire are drawn as show-me-the-nades' web view
-draws them. `just bundle` makes a macOS app. The workspace type-checks for Windows (`just check-windows`) but has not
-been run there; Linux is not verified.
+draws them. `just bundle` makes a macOS app. Headless Linux builds (`--no-default-features`, software Vulkan/Lavapipe
+fallback, and VAAPI/NVENC/x264 encoding) are verified in GitHub Actions CI ([docs/headless-linux.md](docs/headless-linux.md));
+the workspace type-checks for Windows (`just check-windows`) but has not been run interactively there.
 
 The repository contains no game files or map packs: each machine builds its own from CS2's files. `nades-pack setup
 <map>` fetches what a map needs from Steam's CS2 depot (DepotDownloader, anonymous), and `nades-pack <map>` builds its
@@ -71,6 +72,7 @@ to fetch maps, [DepotDownloader](https://github.com/SteamRE/DepotDownloader).
 
 ```sh
 cargo build --release
+cargo build --release -p nades-sandbox --no-default-features   # pure headless binary (no winit/egui/X11/Wayland)
 cargo test --release --workspace
 cargo clippy --release --workspace --all-targets
 

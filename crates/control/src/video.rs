@@ -16,8 +16,8 @@ pub struct CameraKeyframe {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoEncoder {
-    /// Platform hardware encoder (default: macOS HEVC VideoToolbox `hvc1`; Linux/Windows `h264_nvenc`),
-    /// falling back automatically to `x264` when unavailable on the host.
+    /// Platform hardware encoder (default: macOS HEVC VideoToolbox `hvc1`; Linux `h264_nvenc` or `h264_vaapi`;
+    /// Windows `h264_nvenc`), falling back automatically to `x264` when unavailable on the host.
     #[default]
     Hardware,
     /// Software H.264 via libx264 (quality-pinned across all platforms).
@@ -77,7 +77,7 @@ pub struct VideoRequest {
     /// bitrate is capped to fit it.
     #[serde(default)]
     pub max_megabytes: Option<f64>,
-    /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
+    /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC or VAAPI H.264, falling back to `x264`) or `x264` (software H.264).
     #[serde(default, skip_serializing_if = "VideoEncoder::is_default")]
     pub encoder: VideoEncoder,
     /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `ultra`.

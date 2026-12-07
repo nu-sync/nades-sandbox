@@ -45,6 +45,7 @@ pub fn mark(stage: &'static str) -> f64 {
 
 /// Records `stage` as having happened `ago` ms before now (a moment another thread learns of late); returns its time
 /// in ms since `main`.
+#[cfg(feature = "gui")]
 pub fn mark_ago(stage: &'static str, ago: f64) -> f64 {
     let at = clock().start.elapsed().as_secs_f64() * 1e3 - ago;
     let mut marks = clock().marks.lock().expect("marks");

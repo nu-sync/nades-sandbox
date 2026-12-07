@@ -130,6 +130,7 @@ pub fn thrower_eye(t: &SceneThrow) -> CsView {
 }
 
 /// The flight alone, for the throw tool's preview arc: where it flies and where it goes off.
+#[cfg(feature = "gui")]
 pub fn preview(t: &SceneThrow, colliders: Option<&Colliders>) -> nades_physics::Path {
     let throw = physics_throw(t);
     nades_physics::fly(&nades_physics::release(&throw), throw.grenade, colliders.map(|c| &c.flight))
@@ -379,6 +380,7 @@ pub mod views {
     }
 
     /// The orbit around what `b` left, opening on its result shot.
+    #[cfg(feature = "gui")]
     pub fn orbit(b: &Built) -> Orbit {
         Orbit::new(b.stage.focus, result(b))
     }
@@ -802,6 +804,7 @@ pub fn active(throws: &[Placed], t: f64) -> Vec<String> {
 }
 
 /// Where the scene's clock runs to: the last effect's end (at least a second).
+#[cfg(any(feature = "gui", test))]
 pub fn end(throws: &[Placed]) -> f64 {
     throws.iter().map(|(b, start)| b.ends_at(*start)).fold(1.0, f64::max)
 }
@@ -878,6 +881,7 @@ pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32,
 
 /// The point on the map under the cursor: a ray from `camera` through `(x, y)` of a view `size` points across (0..1
 /// each way from its top left), to the first surface the collider has.
+#[cfg(any(feature = "gui", test))]
 pub fn pick(collider: &Collider, camera: &CsView, (x, y): (f64, f64), aspect: f64) -> Option<DVec3> {
     let forward = nades_scene::camera::forward(camera.pitch, camera.yaw);
     let right = forward.cross(DVec3::Z).normalize_or(DVec3::Y);
