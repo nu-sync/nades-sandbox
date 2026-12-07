@@ -593,10 +593,12 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         })
         .collect();
     let samples = request.samples.or(default_samples).unwrap_or(if s.gpu.capabilities.software { 1 } else { 4 });
-    let end = request.end_seconds.unwrap_or_else(|| request.start_seconds + shot.as_ref().map_or(1.0, crate::shot::Shot::seconds));
-    let frames = request.frames_until(end);
-    if end - request.start_seconds > 60.0 || frames > 1800 {
-        bail!("the clip would last {:.1} s, {frames} frames: at most 60 s and 1800 frames", end - request.start_seconds);
+    let output_duration = request
+        .output_duration_seconds()
+        .unwrap_or_else(|| shot.as_ref().map_or(1.0, crate::shot::Shot::seconds));
+    let frames = request.frames_for_duration(output_duration);
+    if output_duration > 60.0 || frames > 1800 {
+        bail!("the clip would last {:.1} s, {frames} frames: at most 60 s and 1800 frames", output_duration);
     }
     // its length, before the first frame: the encoder's bitrate follows from it
     eprintln!("{}", serde_json::json!({"event": "video_plan", "total": frames}));
@@ -752,7 +754,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
             setup.push(StageTime { stage: "sight: the wait for the shot planned against what the map draws, and audited (on its own thread from the stage on)".into(), ms: ms(waiting) });
         }
         let began = Instant::now();
-        let t = shot.as_ref().map_or(request.start_seconds + elapsed, |shot| shot.scene_time(elapsed));
+        let t = shot.as_ref().map_or_else(|| request.scene_time_at(elapsed), |shot| shot.scene_time(elapsed));
         let aiming = shot.as_ref().is_some_and(|shot| shot.crosshair(elapsed));
         let lineup_flash = shot.as_ref().and_then(|shot| shot.lineup_throw(elapsed));
         let eye = match (&mut shot, request.camera_at(elapsed)) {

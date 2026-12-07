@@ -153,6 +153,13 @@ The camera may instead be a `shot`: moves played one after another.
   camera rises (up to 480 units) or tries nearer circles; it keeps 24 units from walls and open sky above it (no rooms
   the players never enter), and never comes nearer than what the throw left reaches.
 - `{"move": "thrower", "throw": k, "seconds": 2}` and `{"move": "hold", "camera": {…}, "seconds": 2}`.
+- `{"move": "freeze", "seconds": 2}` (optional `camera`, or orbit parameters `focus` / `throw`, `degrees`, `radius`,
+  `height`, `start_degrees`, `fov`): holds the scene simulation clock frozen (`time_scale = 0.0`) for `seconds` of
+  output video while the camera stays on the previous/given pose or smoothly orbits the frozen state. Fixed-duration
+  moves (`orbit`, `orbit_point`, `overview`, `thrower`, `hold`) also accept optional `time_scale` (`0.0` freeze or
+  `0.1`–`4.0`, default `1.0`); `follow` and `player` accept `0.1`–`4.0`. Non-shot clips (`camera`, `camera_keyframes`,
+  `view`) accept optional top-level `time_scale` (`0.1`–`4.0`), with output duration `(end_seconds - start_seconds) /
+  time_scale`. The 60 s and 1,800-frame limits apply to output video duration rather than scene-clock span.
 - `{"move": "player", "throw": k}`: the recorded player of a throw that carries a `player` track (a scene file written
   by `nades-demo scene <demo> --throw n`, docs/simulator.md), from now until the track ends, through their eye as the
   game shows it: the game's arms and gloves and what they hold (the grenade drawn, its pin pulled, thrown; the knife or
