@@ -149,7 +149,7 @@ pub struct PlayerSample {
     /// The player's feet in Hammer units.
     pub feet: [f64; 3],
     /// The eye above the feet, units: 64 standing, 46 crouched, between on the way.
-    #[serde(default = "standing_eye")]
+    #[serde(default = "standing_eye", skip_serializing_if = "is_standing_eye")]
     pub eye: f64,
     /// Degrees, positive looking down.
     pub pitch: f64,
@@ -161,6 +161,10 @@ pub struct PlayerSample {
 
 fn standing_eye() -> f64 {
     STANDING_EYE
+}
+
+fn is_standing_eye(eye: &f64) -> bool {
+    (*eye - STANDING_EYE).abs() < 1e-9
 }
 
 /// A player around a throw, as another application recorded them: where they stood and looked from some seconds before

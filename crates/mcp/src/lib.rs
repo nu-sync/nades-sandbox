@@ -402,6 +402,9 @@ pub struct VideoParams {
     /// Frames to keep as PNGs too: {"at": "aim_point" | "aim" | "spot" | "flight" | "detonation" | "bloom" | "result" | seconds, "path": "/abs/x.png"}.
     #[serde(default)]
     pub stills: Vec<nades_control::video::Still>,
+    /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
+    #[serde(default)]
+    pub encoder: nades_control::video::VideoEncoder,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -457,6 +460,9 @@ pub struct LineupRenderParams {
     /// Wait for the video and return its files (default true); false returns the job at once for video_status.
     #[serde(default = "yes")]
     pub wait: bool,
+    /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
+    #[serde(default)]
+    pub encoder: nades_control::video::VideoEncoder,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -630,11 +636,7 @@ impl NadesMcp {
     }
 
     async fn status_with_state(&self, state: AppState) -> StatusResponse {
-        let mut snapshot = self.backend.status().await;
-        if snapshot.instance_id.as_deref() == Some(state.instance_id.as_str()) {
-            snapshot.state = Some(state);
-        }
-        snapshot.into()
+        self.backend.status_with_fresh_state(state).await.into()
     }
 }
 
@@ -839,6 +841,7 @@ impl NadesMcp {
             samples: None,
             stills: stills.clone(),
             max_megabytes: params.max_megabytes,
+            encoder: params.encoder,
         };
         let mut status = match self.backend.video_start(request, Some(output)).await {
             Ok(status) => status,
@@ -910,6 +913,7 @@ impl NadesMcp {
             samples: params.samples,
             max_megabytes: params.max_megabytes,
             stills: params.stills,
+            encoder: params.encoder,
         };
         match self.backend.video_start(request, params.output.map(std::path::PathBuf::from)).await {
             Ok(v) => success(v),
@@ -1121,6 +1125,12 @@ fn image_info(width: u32, height: u32, include_ui: bool, png: &str) -> ImageInfo
 }
 
 fn list_maps(directory: &std::path::Path) -> Result<Vec<MapInfo>, ControlError> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+    type CacheEntry = (u64, Option<SystemTime>, MapInfo);
+    static MAP_CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, CacheEntry>>> = OnceLock::new();
+    let cache = MAP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1146,7 +1156,17 @@ fn list_maps(directory: &std::path::Path) -> Result<Vec<MapInfo>, ControlError> 
         if nades_control::validate_map_id(map).is_err() {
             continue;
         }
-        let bytes = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let meta = entry.metadata().ok();
+        let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        if let Ok(guard) = cache.lock()
+            && let Some((c_bytes, c_mtime, info)) = guard.get(&path)
+            && *c_bytes == bytes
+            && *c_mtime == mtime
+        {
+            maps.push(info.clone());
+            continue;
+        }
         let (status, pack_version, issue) = match nades_pack::Pack::open(&path) {
             Ok(pack) => {
                 let result = pack.scene().map(|_| ()).and_then(|()| {
@@ -1177,13 +1197,17 @@ fn list_maps(directory: &std::path::Path) -> Result<Vec<MapInfo>, ControlError> 
             ),
             Err(error) => ("corrupt", None, Some(error.to_string())),
         };
-        maps.push(MapInfo {
+        let info = MapInfo {
             map: map.into(),
             status: status.into(),
             pack_version,
             bytes,
             issue,
-        });
+        };
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(path, (bytes, mtime, info.clone()));
+        }
+        maps.push(info);
     }
     maps.sort_by(|a, b| a.map.cmp(&b.map));
     Ok(maps)

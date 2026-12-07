@@ -7,6 +7,7 @@
 //! each moment ([`ThrowLayer::set_moment`]).
 
 use std::num::NonZeroU64;
+use std::sync::Arc as Shared;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
@@ -80,6 +81,47 @@ struct PatchInstance {
     pos: [f32; 4],
     normal: [f32; 4],
     data: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct FlashInstance {
+    /// xyz centre (Hammer units), w radius.
+    centre_radius: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct VmParams {
+    from_eye: [[f32; 4]; 4],
+    wide: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SkinnedVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    bones: [u32; 4],
+    weights: [f32; 4],
+}
+
+/// Static unit-radius flash star + outline meshes on the GPU, built lazily once on the first flash burst.
+struct FlashMeshes {
+    star: wgpu::Buffer,
+    outline: wgpu::Buffer,
+    count: u32,
+}
+
+fn build_flash_meshes(device: &wgpu::Device) -> FlashMeshes {
+    let mut star = Meshes::default();
+    let mut outline = Meshes::default();
+    star.flash_star(&mut outline, Vec3::ZERO, 1.0);
+    let count = star.vertices.len() as u32;
+    let star = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("flash star"), contents: bytemuck::cast_slice(&star.vertices), usage: wgpu::BufferUsages::VERTEX });
+    let outline = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("flash outline"), contents: bytemuck::cast_slice(&outline.vertices), usage: wgpu::BufferUsages::VERTEX });
+    FlashMeshes { star, outline, count }
 }
 
 /// A mesh's vertices as triangles, appended to one list.
@@ -478,80 +520,30 @@ pub struct Arc {
     pub strong: bool,
 }
 
-/// The throws' pipelines, their textures, and what the scene puts on the GPU.
-pub struct ThrowLayer {
-    frame: wgpu::Buffer,
-    group: wgpu::BindGroup,
+/// Pipelines, layouts, samplers and static textures shared across every resident map's [`ThrowLayer`].
+pub struct SharedThrow {
     group_layout: wgpu::BindGroupLayout,
     depth_layout: wgpu::BindGroupLayout,
+    model_layout: wgpu::BindGroupLayout,
+    vm_layout: wgpu::BindGroupLayout,
     mesh_opaque: wgpu::RenderPipeline,
-    mesh_outline: wgpu::RenderPipeline,
+    flash_opaque: wgpu::RenderPipeline,
+    flash_outline: wgpu::RenderPipeline,
     mesh_tube: wgpu::RenderPipeline,
     mesh_overlay: wgpu::RenderPipeline,
     glow: wgpu::RenderPipeline,
     sprite: wgpu::RenderPipeline,
     patch: wgpu::RenderPipeline,
+    model: wgpu::RenderPipeline,
+    view_model: wgpu::RenderPipeline,
     noise: wgpu::TextureView,
     palette: wgpu::TextureView,
+    blank: wgpu::TextureView,
     repeated: wgpu::Sampler,
     clamped: wgpu::Sampler,
-    /// The flipbooks on the GPU, their names and grids, once loaded.
-    books: Option<GpuBooks>,
-    /// The grenades' models: the pipeline, each part's texture's bind group by grenade, and this moment's instances.
-    model: wgpu::RenderPipeline,
-    model_layout: wgpu::BindGroupLayout,
-    models: Vec<(String, Vec<ModelPart>)>,
-    model_instances: Option<(wgpu::Buffer, u32)>,
-    /// Each model's range of this moment's instances.
-    model_ranges: Vec<(usize, std::ops::Range<u32>)>,
-    arcs: Option<Arcs>,
-    /// What a player holds, from their eye: the pack's models, this moment's pose, each drawn part's buffers and
-    /// texture (made when first drawn), and the parts this moment draws.
-    view_model: wgpu::RenderPipeline,
-    view_models: Option<std::sync::Arc<nades_pack::viewmodel::ViewModels>>,
-    held: Option<crate::viewmodel::Pose>,
-    held_parts: std::collections::HashMap<(u32, u32), ModelPart>,
-    held_drawn: Vec<(u32, u32)>,
-    held_instance: wgpu::Buffer,
-    /// What moves, rewritten for each moment: the grenade's mesh, the bursts, the sprites, the patches.
-    moving: Option<(wgpu::Buffer, u32)>,
-    outlines: Option<(wgpu::Buffer, u32)>,
-    glows: Option<(wgpu::Buffer, u32)>,
-    sprites: Option<(wgpu::Buffer, u32)>,
-    patches: Option<(wgpu::Buffer, u32)>,
-    /// Towards the map's sun (Hammer units' axes), which lights the grenades in flight.
-    pub toward_sun: Vec3,
-    /// The incendiaries: their own frame values and flipbooks, beside the molotovs the main group binds.
-    second: Option<(wgpu::Buffer, wgpu::BindGroup)>,
-    second_sprites: Option<(wgpu::Buffer, u32)>,
 }
 
-/// The throw's draws read the scene's depth through this, one per frame size.
-pub struct ThrowTargets {
-    depth: wgpu::BindGroup,
-}
-
-fn texture_2d(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, pixels: &[u8], (width, height): (u32, u32)) -> wgpu::TextureView {
-    device
-        .create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            pixels,
-        )
-        .create_view(&Default::default())
-}
-
-impl ThrowLayer {
+impl SharedThrow {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("throw"), source: wgpu::ShaderSource::Wgsl(include_str!("throw.wgsl").into()) });
         let texture = |binding| wgpu::BindGroupLayoutEntry {
@@ -599,6 +591,18 @@ impl ThrowLayer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2],
         })];
+        let flash_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x2],
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<FlashInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![4 => Float32x4],
+            }),
+        ];
         let glow_buffers = [Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<GlowInstance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4] })];
         let sprite_buffers = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<SpriteInstance>() as u64,
@@ -627,16 +631,46 @@ impl ThrowLayer {
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
+        let vm_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("view model joints"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: NonZeroU64::new(std::mem::size_of::<VmParams>() as u64) },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: NonZeroU64::new(64) },
+                    count: None,
+                },
+            ],
+        });
         let model_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("grenade models"), bind_group_layouts: &[Some(&group_layout), Some(&model_layout)], immediate_size: 0 });
+        let vm_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view model"), bind_group_layouts: &[Some(&group_layout), Some(&model_layout), Some(&vm_layout)], immediate_size: 0 });
         let model_buffers = [
             Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ModelVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2] }),
             Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ModelInstance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4] }),
         ];
+        let vm_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<SkinnedVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32x4, 4 => Float32x4],
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<u32>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![5 => Uint32],
+            }),
+        ];
         let model = pipeline("grenade models", &model_pipeline_layout, "model_vertex", "model", &model_buffers, None, (true, GreaterEqual), None);
-        let view_model = pipeline("view model", &model_pipeline_layout, "viewmodel_vertex", "model", &model_buffers, None, (true, GreaterEqual), None);
-        let held_instance = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view model"), contents: bytemuck::bytes_of(&ModelInstance { columns: Mat4::IDENTITY.to_cols_array_2d() }), usage: wgpu::BufferUsages::VERTEX });
+        let view_model = pipeline("view model", &vm_pipeline_layout, "viewmodel_vertex", "model", &vm_buffers, None, (true, GreaterEqual), None);
         let mesh_opaque = pipeline("throw meshes", &layout, "mesh_vertex", "mesh", &mesh_buffers, None, (true, GreaterEqual), Some(wgpu::Face::Back));
-        let mesh_outline = pipeline("flash outline", &layout, "mesh_vertex", "mesh", &mesh_buffers, None, (true, GreaterEqual), Some(wgpu::Face::Front));
+        let flash_opaque = pipeline("flash star", &layout, "flash_vertex", "mesh", &flash_buffers, None, (true, GreaterEqual), Some(wgpu::Face::Back));
+        let flash_outline = pipeline("flash outline", &layout, "flash_vertex", "mesh", &flash_buffers, None, (true, GreaterEqual), Some(wgpu::Face::Front));
         let mesh_tube = pipeline("throw tube", &layout, "mesh_vertex", "mesh", &mesh_buffers, Some(over), (false, GreaterEqual), Some(wgpu::Face::Back));
         let mesh_overlay = pipeline("throw overlay", &layout, "mesh_vertex", "mesh", &mesh_buffers, Some(over), (false, Always), Some(wgpu::Face::Back));
         let glow = pipeline("throw glow", &layout, "glow_vertex", "glow", &glow_buffers, Some(add), (false, GreaterEqual), None);
@@ -645,6 +679,7 @@ impl ThrowLayer {
         let noise = fire::fire_noise();
         let noise = mipmapped(device, queue, "fire noise", &noise, (128, 128), &mips_below(&noise, (128, 128), true)).create_view(&Default::default());
         let palette = texture_2d(device, queue, "fire palette", &fire::palette(), (fire::PALETTE_WIDTH as u32, 6));
+        let blank = texture_2d(device, queue, "no flipbook", &[0; 4], (1, 1));
         let repeated = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("throw repeat"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -655,40 +690,104 @@ impl ThrowLayer {
             ..Default::default()
         });
         let clamped = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("throw clamp"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
+        Self { group_layout, depth_layout, model_layout, vm_layout, mesh_opaque, flash_opaque, flash_outline, mesh_tube, mesh_overlay, glow, sprite, patch, model, view_model, noise, palette, blank, repeated, clamped }
+    }
+}
+
+/// The throws' pipelines, their textures, and what the scene puts on the GPU.
+pub struct ThrowLayer {
+    shared: Shared<SharedThrow>,
+    frame: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    /// The flipbooks on the GPU, their names and grids, once loaded.
+    books: Option<GpuBooks>,
+    /// Each grenade's parts on the GPU, and this moment's instances.
+    models: Vec<(String, Vec<ModelPart>)>,
+    model_instances: Option<(wgpu::Buffer, u32)>,
+    /// Each model's range of this moment's instances.
+    model_ranges: Vec<(usize, std::ops::Range<u32>)>,
+    arcs: Option<Arcs>,
+    /// What a player holds, from their eye: static bind-pose vertices uploaded once per part, GPU-skinned from `vm_joints`.
+    view_models: Option<Shared<nades_pack::viewmodel::ViewModels>>,
+    held: Option<crate::viewmodel::Pose>,
+    held_parts: std::collections::HashMap<(u32, u32), ModelPart>,
+    /// `(part_key, instance_index)` into `held_bases` for each drawn part this moment.
+    held_drawn: Vec<((u32, u32), u32)>,
+    vm_params: wgpu::Buffer,
+    vm_joints: wgpu::Buffer,
+    vm_group: wgpu::BindGroup,
+    held_bases: Option<(wgpu::Buffer, u32)>,
+    /// Static unit-radius flash star + outline, built lazily on first flash burst, drawn instanced.
+    flash_meshes: Option<FlashMeshes>,
+    flashes: Option<(wgpu::Buffer, u32)>,
+    /// What moves, rewritten for each moment: stand-in grenade capsules, bursts, sprites, patches.
+    moving: Option<(wgpu::Buffer, u32)>,
+    glows: Option<(wgpu::Buffer, u32)>,
+    sprites: Option<(wgpu::Buffer, u32)>,
+    patches: Option<(wgpu::Buffer, u32)>,
+    /// Towards the map's sun (Hammer units' axes), which lights the grenades in flight.
+    pub toward_sun: Vec3,
+    /// The incendiaries: their own frame values and flipbooks, beside the molotovs the main group binds.
+    second: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    second_sprites: Option<(wgpu::Buffer, u32)>,
+}
+
+/// The throw's draws read the scene's depth through this, one per frame size.
+pub struct ThrowTargets {
+    depth: wgpu::BindGroup,
+}
+
+fn texture_2d(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, pixels: &[u8], (width, height): (u32, u32)) -> wgpu::TextureView {
+    device
+        .create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            pixels,
+        )
+        .create_view(&Default::default())
+}
+
+impl ThrowLayer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self::with_shared(device, Shared::new(SharedThrow::new(device, queue)))
+    }
+
+    pub fn with_shared(device: &wgpu::Device, shared: Shared<SharedThrow>) -> Self {
         let frame = device.create_buffer(&wgpu::BufferDescriptor { label: Some("throw frame"), size: std::mem::size_of::<FrameUniform>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let blank = texture_2d(device, queue, "no flipbook", &[0; 4], (1, 1));
-        let group = Self::bind(device, &group_layout, &frame, &noise, &palette, [&blank, &blank, &blank], &repeated, &clamped);
+        let group = Self::bind(device, &shared.group_layout, &frame, &shared.noise, &shared.palette, [&shared.blank, &shared.blank, &shared.blank], &shared.repeated, &shared.clamped);
+        let vm_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("view model params"), size: std::mem::size_of::<VmParams>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let vm_joints = device.create_buffer(&wgpu::BufferDescriptor { label: Some("view model joints"), size: 256 * 64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let vm_group = Self::bind_vm(device, &shared.vm_layout, &vm_params, &vm_joints);
         Self {
+            shared,
             frame,
             group,
-            group_layout,
-            depth_layout,
-            mesh_opaque,
-            mesh_outline,
-            mesh_tube,
-            mesh_overlay,
-            glow,
-            sprite,
-            patch,
-            noise,
-            palette,
-            repeated,
-            clamped,
             books: None,
-            model,
-            model_layout,
             models: Vec::new(),
             model_instances: None,
             model_ranges: Vec::new(),
             arcs: None,
-            view_model,
             view_models: None,
             held: None,
             held_parts: std::collections::HashMap::new(),
             held_drawn: Vec::new(),
-            held_instance,
+            vm_params,
+            vm_joints,
+            vm_group,
+            held_bases: None,
+            flash_meshes: None,
+            flashes: None,
             moving: None,
-            outlines: None,
             glows: None,
             sprites: None,
             patches: None,
@@ -696,6 +795,21 @@ impl ThrowLayer {
             second: None,
             second_sprites: None,
         }
+    }
+
+    pub fn shared(&self) -> Shared<SharedThrow> {
+        self.shared.clone()
+    }
+
+    fn bind_vm(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, params: &wgpu::Buffer, joints: &wgpu::Buffer) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view model joints"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: joints.as_entire_binding() },
+            ],
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -718,7 +832,7 @@ impl ThrowLayer {
 
     /// The per-size bind group: the scene's depth, which the fire reads.
     pub fn targets(&self, device: &wgpu::Device, depth: &wgpu::TextureView) -> ThrowTargets {
-        ThrowTargets { depth: device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("throw depth"), layout: &self.depth_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }] }) }
+        ThrowTargets { depth: device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("throw depth"), layout: &self.shared.depth_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }] }) }
     }
 
     /// Plays the fire's flipbooks (on the GPU already, [`Flipbooks::upload`]) in the fires shown from now on.
@@ -734,8 +848,8 @@ impl ThrowLayer {
                     .map(|(vertex, index, count, texture)| {
                         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some(&g.name),
-                            layout: &self.model_layout,
-                            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(texture) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.repeated) }],
+                            layout: &self.shared.model_layout,
+                            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(texture) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.shared.repeated) }],
                         });
                         (vertex.clone(), index.clone(), *count, group)
                     })
@@ -773,11 +887,11 @@ impl ThrowLayer {
                 [pick(0), pick(1), pick(2)]
             }
             None => {
-                blank = self.palette.clone();
+                blank = self.shared.palette.clone();
                 [&blank, &blank, &blank]
             }
         };
-        Self::bind(device, &self.group_layout, frame, &self.noise, &self.palette, views, &self.repeated, &self.clamped)
+        Self::bind(device, &self.shared.group_layout, frame, &self.shared.noise, &self.shared.palette, views, &self.shared.repeated, &self.shared.clamped)
     }
 
     /// Builds the arcs' tubes and marks, with a faint copy of each tube drawn where walls hide it so the arc still reads.
@@ -821,35 +935,69 @@ impl ThrowLayer {
         self.held = pose;
     }
 
-    /// This moment's view model: each part bound to the pose, turned from the eye's space into the map's and widened
-    /// to the view model's own field of view, and written to its buffer.
+    /// This moment's view model: computes only the joint matrix palettes on CPU (~8 KiB) and uploads them once per
+    /// frame while each part's static bind-pose vertices stay resident on the GPU.
     fn hold(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, view: &View) {
         self.held_drawn.clear();
         let (Some(models), Some(pose)) = (self.view_models.clone(), self.held.as_ref()) else { return };
         // the eye's space (x right, y up, z back) in Hammer units, and the view model's in it (x ahead, y left, z up)
         let from_eye = (Mat4::from_scale(Vec3::splat(1.0 / INCH)) * view.view() * source_to_scene()).inverse();
         let wide = crate::viewmodel::widening(view.fov_y, pose.fov);
-        let place = |p: Vec3| from_eye.transform_point3(Vec3::new(-p.y * wide, p.z * wide, -p.x));
-        let turn = |n: Vec3| from_eye.transform_vector3(Vec3::new(-n.y, n.z, -n.x)).normalize_or_zero();
-        for bound in crate::viewmodel::bind(&models, pose) {
-            let vertices: Vec<ModelVertex> = (0..bound.positions.len()).map(|v| ModelVertex { position: place(bound.positions[v]).to_array(), normal: turn(bound.normals[v]).to_array(), uv: bound.part.uvs[v] }).collect();
-            let part = bound.part;
-            let (layout, sampler) = (&self.model_layout, &self.repeated);
-            let (vertex, ..) = self.held_parts.entry(bound.key).or_insert_with(|| {
-                let vertex = device.create_buffer(&wgpu::BufferDescriptor { label: Some("view model"), size: std::mem::size_of_val(vertices.as_slice()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-                let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view model"), contents: bytemuck::cast_slice(&part.indices), usage: wgpu::BufferUsages::INDEX });
-                let size = (part.width, part.height);
-                let texture = mipmapped(device, queue, "view model", &part.rgba, size, &mips_below(&part.rgba, size, true)).create_view(&Default::default());
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("view model"),
-                    layout,
-                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
-                });
-                (vertex, index, part.indices.len() as u32, group)
-            });
-            queue.write_buffer(vertex, 0, bytemuck::cast_slice(&vertices));
-            self.held_drawn.push(bound.key);
+        let posed = crate::viewmodel::pose_matrices(&models, pose);
+        if posed.is_empty() {
+            return;
         }
+        let mut all_joints: Vec<[[f32; 4]; 4]> = Vec::new();
+        let mut bases: Vec<u32> = Vec::with_capacity(posed.len());
+        let layout = &self.shared.model_layout;
+        let sampler = &self.shared.repeated;
+        for model in posed {
+            let base = all_joints.len() as u32;
+            let inst = bases.len() as u32;
+            bases.push(base);
+            all_joints.extend(model.joints.iter().map(Mat4::to_cols_array_2d));
+            for (p, part) in model.parts.iter().enumerate() {
+                let key = (model.model_key, p as u32);
+                self.held_parts.entry(key).or_insert_with(|| {
+                    let vertices: Vec<SkinnedVertex> = (0..part.positions.len())
+                        .map(|v| SkinnedVertex {
+                            position: part.positions[v],
+                            normal: part.normals[v],
+                            uv: part.uvs[v],
+                            bones: part.bones[v].map(u32::from),
+                            weights: part.weights[v],
+                        })
+                        .collect();
+                    let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view model"), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX });
+                    let index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view model"), contents: bytemuck::cast_slice(&part.indices), usage: wgpu::BufferUsages::INDEX });
+                    let size = (part.width, part.height);
+                    let texture = mipmapped(device, queue, "view model", &part.rgba, size, &mips_below(&part.rgba, size, true)).create_view(&Default::default());
+                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("view model"),
+                        layout,
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
+                    });
+                    (vertex, index, part.indices.len() as u32, group)
+                });
+                self.held_drawn.push((key, inst));
+            }
+        }
+        let params = VmParams { from_eye: from_eye.to_cols_array_2d(), wide: [wide, 0.0, 0.0, 0.0] };
+        queue.write_buffer(&self.vm_params, 0, bytemuck::bytes_of(&params));
+        let joint_bytes: &[u8] = bytemuck::cast_slice(&all_joints);
+        if joint_bytes.len() as u64 > self.vm_joints.size() {
+            self.vm_joints = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("view model joints"),
+                size: (joint_bytes.len() as u64).next_power_of_two(),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vm_group = Self::bind_vm(device, &self.shared.vm_layout, &self.vm_params, &self.vm_joints);
+        }
+        if !joint_bytes.is_empty() {
+            queue.write_buffer(&self.vm_joints, 0, joint_bytes);
+        }
+        self.held_bases = upload(device, queue, self.held_bases.take(), "view model bases", &bases);
     }
 
     /// The frame's values for the throw's shaders, the fire's flipbooks being `kind`'s.
@@ -861,9 +1009,9 @@ impl ThrowLayer {
         let view_h = Mat4::from_scale(Vec3::splat(1.0 / INCH)) * view.view() * s2s;
         let projection_h = view.projection(aspect) * Mat4::from_scale(Vec3::splat(INCH));
         let eye = to_source_dir(view.eye) / INCH;
-        let books = self.books.as_ref().map(|b| b.layout.clone());
+        let books = self.books.as_ref().map(|b| b.layout.as_slice());
         let grid = |k: usize| -> (f32, f32) {
-            let (Some(layout), Some(kind)) = (&books, kind) else { return (1.0, 1.0) };
+            let (Some(layout), Some(kind)) = (books, kind) else { return (1.0, 1.0) };
             let name = fire::books(kind)[k];
             layout.iter().find(|(n, _, _)| n == name).map_or((1.0, 1.0), |(_, g, _)| (g.0 as f32, g.1 as f32))
         };
@@ -886,7 +1034,7 @@ impl ThrowLayer {
     pub fn set_moment(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, moment: &[(&Stage, f64)], view: &View, size: (u32, u32)) {
         queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&self.uniform(0.0, view, size, Some(FireKind::Molotov))));
         let mut moving = Meshes::default();
-        let mut outlines = Meshes::default();
+        let mut flashes: Vec<FlashInstance> = Vec::new();
         self.hold(device, queue, view);
         let mut instances: Vec<(usize, ModelInstance)> = Vec::new();
         let mut glows = Vec::new();
@@ -908,7 +1056,8 @@ impl ThrowLayer {
                 if on > 0.0 {
                     if burst.flash {
                         let growth = (t as f32 / 0.04).clamp(0.0, 1.0);
-                        moving.flash_star(&mut outlines, v3(burst.at), 65.0 * growth * on.sqrt());
+                        let radius = 65.0 * growth * on.sqrt();
+                        flashes.push(FlashInstance { centre_radius: [burst.at.x as f32, burst.at.y as f32, burst.at.z as f32, radius] });
                     } else {
                         glows.push(GlowInstance { centre: [burst.at.x as f32, burst.at.y as f32, burst.at.z as f32, 190.0], color: [30.0, 12.0, 3.5, on.powi(3)] });
                     }
@@ -923,8 +1072,11 @@ impl ThrowLayer {
                 patches.extend(f.patches_at(t).into_iter().map(|p| PatchInstance { pos: [p.pos[0] as f32, p.pos[1] as f32, p.pos[2] as f32, 0.0], normal: [p.normal[0] as f32, p.normal[1] as f32, p.normal[2] as f32, 0.0], data: [p.radius as f32, p.glow as f32, p.scorch as f32, p.seed as f32] }));
             }
         }
+        if !flashes.is_empty() && self.flash_meshes.is_none() {
+            self.flash_meshes = Some(build_flash_meshes(device));
+        }
+        self.flashes = upload(device, queue, self.flashes.take(), "flash instances", &flashes);
         self.moving = upload(device, queue, self.moving.take(), "grenades", &moving.vertices);
-        self.outlines = upload(device, queue, self.outlines.take(), "flash outlines", &outlines.vertices);
         instances.sort_by_key(|(k, _)| *k);
         self.model_ranges = Vec::new();
         for (i, (k, _)) in instances.iter().enumerate() {
@@ -956,13 +1108,13 @@ impl ThrowLayer {
         if let Some(arcs) = &self.arcs
             && !arcs.opaque.is_empty()
         {
-            pass.set_pipeline(&self.mesh_opaque);
+            pass.set_pipeline(&self.shared.mesh_opaque);
             pass.set_vertex_buffer(0, arcs.meshes.slice(..));
             pass.draw(arcs.opaque.clone(), 0..1);
         }
         // the grenades in flight: the game's models, and stand-ins where there are none
         if let Some((instances, _)) = self.model_instances.as_ref() {
-            pass.set_pipeline(&self.model);
+            pass.set_pipeline(&self.shared.model);
             pass.set_vertex_buffer(1, instances.slice(..));
             for (k, range) in &self.model_ranges {
                 for (vertex, index, count, group) in &self.models[*k].1 {
@@ -973,43 +1125,52 @@ impl ThrowLayer {
                 }
             }
         }
-        // what the player whose eye this is holds
-        if !self.held_drawn.is_empty() {
-            pass.set_pipeline(&self.view_model);
-            pass.set_vertex_buffer(1, self.held_instance.slice(..));
-            for (vertex, index, count, group) in self.held_drawn.iter().filter_map(|key| self.held_parts.get(key)) {
-                pass.set_bind_group(1, group, &[]);
-                pass.set_vertex_buffer(0, vertex.slice(..));
-                pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..*count, 0, 0..1);
+        // what the player whose eye this is holds (GPU-skinned)
+        if !self.held_drawn.is_empty()
+            && let Some((bases, _)) = self.held_bases.as_ref()
+        {
+            pass.set_pipeline(&self.shared.view_model);
+            pass.set_bind_group(2, &self.vm_group, &[]);
+            pass.set_vertex_buffer(1, bases.slice(..));
+            for &(key, inst) in &self.held_drawn {
+                if let Some((vertex, index, count, group)) = self.held_parts.get(&key) {
+                    pass.set_bind_group(1, group, &[]);
+                    pass.set_vertex_buffer(0, vertex.slice(..));
+                    pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*count, 0, inst..inst + 1);
+                }
             }
         }
-        if let Some((buffer, count)) = self.outlines.as_ref().filter(|(_, n)| *n > 0) {
-            pass.set_pipeline(&self.mesh_outline);
-            pass.set_vertex_buffer(0, buffer.slice(..));
-            pass.draw(0..*count, 0..1);
+        if let (Some(meshes), Some((instances, count))) = (&self.flash_meshes, self.flashes.as_ref().filter(|(_, n)| *n > 0)) {
+            pass.set_vertex_buffer(1, instances.slice(..));
+            pass.set_pipeline(&self.shared.flash_outline);
+            pass.set_vertex_buffer(0, meshes.outline.slice(..));
+            pass.draw(0..meshes.count, 0..*count);
+            pass.set_pipeline(&self.shared.flash_opaque);
+            pass.set_vertex_buffer(0, meshes.star.slice(..));
+            pass.draw(0..meshes.count, 0..*count);
         }
         if let Some((buffer, count)) = self.moving.as_ref().filter(|(_, n)| *n > 0) {
-            pass.set_pipeline(&self.mesh_opaque);
+            pass.set_pipeline(&self.shared.mesh_opaque);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..*count, 0..1);
         }
         if let Some(arcs) = &self.arcs
             && !arcs.tube.is_empty()
         {
-            pass.set_pipeline(&self.mesh_tube);
+            pass.set_pipeline(&self.shared.mesh_tube);
             pass.set_vertex_buffer(0, arcs.meshes.slice(..));
             pass.draw(arcs.tube.clone(), 0..1);
         }
         if let Some((buffer, count)) = self.glows.as_ref().filter(|(_, n)| *n > 0) {
-            pass.set_pipeline(&self.glow);
+            pass.set_pipeline(&self.shared.glow);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..*count);
         }
         if let Some(arcs) = &self.arcs
             && !arcs.overlay.is_empty()
         {
-            pass.set_pipeline(&self.mesh_overlay);
+            pass.set_pipeline(&self.shared.mesh_overlay);
             pass.set_vertex_buffer(0, arcs.meshes.slice(..));
             pass.draw(arcs.overlay.clone(), 0..1);
         }
@@ -1025,19 +1186,19 @@ impl ThrowLayer {
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_bind_group(1, &targets.depth, &[]);
         if let Some((buffer, count)) = self.patches.as_ref().filter(|(_, n)| *n > 0) {
-            pass.set_pipeline(&self.patch);
+            pass.set_pipeline(&self.shared.patch);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..*count);
         }
         if let Some((buffer, count)) = self.sprites.as_ref().filter(|(_, n)| *n > 0) {
-            pass.set_pipeline(&self.sprite);
+            pass.set_pipeline(&self.shared.sprite);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..*count);
         }
         // the incendiaries, with their own flipbooks
         if let (Some((buffer, count)), Some((_, group))) = (self.second_sprites.as_ref().filter(|(_, n)| *n > 0), &self.second) {
             pass.set_bind_group(0, group, &[]);
-            pass.set_pipeline(&self.sprite);
+            pass.set_pipeline(&self.shared.sprite);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..*count);
         }

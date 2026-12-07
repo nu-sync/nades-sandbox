@@ -69,6 +69,23 @@ fn mesh_vertex(in: MeshIn) -> MeshOut {
     return MeshOut(frame.view_proj * vec4<f32>(in.position, 1.0), in.color, in.normal, in.params, -view.z);
 }
 
+// Instanced unit-radius flash marker & outline: eliminates rebuilding 69,120 vertices on the CPU every frame.
+struct FlashIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) params: vec2<f32>,
+    // xyz centre (Hammer units), w radius
+    @location(4) instance: vec4<f32>,
+}
+
+@vertex
+fn flash_vertex(in: FlashIn) -> MeshOut {
+    let world = in.position * in.instance.w + in.instance.xyz;
+    let view = frame.view * vec4<f32>(world, 1.0);
+    return MeshOut(frame.view_proj * vec4<f32>(world, 1.0), in.color, in.normal, in.params, -view.z);
+}
+
 @fragment
 fn mesh(in: MeshOut) -> @location(0) vec4<f32> {
     var rgb = in.color.rgb;
@@ -113,15 +130,43 @@ fn model_vertex(in: ModelIn) -> ModelOut {
     return ModelOut(frame.view_proj * world, (m * vec4<f32>(in.normal, 0.0)).xyz, in.uv, world.xyz);
 }
 
-// what the player holds, from their eye: the same model, kept in the nearer half of the depth range (reversed, 1 the
-// nearest), so that no wall the player stands against cuts through the hands
+// what the player holds, from their eye: GPU-skinned directly from static bind-pose vertices and per-frame joint
+// matrices (<= 8 KiB/frame instead of re-skinning and uploading 20k-100k vertices on CPU), kept in the nearer half of
+// the reversed depth range [0.5, 1.0] so walls never clip the hands.
+struct VmParams {
+    from_eye: mat4x4<f32>,
+    wide: vec4<f32>,
+}
+
+@group(2) @binding(0) var<uniform> vm_params: VmParams;
+@group(2) @binding(1) var<storage, read> vm_joints: array<mat4x4<f32>>;
+
+struct SkinnedIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) bones: vec4<u32>,
+    @location(4) weights: vec4<f32>,
+    @location(5) joint_base: u32,
+}
+
 @vertex
-fn viewmodel_vertex(in: ModelIn) -> ModelOut {
-    let m = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
-    let world = m * vec4<f32>(in.position, 1.0);
+fn viewmodel_vertex(in: SkinnedIn) -> ModelOut {
+    let base = in.joint_base;
+    let j = vm_joints[base + in.bones.x] * in.weights.x
+        + vm_joints[base + in.bones.y] * in.weights.y
+        + vm_joints[base + in.bones.z] * in.weights.z
+        + vm_joints[base + in.bones.w] * in.weights.w;
+    let p = (j * vec4<f32>(in.position, 1.0)).xyz;
+    let n_raw = (j * vec4<f32>(in.normal, 0.0)).xyz;
+    let n = select(vec3<f32>(0.0), normalize(n_raw), dot(n_raw, n_raw) > 1e-12);
+    let wide = vm_params.wide.x;
+    let world = vm_params.from_eye * vec4<f32>(-p.y * wide, p.z * wide, -p.x, 1.0);
+    let wn_raw = (vm_params.from_eye * vec4<f32>(-n.y, n.z, -n.x, 0.0)).xyz;
+    let wn = select(vec3<f32>(0.0), normalize(wn_raw), dot(wn_raw, wn_raw) > 1e-12);
     var clip = frame.view_proj * world;
     clip.z = 0.5 * clip.z + 0.5 * clip.w;
-    return ModelOut(clip, (m * vec4<f32>(in.normal, 0.0)).xyz, in.uv, world.xyz);
+    return ModelOut(clip, wn, in.uv, world.xyz);
 }
 
 @fragment

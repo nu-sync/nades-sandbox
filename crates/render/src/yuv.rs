@@ -1,8 +1,8 @@
 //! A presented frame as NV12 for a video encoder, converted on the GPU (`yuv.wgsl`): the luma plane, then the chroma
-//! rows with U and V interleaved, in one R8 target of `width` × `height * 3 / 2` bytes. The arithmetic is swscale's
-//! own for packed RGBA to yuv420p (BT.601, limited range, its integer coefficients and its vertical chroma filter),
-//! so the bytes are the ones FFmpeg made of the same frame (S51): 3 bytes for every 8 the encoder was sent before,
-//! and no conversion left for it to do.
+//! rows with U and V interleaved, written by a shared-memory compute shader directly into a 4-byte-aligned storage
+//! buffer of `stride * (height * 3 / 2)` bytes (zero row padding at 1080p, 720p and 4K, eliminating per-frame CPU
+//! unpadding copies). The arithmetic is swscale's own for packed RGBA to yuv420p (BT.601, limited range, its integer
+//! coefficients and its vertical chroma filter), so the bytes are the ones FFmpeg made of the same frame (S51).
 
 use bytemuck::{Pod, Zeroable};
 
@@ -16,8 +16,9 @@ pub const PAINTS: usize = 8;
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Params {
     size: [u32; 2],
+    stride_u32: u32,
     paints: u32,
-    pad: u32,
+    paint_bounds: [i32; 4],
     rects: [[i32; 4]; PAINTS],
     colors: [[i32; 4]; PAINTS],
 }
@@ -25,9 +26,9 @@ struct Params {
 /// The converter for one frame size and one source texture.
 pub struct Nv12 {
     pub size: (u32, u32),
-    target: wgpu::Texture,
-    view: wgpu::TextureView,
-    pipeline: wgpu::RenderPipeline,
+    stride: u32,
+    output: wgpu::Buffer,
+    pipeline: wgpu::ComputePipeline,
     /// The frame as it is, and with the overlay painted over it.
     groups: [wgpu::BindGroup; 2],
 }
@@ -39,55 +40,62 @@ impl Nv12 {
         let size = (source.width(), source.height());
         assert!(size.0.is_multiple_of(2) && size.1.is_multiple_of(2), "NV12 needs even dimensions");
         assert!(overlay.len() <= PAINTS, "an overlay holds at most {PAINTS} rectangles");
+        let stride = size.0.next_multiple_of(4);
+        let rows = size.1 * 3 / 2;
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nv12"),
+            size: u64::from(stride) * u64::from(rows),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("yuv"), source: wgpu::ShaderSource::Wgsl(include_str!("yuv.wgsl").into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("yuv"),
             entries: &[
-                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("yuv"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let format = wgpu::TextureFormat::R8Uint;
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("yuv"),
             layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("fullscreen"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("nv12"), compilation_options: Default::default(), targets: &[Some(format.into())] }),
-            multiview_mask: None,
+            module: &shader,
+            entry_point: Some("nv12"),
+            compilation_options: Default::default(),
             cache: None,
         });
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nv12"),
-            size: wgpu::Extent3d { width: size.0, height: size.1 * 3 / 2, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = target.create_view(&Default::default());
         // the bytes as stored: the sRGB encoding is the frame's, not undone on the way in
         let stored = source.create_view(&wgpu::TextureViewDescriptor { format: Some(wgpu::TextureFormat::Rgba8Unorm), ..Default::default() });
         let group = |paints: &[Paint]| {
             use wgpu::util::DeviceExt as _;
-            let mut params = Params { size: [size.0, size.1], paints: paints.len() as u32, pad: 0, rects: [[0; 4]; PAINTS], colors: [[0; 4]; PAINTS] };
+            let mut paint_bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+            let mut params = Params { size: [size.0, size.1], stride_u32: stride / 4, paints: paints.len() as u32, paint_bounds: [0; 4], rects: [[0; 4]; PAINTS], colors: [[0; 4]; PAINTS] };
             for (k, (rect, color)) in paints.iter().enumerate() {
                 params.rects[k] = *rect;
                 params.colors[k] = [i32::from(color[0]), i32::from(color[1]), i32::from(color[2]), 0];
+                paint_bounds[0] = paint_bounds[0].min(rect[0]);
+                paint_bounds[1] = paint_bounds[1].min(rect[1]);
+                paint_bounds[2] = paint_bounds[2].max(rect[2]);
+                paint_bounds[3] = paint_bounds[3].max(rect[3]);
+            }
+            if !paints.is_empty() {
+                params.paint_bounds = paint_bounds;
             }
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("yuv"), contents: bytemuck::bytes_of(&params), usage: wgpu::BufferUsages::UNIFORM });
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("yuv"),
                 layout: &layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&stored) }],
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&stored) },
+                    wgpu::BindGroupEntry { binding: 2, resource: output.as_entire_binding() },
+                ],
             })
         };
-        Self { size, target, view, pipeline, groups: [group(&[]), group(overlay)] }
+        let groups = [group(&[]), group(overlay)];
+        Self { size, stride, output, pipeline, groups }
     }
 
     /// What a source texture needs besides being drawn into: to be bound, and viewed as its stored bytes.
@@ -99,30 +107,22 @@ impl Nv12 {
         self.size.0 as usize * self.size.1 as usize * 3 / 2
     }
 
-    /// A readback row's bytes (rows are padded to the copy's alignment) and how many rows there are.
+    /// A readback row's bytes (4-byte aligned, so zero padding for all widths divisible by 4) and how many rows there are.
     pub fn rows(&self) -> (u32, u32) {
-        (self.size.0.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT), self.size.1 * 3 / 2)
+        (self.stride, self.size.1 * 3 / 2)
     }
 
-    /// The conversion's pass, after the source's own, and the copy of its result into `readback`
+    /// The conversion's compute pass, after the source's own, and the buffer copy into `readback`
     /// (of [`Nv12::rows`]' size); `overlay` paints the rectangles given at creation over the frame first.
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, readback: &wgpu::Buffer, overlay: bool) {
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nv12"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-                ..Default::default()
-            });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nv12"), timestamp_writes: None });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.groups[usize::from(overlay)], &[]);
-            pass.draw(0..3, 0..1);
+            pass.dispatch_workgroups(self.size.0.div_ceil(32), (self.size.1 / 2).div_ceil(8), 1);
         }
         let (row, rows) = self.rows();
-        encoder.copy_texture_to_buffer(
-            self.target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo { buffer: readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(rows) } },
-            wgpu::Extent3d { width: self.size.0, height: rows, depth_or_array_layers: 1 },
-        );
+        encoder.copy_buffer_to_buffer(&self.output, 0, readback, 0, u64::from(row) * u64::from(rows));
     }
 }
 

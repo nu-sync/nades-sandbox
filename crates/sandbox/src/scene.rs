@@ -46,18 +46,18 @@ impl Tool {
 
 /// What decides the arcs drawn: the scene's revision, the selected throw, how many are simulated, whether arcs show,
 /// the aimed throw.
-pub type ArcsKey = (u64, Option<usize>, usize, bool, Option<String>);
+pub type ArcsKey = (u64, Option<usize>, usize, bool, Option<[u64; 2]>);
 
 /// A simulation answered: the map, the throw's key, what it built.
-type Reply = (String, String, Arc<Built>);
+type Reply = (String, [u64; 2], Arc<Built>);
 
 pub struct SceneState {
     pub scene: Scene,
     /// Each other map's scene, kept while this one is shown.
     pub others: HashMap<String, Scene>,
     /// What each throw built, by map and key ([`sim::key`]).
-    built: HashMap<(String, String), Arc<Built>>,
-    asked: HashSet<(String, String)>,
+    built: HashMap<(String, [u64; 2]), Arc<Built>>,
+    asked: HashSet<(String, [u64; 2])>,
     send: Sender<Reply>,
     replies: Receiver<Reply>,
     pub selected: Option<usize>,
@@ -130,7 +130,7 @@ impl SceneState {
         }
     }
 
-    fn key(&self, t: &SceneThrow) -> (String, String) {
+    fn key(&self, t: &SceneThrow) -> (String, [u64; 2]) {
         (self.scene.map.clone(), sim::key(t))
     }
 
@@ -151,14 +151,17 @@ impl SceneState {
 
     /// Simulates the throws not simulated yet, each on the pool, once the collider is built; `wake` when each is done.
     pub fn simulate(&mut self, collider: &SharedCollider, toward_sun: DVec3, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if !collider.built() {
+            return;
+        }
+        let c = collider.get();
         for t in &self.scene.throws {
             let key = self.key(t);
             if self.built.contains_key(&key) || !self.asked.insert(key.clone()) {
                 continue;
             }
-            let (t, collider, send, wake) = (t.clone(), collider.clone(), self.send.clone(), wake.clone());
+            let (t, c, send, wake) = (t.clone(), c.clone(), self.send.clone(), wake.clone());
             rayon::spawn(move || {
-                let c = collider.wait_for(std::time::Duration::from_secs(30));
                 let built = Arc::new(sim::simulate(&t, c.as_deref(), toward_sun));
                 eprintln!("simulated: {:?} from {:?} in {:.1} ms, off at {:.2} s at {:?}", t.grenade, t.feet, built.ms, built.path.detonation.t, built.path.detonation.pos.to_array());
                 let _ = send.send((key.0, key.1, built));
@@ -173,7 +176,7 @@ impl SceneState {
     pub fn receive(&mut self) -> bool {
         let mut any = false;
         while let Ok((map, key, built)) = self.replies.try_recv() {
-            self.asked.remove(&(map.clone(), key.clone()));
+            self.asked.remove(&(map.clone(), key));
             self.built.insert((map, key), built);
             any = true;
         }

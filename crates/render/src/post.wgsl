@@ -1,8 +1,7 @@
 // After the scene: the exposure the game adapts to, its bloom, and the present pass with the map's tone curve and colour
 // lookup table (crates/render/src/post.rs). Ported from show-me-the-nades' web view (render/composite.ts, bloom.ts),
-// itself Source 2 Viewer's post_processing.frag and BloomRenderer. The exposure's two passes and the present pass are
-// full-screen triangles; the bloom's fifteen steps are dispatches of one compute pass, each writing `output` (a render
-// pass each cost 40 µs whatever its size, S53). One layout serves each kind, the parameters at a dynamic offset.
+// itself Source 2 Viewer's post_processing.frag and BloomRenderer. Both exposure reduction and bloom run inside one
+// compute pass (a render pass each cost 40 µs whatever its size, S53); present stays a full-screen triangle.
 
 struct Params {
     // the input's texel size, and a blur's step
@@ -29,7 +28,7 @@ struct Params {
 @group(0) @binding(3) var exposure: texture_2d<f32>;
 @group(0) @binding(4) var linear_clamp: sampler;
 @group(0) @binding(5) var lut: texture_3d<f32>;
-// a bloom step's target (the compute layout has it in place of the lookup table)
+// a compute step's target (the compute layout has it in place of the lookup table)
 @group(0) @binding(6) var output: texture_storage_2d<rgba16float, write>;
 
 struct Out {
@@ -50,7 +49,7 @@ fn adapted() -> f32 {
     return textureLoad(exposure, vec2<i32>(0, 0), 0).r;
 }
 
-// --- exposure ---
+// --- exposure (compute) ---
 
 fn log_luma(uv: vec2<f32>) -> f32 {
     let l = dot(textureSampleLevel(input, linear_clamp, uv, 0.0).rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -58,30 +57,43 @@ fn log_luma(uv: vec2<f32>) -> f32 {
 }
 
 // the frame's log2 luminance at 64×36, as the game's exposure histogram reads it
-@fragment
-fn luminance(in: Out) -> @location(0) vec4<f32> {
+@compute @workgroup_size(8, 8)
+fn luminance(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= 64u || id.y >= 36u {
+        return;
+    }
+    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(64.0, 36.0);
     let d = 0.25 / vec2<f32>(64.0, 36.0);
-    let l = 0.25 * (log_luma(in.uv + vec2<f32>(-d.x, -d.y)) + log_luma(in.uv + vec2<f32>(d.x, -d.y)) + log_luma(in.uv + vec2<f32>(-d.x, d.y)) + log_luma(in.uv + vec2<f32>(d.x, d.y)));
-    return vec4<f32>(l, 0.0, 0.0, 1.0);
+    let l = 0.25 * (log_luma(uv + vec2<f32>(-d.x, -d.y)) + log_luma(uv + vec2<f32>(d.x, -d.y)) + log_luma(uv + vec2<f32>(-d.x, d.y)) + log_luma(uv + vec2<f32>(d.x, d.y)));
+    textureStore(output, id.xy, vec4<f32>(l, 0.0, 0.0, 1.0));
 }
 
-// the exposure the frame adapts to, one texel: the scene value the map's curve shows as middle grey over the log-average
-// luminance, clamped to the bounds (minimum then maximum, as the game does); a map that does not adapt gets its fixed one
-@fragment
-fn reduce(in: Out) -> @location(0) vec4<f32> {
-    var total = 0.0;
+var<workgroup> reduce_sums: array<f32, 256>;
+
+// parallel workgroup reduction of the 64×36 luminance grid (256 threads × 9 texels each)
+@compute @workgroup_size(16, 16)
+fn reduce(@builtin(local_invocation_index) idx: u32) {
+    var partial = 0.0;
     if params.b.x > 0.0 {
-        for (var y = 0; y < 36; y++) {
-            var row = 0.0;
-            for (var x = 0; x < 64; x++) {
-                row += textureLoad(input, vec2<i32>(x, y), 0).r;
-            }
-            total += row;
+        for (var i = idx; i < 2304u; i += 256u) {
+            let x = i32(i & 63u);
+            let y = i32(i >> 6u);
+            partial += textureLoad(input, vec2<i32>(x, y), 0).r;
         }
     }
-    let average = exp2(total / 2304.0);
-    let target_exposure = select(1.0, params.b.x / max(average, 0.0001), params.b.x > 0.0);
-    return vec4<f32>(max(min(target_exposure, params.b.z), params.b.y), 0.0, 0.0, 1.0);
+    reduce_sums[idx] = partial;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride >>= 1u) {
+        if idx < stride {
+            reduce_sums[idx] += reduce_sums[idx + stride];
+        }
+        workgroupBarrier();
+    }
+    if idx == 0u {
+        let average = exp2(reduce_sums[0] / 2304.0);
+        let target_exposure = select(1.0, params.b.x / max(average, 0.0001), params.b.x > 0.0);
+        textureStore(output, vec2<u32>(0u, 0u), vec4<f32>(max(min(target_exposure, params.b.z), params.b.y), 0.0, 0.0, 1.0));
+    }
 }
 
 // --- bloom ---

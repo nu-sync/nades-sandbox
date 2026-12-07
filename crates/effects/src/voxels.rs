@@ -85,13 +85,13 @@ pub fn surface(origin: DVec3, collider: &Collider, samples: usize, pad: f64) -> 
     /// A worker's buffers, kept from row to row.
     #[derive(Default)]
     struct Scratch {
-        /// The row's lines' starts.
+        /// The row's lines' starts along `a1`, and full start coordinates.
         from: Vec<DVec3>,
-        /// The row's (line, triangle) pairs whose line passes through the triangle.
-        pairs: Vec<(u32, u32)>,
+        /// The row's (line, distance from start, triangle) tuples whose line hits ahead of its start.
+        pairs: Vec<(u32, f64, u32)>,
         /// Where each line's triangles end in `through`, once they are sorted into it.
         end: Vec<u32>,
-        through: Vec<u32>,
+        through: Vec<(f64, u32)>,
         /// A line's triangles ahead of its start: their distance from it, and the triangle.
         ahead: Vec<(f64, u32)>,
     }
@@ -110,6 +110,8 @@ pub fn surface(origin: DVec3, collider: &Collider, samples: usize, pad: f64) -> 
         let mut start = [0.0; 3];
         start[a2] = at(v);
         start[axis] = -pad - 1.0;
+        let y_line = origin[a2] + start[a2];
+        let z_line = origin[axis] + start[axis];
         from.clear();
         from.extend((0..lines).map(|u| {
             let mut start = start;
@@ -117,12 +119,43 @@ pub fn surface(origin: DVec3, collider: &Collider, samples: usize, pad: f64) -> 
             origin + DVec3::from_array(start)
         }));
         pairs.clear();
+        // Specialized axis-aligned 2D watertight edge test: for dir = +e_axis, (kx, ky, kz) == (a1, a2, axis)
+        // and (sx, sy, sz) == (0, 0, 1). y-offsets are constant across the row, eliminating 3 f64 divisions per (u, i)
+        // and fusing the initial crossing + distance test into a single pass.
         for &i in row {
+            let t = &near[i as usize];
             let (u0, u1) = spans[i as usize][a1];
+            let ay = f64::from(t[0][a2]) - y_line;
+            let by = f64::from(t[1][a2]) - y_line;
+            let cy = f64::from(t[2][a2]) - y_line;
+            let az = f64::from(t[0][axis]) - z_line;
+            let bz = f64::from(t[1][axis]) - z_line;
+            let cz = f64::from(t[2][axis]) - z_line;
+            let (t0x, t1x, t2x) = (f64::from(t[0][a1]), f64::from(t[1][a1]), f64::from(t[2][a1]));
             for (u, &line) in (u0 as u32..).zip(&from[u0 as usize..=u1 as usize]) {
-                if collider::crosses(line, dir, &near[i as usize]) {
-                    pairs.push((u, i));
+                let x_line = line[a1];
+                let ax = t0x - x_line;
+                let bx = t1x - x_line;
+                let cx = t2x - x_line;
+                let ue = cx * by - cy * bx;
+                let ve = ax * cy - ay * cx;
+                let we = bx * ay - by * ax;
+                if (ue < 0.0 || ve < 0.0 || we < 0.0) && (ue > 0.0 || ve > 0.0 || we > 0.0) {
+                    continue;
                 }
+                let det = ue + ve + we;
+                if det == 0.0 {
+                    continue;
+                }
+                let scaled = ue * az + ve * bz + we * cz;
+                if if det > 0.0 { scaled < 0.0 } else { scaled > 0.0 } {
+                    continue;
+                }
+                // bit-exact distance as collider::intersect computes it along +e_axis
+                let hit = scaled / det;
+                let pz = hit + z_line;
+                let d = (z_line - pz).abs();
+                pairs.push((u, d, i));
             }
         }
         if pairs.is_empty() {
@@ -131,15 +164,15 @@ pub fn surface(origin: DVec3, collider: &Collider, samples: usize, pad: f64) -> 
         // counted into lines: end[u] counts the pairs before line u, then, once filled, those up to its end
         end.clear();
         end.resize(lines + 1, 0);
-        for &(u, _) in pairs.iter() {
+        for &(u, _, _) in pairs.iter() {
             end[u as usize + 1] += 1;
         }
         for u in 1..end.len() {
             end[u] += end[u - 1];
         }
-        through.resize(pairs.len(), 0);
-        for &(u, i) in pairs.iter() {
-            through[end[u as usize] as usize] = i;
+        through.resize(pairs.len(), (0.0, 0));
+        for &(u, d, i) in pairs.iter() {
+            through[end[u as usize] as usize] = (d, i);
             end[u as usize] += 1;
         }
         let mut begin = 0;
@@ -148,9 +181,8 @@ pub fn surface(origin: DVec3, collider: &Collider, samples: usize, pad: f64) -> 
             if stop == begin {
                 continue;
             }
-            // a triangle behind the line's start is behind every restart too
             ahead.clear();
-            ahead.extend(through[begin..stop].iter().filter_map(|&i| collider::intersect(line, dir, &near[i as usize]).map(|d| (d, i))));
+            ahead.extend_from_slice(&through[begin..stop]);
             begin = stop;
             ahead.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut first = 0;
@@ -177,15 +209,26 @@ pub fn surface(origin: DVec3, collider: &Collider, samples: usize, pad: f64) -> 
                 let Some(d) = best else { break };
                 let t = travelled + d + start[axis];
                 if t > -pad && t < span + pad {
-                    for i in range(t) {
-                        for j in range(at(u)) {
-                            for l in range(at(v)) {
-                                let mut idx = [0usize; 3];
-                                (idx[axis], idx[a1], idx[a2]) = (i, j, l);
-                                // many lines meet a voxel: stored once, so the cores do not fight over its cache line
-                                let voxel = &solid[cell(idx[0], idx[1], idx[2])];
-                                if voxel.load(Ordering::Relaxed) == 0 {
-                                    voxel.store(1, Ordering::Relaxed);
+                    if pad == 0.0 {
+                        let mut idx = [0usize; 3];
+                        idx[axis] = ((t / VOXEL).floor().max(0.0) as usize).min(GRID - 1);
+                        idx[a1] = u / samples;
+                        idx[a2] = v / samples;
+                        let voxel = &solid[cell(idx[0], idx[1], idx[2])];
+                        if voxel.load(Ordering::Relaxed) == 0 {
+                            voxel.store(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        for i in range(t) {
+                            for j in range(at(u)) {
+                                for l in range(at(v)) {
+                                    let mut idx = [0usize; 3];
+                                    (idx[axis], idx[a1], idx[a2]) = (i, j, l);
+                                    // many lines meet a voxel: stored once, so the cores do not fight over its cache line
+                                    let voxel = &solid[cell(idx[0], idx[1], idx[2])];
+                                    if voxel.load(Ordering::Relaxed) == 0 {
+                                        voxel.store(1, Ordering::Relaxed);
+                                    }
                                 }
                             }
                         }

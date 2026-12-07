@@ -107,7 +107,7 @@ impl Control {
                 let stdin = std::io::stdin();
                 for line in stdin.lock().lines() {
                     let Ok(line) = line else { break };
-                    if line.len() > 64 * 1024 {
+                    if line.len() > 16 * 1024 * 1024 {
                         break;
                     }
                     let Ok(request) = serde_json::from_str::<ControlRequest>(&line) else {

@@ -13,7 +13,7 @@ use anyhow::Result;
 use nades_pack::Pack;
 use nades_pack::scene::Scene;
 use nades_render::View;
-use nades_render::map::{FrameEffects, Map, Targets};
+use nades_render::map::{FrameEffects, Map, SharedPipelines, Targets};
 
 /// The packs opened in this process, kept mapped for as long as it runs: the GPU reads their own pages, and opening a
 /// map again (after it was let go) maps nothing new.
@@ -35,7 +35,7 @@ pub fn open_cached(path: &Path) -> Result<(&'static Pack, Scene)> {
 /// from the middle of its draws. The window draws meanwhile: the textures go up a little at a time
 /// ([`Map::new_paced`]), and the thread waits for the GPU without holding wgpu's device lock, which the window's
 /// present takes ([`nades_render::Submitted`]).
-pub fn load(device: &wgpu::Device, queue: &wgpu::Queue, path: PathBuf, camera: Option<crate::state::Camera>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Receiver<Result<Map>> {
+pub fn load(device: &wgpu::Device, queue: &wgpu::Queue, path: PathBuf, camera: Option<crate::state::Camera>, shared: Option<Arc<SharedPipelines>>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Receiver<Result<Map>> {
     let (device, queue) = (device.clone(), queue.clone());
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -43,7 +43,10 @@ pub fn load(device: &wgpu::Device, queue: &wgpu::Queue, path: PathBuf, camera: O
         .spawn(move || {
             background_priority();
             let loaded = open_cached(&path).map(|(pack, scene)| {
-                let map = Map::new_paced(&device, &queue, pack, &scene, crate::SURFACE_FORMAT, &|_| {});
+                let map = match shared {
+                    Some(sp) => Map::new_paced_shared(&device, &queue, pack, &scene, crate::SURFACE_FORMAT, sp, &|_| {}),
+                    None => Map::new_paced(&device, &queue, pack, &scene, crate::SURFACE_FORMAT, &|_| {}),
+                };
                 nades_render::wait_unlocked(&device, &queue);
                 let view = camera.map_or_else(|| middle(&scene), |(eye, pitch, yaw, fov)| View::from_cs(eye.map(|v| v as f32), pitch as f32, yaw as f32, fov as f32));
                 warm(&device, &queue, &map, &view);
@@ -188,11 +191,13 @@ pub struct Resident {
     pub opened: Vec<(String, f64, u64)>,
     /// The camera each map was last shown from (state.rs): what it is warmed from.
     pub cameras: std::collections::BTreeMap<String, crate::state::Camera>,
+    /// Shared shader modules, pipelines and static textures reused by every background map load.
+    pub shared: Option<Arc<SharedPipelines>>,
 }
 
 impl Resident {
     pub fn new(budget: u64) -> Self {
-        Self { budget, kept: Vec::new(), tick: 0, queue: VecDeque::new(), loading: None, opened: Vec::new(), cameras: Default::default() }
+        Self { budget, kept: Vec::new(), tick: 0, queue: VecDeque::new(), loading: None, opened: Vec::new(), cameras: Default::default(), shared: None }
     }
 
     /// What the kept maps hold on the GPU.
@@ -272,7 +277,7 @@ impl Resident {
             if self.held() + shown_bytes + expected_bytes(&path) > self.budget {
                 continue;
             }
-            self.loading = Some((name.clone(), load(&gpu.device, &gpu.queue, path, self.cameras.get(&name).copied(), wake), Instant::now()));
+            self.loading = Some((name.clone(), load(&gpu.device, &gpu.queue, path, self.cameras.get(&name).copied(), self.shared.clone(), wake), Instant::now()));
             return;
         }
     }

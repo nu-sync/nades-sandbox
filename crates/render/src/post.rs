@@ -3,6 +3,7 @@
 //! pack's [`Post`] as show-me-the-nades' web view sets them (render/composite.ts `setLook`, `setExposure`, `bloomOf`).
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use nades_pack::scene::{BloomMode, Post, Tonemap};
@@ -122,55 +123,25 @@ fn texture(device: &wgpu::Device, label: &str, (width, height): (u32, u32), form
     })
 }
 
-/// The post-processing pipelines and the map's settings; [`Targets`] holds what depends on the frame's size.
-pub struct Effects {
+/// Post-processing pipelines, layouts, sampler and placeholder texture shared across resident maps for one output format.
+pub struct SharedPost {
+    output: wgpu::TextureFormat,
     layout: wgpu::BindGroupLayout,
-    /// The bloom steps' layout: the render passes' without the lookup table, with the step's target.
+    /// The compute steps' layout (exposure + bloom): the render pass's without the lookup table, with the step's target.
     bloom_layout: wgpu::BindGroupLayout,
-    luminance: wgpu::RenderPipeline,
-    reduce: wgpu::RenderPipeline,
+    luminance: wgpu::ComputePipeline,
+    reduce: wgpu::ComputePipeline,
     threshold: wgpu::ComputePipeline,
     blur: wgpu::ComputePipeline,
     copy: wgpu::ComputePipeline,
     combine: wgpu::ComputePipeline,
     present: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
-    lut: wgpu::TextureView,
     black: wgpu::TextureView,
-    pub look: Look,
-    lut_dim: u32,
 }
 
-/// A pass's inputs and where its parameters are.
-struct Step {
-    group: wgpu::BindGroup,
-    offset: u32,
-}
-
-/// A bloom step: its inputs, its target and its parameters, and the 8×8 groups that cover the target.
-struct Work {
-    step: Step,
-    groups: (u32, u32),
-}
-
-/// The targets and bind groups for one frame size.
-pub struct Targets {
-    pub size: (u32, u32),
-    pub hdr: wgpu::Texture,
-    pub hdr_view: wgpu::TextureView,
-    luminance: wgpu::TextureView,
-    exposure: wgpu::TextureView,
-    luminance_step: Step,
-    reduce_step: Step,
-    threshold_step: Option<Work>,
-    /// per level: copy from the one above (none for level 0), blur across, blur down
-    level_steps: Vec<(Option<Work>, Work, Work)>,
-    combine_steps: Vec<Work>,
-    present_step: Step,
-}
-
-impl Effects {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, post: &Post, output: wgpu::TextureFormat) -> Self {
+impl SharedPost {
+    pub fn new(device: &wgpu::Device, output: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post"), source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()) });
         let filterable = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false };
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
@@ -215,41 +186,91 @@ impl Effects {
                 cache: None,
             })
         };
-        let r16 = wgpu::TextureFormat::R16Float;
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("post"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let (lut, lut_dim) = match &post.lut {
-            Some(l) => (lut_texture(device, queue, l.dim, &l.rgba), l.dim),
-            None => (lut_texture(device, queue, 2, &[255; 32]), 2),
-        };
         let black = texture(device, "no bloom", (1, 1), HDR_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
         Self {
-            luminance: pipeline("luminance", r16),
-            reduce: pipeline("reduce", r16),
+            output,
+            layout,
+            bloom_layout,
+            luminance: bloom("luminance"),
+            reduce: bloom("reduce"),
             threshold: bloom("threshold"),
             blur: bloom("blur"),
             copy: bloom("copy"),
             combine: bloom("combine"),
             present: pipeline("present", output),
-            layout,
-            bloom_layout,
             sampler,
-            lut,
             black,
-            look: Look::of(post),
-            lut_dim,
         }
+    }
+
+    pub fn output(&self) -> wgpu::TextureFormat {
+        self.output
+    }
+}
+
+/// The post-processing pipelines and the map's settings; [`Targets`] holds what depends on the frame's size.
+pub struct Effects {
+    shared: Arc<SharedPost>,
+    lut: wgpu::TextureView,
+    pub look: Look,
+    lut_dim: u32,
+}
+
+/// A pass's inputs and where its parameters are.
+struct Step {
+    group: wgpu::BindGroup,
+    offset: u32,
+}
+
+/// A compute step: its inputs, its target and its parameters, and the dispatch grid.
+struct Work {
+    step: Step,
+    groups: (u32, u32),
+}
+
+/// The targets and bind groups for one frame size.
+/// Index 0 reads directly from `scene` (when no smoke composite ran); index 1 reads from `hdr_view`.
+pub struct Targets {
+    pub size: (u32, u32),
+    pub hdr: wgpu::Texture,
+    pub hdr_view: wgpu::TextureView,
+    luminance_step: Option<[Work; 2]>,
+    reduce_step: Option<Work>,
+    threshold_step: Option<[Work; 2]>,
+    /// per level: copy from the one above (none for level 0), blur across, blur down
+    level_steps: Vec<(Option<Work>, Work, Work)>,
+    combine_steps: Vec<Work>,
+    present_step: [Step; 2],
+}
+
+impl Effects {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, post: &Post, output: wgpu::TextureFormat) -> Self {
+        Self::with_shared(device, queue, post, Arc::new(SharedPost::new(device, output)))
+    }
+
+    pub fn with_shared(device: &wgpu::Device, queue: &wgpu::Queue, post: &Post, shared: Arc<SharedPost>) -> Self {
+        let (lut, lut_dim) = match &post.lut {
+            Some(l) => (lut_texture(device, queue, l.dim, &l.rgba), l.dim),
+            None => (lut_texture(device, queue, 2, &[255; 32]), 2),
+        };
+        Self { shared, lut, look: Look::of(post), lut_dim }
+    }
+
+    pub fn shared(&self) -> Arc<SharedPost> {
+        self.shared.clone()
     }
 
     fn step(&self, device: &wgpu::Device, params: &wgpu::Buffer, offset: u32, input: &wgpu::TextureView, lower: &wgpu::TextureView, exposure: &wgpu::TextureView) -> Step {
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.layout,
+            layout: &self.shared.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: params, offset: 0, size: NonZeroU64::new(std::mem::size_of::<Params>() as u64) }) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(lower) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(exposure) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shared.sampler) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.lut) },
             ],
         });
@@ -261,37 +282,53 @@ impl Effects {
     fn work(&self, device: &wgpu::Device, params: &wgpu::Buffer, offset: u32, input: &wgpu::TextureView, lower: &wgpu::TextureView, exposure: &wgpu::TextureView, (output, size): &(wgpu::TextureView, (u32, u32))) -> Work {
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.bloom_layout,
+            layout: &self.shared.bloom_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: params, offset: 0, size: NonZeroU64::new(std::mem::size_of::<Params>() as u64) }) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(lower) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(exposure) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.shared.sampler) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(output) },
             ],
         });
         Work { step: Step { group, offset }, groups: (size.0.div_ceil(8), size.1.div_ceil(8)) }
     }
 
-    /// The targets for frames of `size` pixels, with every pass's parameters written.
-    pub fn targets(&self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32)) -> Targets {
+    /// The targets for frames of `size` pixels, with every pass's parameters written. `scene` is bound alongside
+    /// `hdr` so frames with no smoke bypass the composite copy pass and read `scene` directly.
+    pub fn targets(&self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32), scene: &wgpu::TextureView) -> Targets {
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let stored = wgpu::TextureUsages::STORAGE_BINDING | attachment;
         let hdr = texture(device, "hdr", size, HDR_FORMAT, attachment);
         let hdr_view = hdr.create_view(&Default::default());
-        let luminance = texture(device, "luminance", (64, 36), wgpu::TextureFormat::R16Float, attachment).create_view(&Default::default());
-        let exposure = texture(device, "exposure", (1, 1), wgpu::TextureFormat::R16Float, attachment).create_view(&Default::default());
-        let mut levels = Vec::new();
-        let (mut w, mut h) = ((size.0 / 4).max(1), (size.1 / 4).max(1));
-        // the bloom's textures are written by its compute steps and sampled by the next; as attachments too, so that
-        // wgpu clears a new one in a pass before its first step, not from a buffer of zeros
-        let stored = wgpu::TextureUsages::STORAGE_BINDING | attachment;
-        for _ in 0..LEVELS {
-            levels.push((texture(device, "bloom", (w, h), HDR_FORMAT, stored).create_view(&Default::default()), (w, h)));
-            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        let adapts = self.look.adapt[0] > 0.0;
+        let luminance = adapts.then(|| (texture(device, "luminance", (64, 36), HDR_FORMAT, stored).create_view(&Default::default()), (64, 36)));
+        let exposure_tex = texture(device, "exposure", (1, 1), HDR_FORMAT, stored | wgpu::TextureUsages::COPY_DST);
+        if !adapts {
+            // non-adapting maps use a fixed exposure value: seed 1.0 in f16 (0x3c00) once and skip exposure compute
+            let one: [u16; 4] = [0x3c00, 0, 0, 0x3c00];
+            queue.write_texture(
+                exposure_tex.as_image_copy(),
+                bytemuck::bytes_of(&one),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
         }
-        let scratch: Vec<_> = levels.iter().map(|(_, s)| (texture(device, "bloom scratch", *s, HDR_FORMAT, stored).create_view(&Default::default()), *s)).collect();
-        let combined: Vec<_> = levels.iter().map(|(_, s)| (texture(device, "bloom combined", *s, HDR_FORMAT, stored).create_view(&Default::default()), *s)).collect();
+        let exposure = (exposure_tex.create_view(&Default::default()), (1, 1));
+        let mut levels = Vec::new();
+        let mut scratch = Vec::new();
+        if self.look.bloom.is_some() {
+            let (mut w, mut h) = ((size.0 / 4).max(1), (size.1 / 4).max(1));
+            // the bloom's textures are written by its compute steps and sampled by the next; as attachments too, so that
+            // wgpu clears a new one in a pass before its first step, not from a buffer of zeros. `scratch` is dead after
+            // blur V and reused as the combine pyramid output (eliminating 4 `combined` textures = -33% bloom VRAM).
+            for _ in 0..LEVELS {
+                levels.push((texture(device, "bloom", (w, h), HDR_FORMAT, stored).create_view(&Default::default()), (w, h)));
+                scratch.push((texture(device, "bloom scratch", (w, h), HDR_FORMAT, stored).create_view(&Default::default()), (w, h)));
+                (w, h) = ((w / 2).max(1), (h / 2).max(1));
+            }
+        }
 
         // every pass's parameters, in one buffer
         let look = &self.look;
@@ -341,12 +378,23 @@ impl Effects {
         }
         queue.write_buffer(&buffer, 0, &bytes);
 
-        let black = &self.black;
-        let luminance_step = self.step(device, &buffer, exposure_offset, &hdr_view, black, black);
-        let reduce_step = self.step(device, &buffer, exposure_offset, &luminance, black, black);
+        let black = &self.shared.black;
+        let (luminance_step, reduce_step) = match &luminance {
+            Some(lum) => {
+                let lum_scene = self.work(device, &buffer, exposure_offset, scene, black, black, lum);
+                let lum_hdr = self.work(device, &buffer, exposure_offset, &hdr_view, black, black, lum);
+                let mut red = self.work(device, &buffer, exposure_offset, &lum.0, black, black, &exposure);
+                red.groups = (1, 1);
+                (Some([lum_scene, lum_hdr]), Some(red))
+            }
+            None => (None, None),
+        };
         let (threshold_step, level_steps, combine_steps) = match bloom_steps {
             Some((threshold_offset, copy_offset, blurs, combines)) => {
-                let threshold = self.work(device, &buffer, threshold_offset, &hdr_view, black, &exposure, &levels[0]);
+                let threshold = [
+                    self.work(device, &buffer, threshold_offset, scene, black, &exposure.0, &levels[0]),
+                    self.work(device, &buffer, threshold_offset, &hdr_view, black, &exposure.0, &levels[0]),
+                ];
                 let level_steps = (0..LEVELS)
                     .map(|i| {
                         let copy = (i > 0).then(|| self.work(device, &buffer, copy_offset, &levels[i - 1].0, black, black, &levels[i]));
@@ -355,60 +403,56 @@ impl Effects {
                     .collect();
                 let mut combine_steps = Vec::new();
                 for (k, i) in (1..LEVELS).rev().enumerate() {
-                    let lower = if i == LEVELS - 1 { &levels[i].0 } else { &combined[i].0 };
-                    combine_steps.push(self.work(device, &buffer, combines[k], &levels[i - 1].0, lower, black, &combined[i - 1]));
+                    let lower = if i == LEVELS - 1 { &levels[i].0 } else { &scratch[i].0 };
+                    combine_steps.push(self.work(device, &buffer, combines[k], &levels[i - 1].0, lower, black, &scratch[i - 1]));
                 }
                 (Some(threshold), level_steps, combine_steps)
             }
             None => (None, Vec::new(), Vec::new()),
         };
-        let bloom = if threshold_step.is_some() { &combined[0].0 } else { black };
-        let present_step = self.step(device, &buffer, present_offset, &hdr_view, bloom, &exposure);
-        Targets { size, hdr, hdr_view, luminance, exposure, luminance_step, reduce_step, threshold_step, level_steps, combine_steps, present_step }
+        let bloom = if threshold_step.is_some() { &scratch[0].0 } else { black };
+        let present_step = [
+            self.step(device, &buffer, present_offset, scene, bloom, &exposure.0),
+            self.step(device, &buffer, present_offset, &hdr_view, bloom, &exposure.0),
+        ];
+        Targets { size, hdr, hdr_view, luminance_step, reduce_step, threshold_step, level_steps, combine_steps, present_step }
     }
 
-    fn pass(&self, encoder: &mut wgpu::CommandEncoder, label: &str, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, step: &Step) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-            ..Default::default()
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &step.group, &[step.offset]);
-        pass.draw(0..3, 0..1);
-    }
-
-    /// The exposure's passes and the bloom's compute pass, after the scene is in `targets.hdr`.
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets) {
-        if self.look.adapt[0] > 0.0 {
-            self.pass(encoder, "luminance", &targets.luminance, &self.luminance, &targets.luminance_step);
+    /// The exposure reduction and bloom in one compute pass, reading from `hdr` (`use_hdr`) or `scene` directly.
+    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets, use_hdr: bool) {
+        if targets.luminance_step.is_none() && targets.threshold_step.is_none() {
+            return;
         }
-        self.pass(encoder, "exposure", &targets.exposure, &self.reduce, &targets.reduce_step);
-        let Some(threshold) = &targets.threshold_step else { return };
-        // every step writes its whole target, as a pass that cleared it did
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("bloom"), timestamp_writes: None });
+        let idx = usize::from(use_hdr);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("post"), timestamp_writes: None });
         let mut run = |pipeline: &wgpu::ComputePipeline, work: &Work| {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &work.step.group, &[work.step.offset]);
             pass.dispatch_workgroups(work.groups.0, work.groups.1, 1);
         };
-        run(&self.threshold, threshold);
+        if let (Some(lum), Some(red)) = (&targets.luminance_step, &targets.reduce_step) {
+            run(&self.shared.luminance, &lum[idx]);
+            run(&self.shared.reduce, red);
+        }
+        let Some(threshold) = &targets.threshold_step else { return };
+        run(&self.shared.threshold, &threshold[idx]);
         for (copy, across, down) in &targets.level_steps {
             if let Some(copy) = copy {
-                run(&self.copy, copy);
+                run(&self.shared.copy, copy);
             }
-            run(&self.blur, across);
-            run(&self.blur, down);
+            run(&self.shared.blur, across);
+            run(&self.shared.blur, down);
         }
         for combine in &targets.combine_steps {
-            run(&self.combine, combine);
+            run(&self.shared.combine, combine);
         }
     }
 
-    /// The present pass's one draw, into a pass on the output (which egui may draw into after it).
-    pub fn present(&self, pass: &mut wgpu::RenderPass<'_>, targets: &Targets) {
-        pass.set_pipeline(&self.present);
-        pass.set_bind_group(0, &targets.present_step.group, &[targets.present_step.offset]);
+    /// The present pass's one draw, into a pass on the output (which egui or HUD may draw into after it).
+    pub fn present(&self, pass: &mut wgpu::RenderPass<'_>, targets: &Targets, use_hdr: bool) {
+        let step = &targets.present_step[usize::from(use_hdr)];
+        pass.set_pipeline(&self.shared.present);
+        pass.set_bind_group(0, &step.group, &[step.offset]);
         pass.draw(0..3, 0..1);
     }
 }

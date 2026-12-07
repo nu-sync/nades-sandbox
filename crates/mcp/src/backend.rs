@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as PendingMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use nades_control::{
@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::Config;
 
 type Reply = Result<ControlOutput, ControlError>;
+type PreflightCache = HashMap<PathBuf, (u64, Option<SystemTime>, String)>;
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Snapshot {
@@ -95,6 +96,8 @@ struct Inner {
     videos: crate::video::VideoJobs,
     detached: AtomicBool,
     shutdown: watch::Sender<bool>,
+    /// Validated packs cached by `(path, len, mtime)` to avoid repeated mmap + full postcard Scene decodes.
+    preflight_cache: PendingMutex<PreflightCache>,
 }
 
 #[derive(Clone)]
@@ -117,6 +120,7 @@ impl Backend {
             videos: crate::video::VideoJobs::default(),
             detached: AtomicBool::new(false),
             shutdown,
+            preflight_cache: PendingMutex::new(HashMap::new()),
         }))
     }
 
@@ -138,12 +142,24 @@ impl Backend {
     fn preflight(&self, map: &str) -> Result<PathBuf, ControlError> {
         validate_map_id(map)?;
         let path = self.0.config.packs_dir.join(format!("{map}.pack"));
-        if !path.exists() {
-            return Err(error(
-                "pack_missing",
-                format!("No local pack for {map}. Run `just pack {map}` first."),
-                false,
-            ));
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                return Err(error(
+                    "pack_missing",
+                    format!("No local pack for {map}. Run `just pack {map}` first."),
+                    false,
+                ));
+            }
+        };
+        let (len, mtime) = (meta.len(), meta.modified().ok());
+        if let Ok(cache) = self.0.preflight_cache.lock()
+            && let Some((c_len, c_mtime, c_map)) = cache.get(&path)
+            && *c_len == len
+            && *c_mtime == mtime
+            && c_map == map
+        {
+            return Ok(path);
         }
         let pack = Pack::open(&path).map_err(|e| error("pack_invalid", e.to_string(), false))?;
         if pack.contents().source.map != map {
@@ -155,6 +171,9 @@ impl Backend {
         }
         pack.scene()
             .map_err(|e| error("pack_invalid", e.to_string(), false))?;
+        if let Ok(mut cache) = self.0.preflight_cache.lock() {
+            cache.insert(path.clone(), (len, mtime, map.to_owned()));
+        }
         Ok(path)
     }
 
@@ -459,6 +478,36 @@ impl Backend {
                     };
                 }
             }
+        }
+    }
+
+    /// Builds a snapshot from the already-obtained fresh `AppState` without issuing a redundant `GetState` IPC roundtrip.
+    pub async fn status_with_fresh_state(&self, state: AppState) -> Snapshot {
+        self.refresh_exit().await;
+        let session = self.0.session.lock().await;
+        let matching = session.live.as_ref().is_some_and(|live| live.id == state.instance_id);
+        let state = if matching {
+            Some(state)
+        } else if let Some(current) = &session.live {
+            current.state.lock().await.clone()
+        } else {
+            None
+        };
+        Snapshot {
+            lifecycle: session.lifecycle.into(),
+            instance_id: session.live.as_ref().map(|live| live.id.clone()),
+            requested_map: if session.lifecycle == "starting" {
+                session.live.as_ref().map(|live| live.launch_map.clone())
+            } else {
+                state.as_ref().map(|s| s.map.clone())
+            },
+            pid: session.live.as_ref().map(|live| live.pid),
+            state,
+            last_error: session.last_error.clone(),
+            log_path: session
+                .log_path
+                .as_ref()
+                .map(|path| path.display().to_string()),
         }
     }
 

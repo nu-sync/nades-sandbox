@@ -26,8 +26,8 @@ report $file: build
 video $request $output='scene.mp4': build
     #!/usr/bin/env bash
     set -euo pipefail
-    fps="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("fps", 30))' "$request")"
-    ./target/release/nades-sandbox --render-video "$request" | ffmpeg -hide_banner -loglevel error -y -f image2pipe -vcodec png -framerate "$fps" -i pipe:0 -an -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$output"
+    read -r w h fps <<< "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r.get("width",1280), r.get("height",720), r.get("fps",30))' "$request")"
+    NADES_RAW_FRAMES=nv12 ./target/release/nades-sandbox --render-video "$request" | ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt nv12 -s "${w}x${h}" -framerate "$fps" -i pipe:0 -an -c:v libx264 -preset faster -crf 19 -refs 1 -subq 3 -bf 2 -pix_fmt nv12 -movflags +faststart "$output"
 
 # A demo's grenade throws, numbered: round, time, side, player, grenade, where it went off. Filters: --player, --grenade, --round.
 demo-throws $demo *args:
@@ -41,7 +41,7 @@ demo-video $demo $throw $output='throw.mp4' $size='1280x720' $fps='30': build
     trap 'rm -rf "$work"' EXIT
     ./target/release/nades-demo scene "$demo" --throw "$throw" --out "$work/scene.json"
     python3 -c 'import json,sys; w,h=sys.argv[2].split("x"); json.dump({"scene": json.load(open(sys.argv[1])), "shot": [{"move": "player", "throw": 0, "until_aim": True}, {"move": "lineup", "throw": 0, "after_player": True}], "width": int(w), "height": int(h), "fps": int(sys.argv[3])}, open(sys.argv[4], "w"))' "$work/scene.json" "$size" "$fps" "$work/request.json"
-    ./target/release/nades-sandbox --render-video "$work/request.json" | ffmpeg -hide_banner -loglevel error -y -f image2pipe -vcodec png -framerate "$fps" -i pipe:0 -an -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$output"
+    NADES_RAW_FRAMES=nv12 ./target/release/nades-sandbox --render-video "$work/request.json" | ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt nv12 -s "$size" -framerate "$fps" -i pipe:0 -an -c:v libx264 -preset faster -crf 19 -refs 1 -subq 3 -bf 2 -pix_fmt nv12 -movflags +faststart "$output"
 
 # Render the bare map from a CS2 console camera (comma-separated position and angles).
 render $output $setpos $setang $map='de_cache':

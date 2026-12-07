@@ -298,12 +298,16 @@ impl Stage {
         let seen = |eye: DVec3| collider.map_or(1.0, |c| seen_share(c, eye, &self.targets));
         let gap = |eye: DVec3| nearest(eye, &self.body);
         let mut shot = pick_result_camera(&[], self.focus, self.thrower.eye, seen, framing, gap);
+        let mut standing_seen = None;
         if let Some(c) = collider
-            && let Some(standing) = standing_view(c, self.focus, self.thrower.eye, |eye| if gap(eye) < framing.clear { 0.0 } else { seen(eye) })
+            && let Some((standing, share)) = standing_view(c, self.focus, self.thrower.eye, |eye| {
+                if gap(eye) < framing.clear { 0.0 } else { seen_share_known_focus(c, eye, &self.targets, self.focus) }
+            })
         {
             shot = standing;
+            standing_seen = Some(share);
         }
-        shot.seen = collider.map(|_| seen(shot.eye));
+        shot.seen = standing_seen.or_else(|| collider.map(|_| seen(shot.eye)));
         shot
     }
 }
@@ -326,8 +330,16 @@ fn seen_share(c: &Collider, eye: DVec3, targets: &[DVec3]) -> f64 {
     targets.iter().filter(|t| c.clear_between(eye, **t)).count() as f64 / targets.len() as f64
 }
 
+/// As [`seen_share`], reusing an already-confirmed `clear_between(eye, focus)` check.
+fn seen_share_known_focus(c: &Collider, eye: DVec3, targets: &[DVec3], focus: DVec3) -> f64 {
+    if targets.is_empty() {
+        return 1.0;
+    }
+    targets.iter().filter(|&&t| t == focus || c.clear_between(eye, t)).count() as f64 / targets.len() as f64
+}
+
 /// A standing eye on the floor 350–800 units from the focus that sees most of the effect.
-fn standing_view(c: &Collider, focus: DVec3, thrower: DVec3, seen: impl Fn(DVec3) -> f64) -> Option<ShotCamera> {
+fn standing_view(c: &Collider, focus: DVec3, thrower: DVec3, seen: impl Fn(DVec3) -> f64) -> Option<(ShotCamera, f64)> {
     let away = {
         let (x, y) = (focus.x - thrower.x, focus.y - thrower.y);
         // THREE.Vector2.normalize: times the reciprocal of the length (or of 1)
@@ -335,38 +347,49 @@ fn standing_view(c: &Collider, focus: DVec3, thrower: DVec3, seen: impl Fn(DVec3
         let inverse = 1.0 / if length == 0.0 { 1.0 } else { length };
         (x * inverse, y * inverse)
     };
-    let mut best: Option<(f64, DVec3)> = None;
-    for r in [350.0, 500.0, 650.0, 800.0] {
+    // Sort the 96 (r, k) candidates by their upper-bound score (share = 1.0) descending so we stop early once no
+    // remaining candidate can beat the best found so far.
+    let mut candidates: Vec<(f64, f64, (f64, f64), f64)> = Vec::with_capacity(96);
+    for r in [350.0f64, 500.0, 650.0, 800.0] {
         for k in 0..24 {
             let a = (f64::from(k) / 24.0) * std::f64::consts::PI * 2.0;
             let dir = (a.cos(), a.sin());
-            let probe = DVec3::new(focus.x + dir.0 * r, focus.y + dir.1 * r, focus.z + 60.0);
-            // the floor the target stands on, not a roof or a walkway above it
-            let Some(floor) = c.floor_below(probe, 500.0) else { continue };
-            if floor > focus.z + 40.0 || floor < focus.z - 260.0 {
-                continue;
-            }
-            let eye = DVec3::new(probe.x, probe.y, floor + 64.0);
-            if !c.clear_between(eye, focus) {
-                continue;
-            }
-            // not under a low ceiling or inside a wall
-            if !c.clear_between(eye, eye + DVec3::new(0.0, 0.0, 48.0)) {
-                continue;
-            }
-            let share = seen(eye);
-            if share < MIN_SEEN {
-                continue;
-            }
-            let score = share + (dir.0 * away.0 + dir.1 * away.1) * 0.6 - (r - 500.0).abs() / 1000.0;
-            if best.is_none_or(|(b, _)| score > b) {
-                best = Some((score, eye));
-            }
+            let bonus = (dir.0 * away.0 + dir.1 * away.1) * 0.6 - (r - 500.0).abs() / 1000.0;
+            candidates.push((1.0 + bonus, bonus, dir, r));
         }
     }
-    let (_, eye) = best?;
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut best: Option<(f64, DVec3, f64)> = None;
+    for (upper, bonus, dir, r) in candidates {
+        if best.is_some_and(|(b, _, _)| upper <= b) {
+            break;
+        }
+        let probe = DVec3::new(focus.x + dir.0 * r, focus.y + dir.1 * r, focus.z + 60.0);
+        // the floor the target stands on, not a roof or a walkway above it
+        let Some(floor) = c.floor_below(probe, 500.0) else { continue };
+        if floor > focus.z + 40.0 || floor < focus.z - 260.0 {
+            continue;
+        }
+        let eye = DVec3::new(probe.x, probe.y, floor + 64.0);
+        if !c.clear_between(eye, focus) {
+            continue;
+        }
+        // not under a low ceiling or inside a wall
+        if !c.clear_between(eye, eye + DVec3::new(0.0, 0.0, 48.0)) {
+            continue;
+        }
+        let share = seen(eye);
+        if share < MIN_SEEN {
+            continue;
+        }
+        let score = share + bonus;
+        if best.is_none_or(|(b, _, _)| score > b) {
+            best = Some((score, eye, share));
+        }
+    }
+    let (_, eye, share) = best?;
     let (pitch, yaw) = angles_to(eye, focus);
-    Some(ShotCamera { eye, pitch, yaw, seen: None, source: Source::Overview })
+    Some((ShotCamera { eye, pitch, yaw, seen: None, source: Source::Overview }, share))
 }
 
 #[cfg(test)]

@@ -55,10 +55,10 @@ impl Hud {
         Self { pipeline, buffer: None }
     }
 
-    /// Paints `rects`, in order, over `target` (a frame `size` pixels across), keeping what it holds.
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, size: (u32, u32), rects: &[Rect]) {
+    /// Uploads `rects` into the HUD vertex buffer and returns the vertex count to draw inside an existing render pass.
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32), rects: &[Rect]) -> Option<u32> {
         if rects.is_empty() {
-            return;
+            return None;
         }
         let (w, h) = (size.0 as f32, size.1 as f32);
         let mut vertices = Vec::with_capacity(rects.len() * 6);
@@ -75,14 +75,30 @@ impl Hud {
         }
         let buffer = self.buffer.as_ref().expect("the hud's buffer");
         queue.write_buffer(buffer, 0, bytes);
+        Some(vertices.len() as u32)
+    }
+
+    /// Draws the prepared HUD vertices inside an existing render pass (e.g., right after `present`).
+    pub fn draw_in_pass<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, vertices: u32) {
+        if let Some(buffer) = &self.buffer
+            && vertices > 0
+        {
+            let bytes = u64::from(vertices) * std::mem::size_of::<Vertex>() as u64;
+            pass.set_pipeline(&self.pipeline);
+            pass.set_vertex_buffer(0, buffer.slice(..bytes));
+            pass.draw(0..vertices, 0..1);
+        }
+    }
+
+    /// Paints `rects`, in order, over `target` (a frame `size` pixels across), keeping what it holds.
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, size: (u32, u32), rects: &[Rect]) {
+        let Some(vertices) = self.prepare(device, queue, size, rects) else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("hud"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_vertex_buffer(0, buffer.slice(..bytes.len() as u64));
-        pass.draw(0..vertices.len() as u32, 0..1);
+        self.draw_in_pass(&mut pass, vertices);
     }
 }
 

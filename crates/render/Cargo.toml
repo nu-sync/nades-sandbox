@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 nades-pack.workspace = true
 nades-scene.workspace = true
-serde_json.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 thiserror.workspace = true

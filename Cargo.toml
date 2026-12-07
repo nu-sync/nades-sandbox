@@ -24,7 +24,7 @@ nades-physics = { path = "crates/physics" }
 nades-effects = { path = "crates/effects" }
 
 # GPU and window: one wgpu for the renderer and egui (egui-wgpu 0.37 is built on wgpu 30)
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "metal", "dx12"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "metal", "dx12", "vulkan"] }
 winit = "0.30.13"
 egui = "0.37"
 egui-wgpu = { version = "0.37", default-features = false, features = ["winit"] }
