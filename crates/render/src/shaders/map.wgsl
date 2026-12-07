@@ -600,11 +600,13 @@ fn light(s: Surface, in: Varyings, lightmap: Uv, front: bool, flags: u32, is_mas
         return vec3<f32>(ssao);
     }
     if debug_mode == 2u {
-        let px = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), vec2<i32>(frame.screen.xy) - 1);
+        let dims = vec2<i32>(textureDimensions(resolved_normal));
+        let px = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), dims - 1);
         return textureLoad(resolved_normal, px, 0).xyz * 0.5 + 0.5;
     }
     if debug_mode == 3u {
-        let px = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), vec2<i32>(frame.screen.xy) - 1);
+        let dims = vec2<i32>(textureDimensions(resolved_depth));
+        let px = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), dims - 1);
         let z = linear_depth_m(textureLoad(resolved_depth, px, 0).r);
         return vec3<f32>(clamp(1.0 - z / 45.0, 0.0, 1.0));
     }
@@ -646,6 +648,9 @@ fn light(s: Surface, in: Varyings, lightmap: Uv, front: bool, flags: u32, is_mas
     if debug_mode == 6u {
         return indoor_direct.diffuse + indoor_direct.specular;
     }
+
+    // Dynamic throw point light (fire, flash, HE)
+    direct += evaluate_throw_point_light(in.world, n);
 
     // Environment specular IBL: parallax-corrected indoor cubemaps blended into outdoor sky_cube fallback.
     var env_specular = vec3<f32>(0.0);

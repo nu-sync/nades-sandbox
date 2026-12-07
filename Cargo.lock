@@ -1931,6 +1931,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "pollster",
+ "serde",
  "thiserror 2.0.21",
  "wgpu",
 ]
@@ -1988,14 +1989,10 @@ name = "nades-twin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytemuck",
- "glam",
  "nades-config",
  "nades-pack",
  "nades-render",
- "objc2-metal 0.3.2",
  "png",
- "serde",
  "serde_json",
  "wgpu",
 ]

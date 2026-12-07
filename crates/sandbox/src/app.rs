@@ -56,6 +56,10 @@ type MapLoad = (String, std::sync::mpsc::Receiver<anyhow::Result<Map>>);
 pub struct Sandbox {
     pub map: String,
     pub maps: Vec<String>,
+    /// Active rendering quality preset (`low`, `medium`, `high`, `ultra`).
+    pub quality: nades_render::Quality,
+    /// True while `loading` is reloading the current map for a quality preset switch.
+    reloading_quality: bool,
     /// The 3D view's rectangle in points.
     pub rect: egui::Rect,
     actions: Vec<Action>,
@@ -105,18 +109,22 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
-    pub fn new(map: &str, remembered: Option<state::Remembered>, bench: bool, rect: egui::Rect) -> Self {
+    pub fn new(map: &str, quality: nades_render::Quality, remembered: Option<state::Remembered>, bench: bool, rect: egui::Rect) -> Self {
         let camera = remembered.as_ref().and_then(|r| r.camera_on(map)).map(cs_view);
         let scenes = remembered.as_ref().map(|r| r.scenes.clone()).unwrap_or_default();
         let cameras = remembered.map(|r| r.cameras).unwrap_or_default();
+        let mut resident = Resident::new(0);
+        resident.quality = quality.config();
         Self {
             map: map.to_string(),
             maps: packed_maps(),
+            quality,
+            reloading_quality: false,
             rect,
             actions: Vec::new(),
             effects: None,
             effects_files: None,
-            resident: Resident::new(0),
+            resident,
             preload: !bench,
             shown_bytes: 0,
             picked: None,
@@ -198,8 +206,21 @@ impl Sandbox {
             && let Ok(result) = answer.try_recv()
         {
             let loading = loading.clone();
+            let for_quality = std::mem::take(&mut self.reloading_quality);
             self.loading = None;
             match result {
+                Ok(new) if for_quality => {
+                    *map = new;
+                    self.resident.shared = Some(map.shared());
+                    self.install_effects(gpu, map);
+                    self.shown_bytes = map.gpu_bytes;
+                    self.arcs_key = None;
+                    self.last_key = None;
+                    if !self.bench {
+                        self.preload = true;
+                        self.open_other_maps(gpu, name);
+                    }
+                }
                 Ok(new) => {
                     let old = std::mem::replace(map, new);
                     let from = std::mem::replace(name, loading);
@@ -277,11 +298,25 @@ impl Sandbox {
             return;
         }
         // room for it first, so the maps on the GPU stay within the budget while it loads
+        self.reloading_quality = false;
         let path = crate::pack_path(Some(&name));
         self.resident.make_room(resident::expected_bytes(&path), map.gpu_bytes);
         let shared = self.resident.shared.get_or_insert_with(|| map.shared()).clone();
-        let receive = resident::load(&gpu.device, &gpu.queue, path, self.cameras.get(&name).copied(), Some(shared), self.wake.clone());
+        let receive = resident::load(&gpu.device, &gpu.queue, path, self.cameras.get(&name).copied(), Some(shared), self.quality.config(), self.wake.clone());
         self.loading = Some((name, receive));
+    }
+
+    /// Switches quality preset: drops cached maps built for the old preset and reloads the active map without losing
+    /// camera or scene state.
+    fn pick_quality(&mut self, gpu: &Gpu, shown: &str, quality: nades_render::Quality) {
+        self.quality = quality;
+        self.picked = None;
+        self.resident.set_quality(quality.config());
+        let path = crate::pack_path(Some(shown));
+        let camera = self.remembered.map(|c| camera_of(&c)).or_else(|| self.cameras.get(shown).copied());
+        let receive = resident::load(&gpu.device, &gpu.queue, path, camera, None, quality.config(), self.wake.clone());
+        self.loading = Some((shown.to_string(), receive));
+        self.reloading_quality = true;
     }
 
     /// The new map is on the GPU: the game's effects, its collider, and the camera it was last shown from.
@@ -314,7 +349,13 @@ impl Sandbox {
     /// Writes what to reopen on.
     pub fn remember(&mut self) {
         self.note_camera_of(&self.map.clone());
-        state::save(&state::Remembered { map: self.map.clone(), camera: self.remembered.map(|c| camera_of(&c)), cameras: self.cameras.clone(), scenes: self.scene.all() });
+        state::save(&state::Remembered {
+            map: self.map.clone(),
+            camera: self.remembered.map(|c| camera_of(&c)),
+            cameras: self.cameras.clone(),
+            scenes: self.scene.all(),
+            quality: Some(crate::control_quality(self.quality)),
+        });
     }
 
     /// What the app-control layer reports of the scene.
@@ -391,7 +432,18 @@ impl Sandbox {
         }
         let loading = self.loading.as_ref().map(|(n, _)| n.clone()).or_else(|| self.picked.clone());
         let practice = self.scene.selected.and_then(|k| self.scene.scene.throws.get(k)).map(|t| nades_physics::practice_command(&sim::physics_throw(t)));
-        let status = shell::Status { map: &self.map, maps: &self.maps, notice: self.notice.as_deref(), timings, loading_map: loading.as_deref(), copied: self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)), scene: Some(&mut self.scene), practice, free: self.free };
+        let status = shell::Status {
+            map: &self.map,
+            maps: &self.maps,
+            quality: self.quality,
+            notice: self.notice.as_deref(),
+            timings,
+            loading_map: loading.as_deref(),
+            copied: self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)),
+            scene: Some(&mut self.scene),
+            practice,
+            free: self.free,
+        };
         let (actions, rect) = shell::show(ui, status);
         self.actions.extend(actions);
         self.rect = rect;
@@ -406,6 +458,8 @@ impl Sandbox {
             match action {
                 Action::Map(to) if to == *name => {}
                 Action::Map(to) => self.pick_map(gpu, map, name, to),
+                Action::Quality(q) if q == self.quality => {}
+                Action::Quality(q) => self.pick_quality(gpu, name, q),
                 Action::Copy(text) => {
                     self.copied_at = Some(Instant::now());
                     ctx.copy_text(text);
@@ -523,6 +577,11 @@ impl Sandbox {
         self.loading.is_some() || self.picked.is_some()
     }
 
+    /// True while reloading the current map for a quality preset change (keeps the current view visible until ready).
+    pub fn reloading_quality(&self) -> bool {
+        self.reloading_quality
+    }
+
     /// Takes a window event before the camera does: a click on the map to stand there, the orbit's drag and wheel;
     /// true when it took it.
     pub fn input(&mut self, event: &winit::event::WindowEvent, over_shell: bool, scale: f64) -> bool {
@@ -588,6 +647,7 @@ impl Sandbox {
     /// The shell's line of timings: the first frame, the maps on the GPU.
     pub fn timings(&self) -> String {
         let mut parts = Vec::new();
+        parts.push(self.quality.name().to_string());
         if let Some(ms) = self.first_frame_ms {
             parts.push(format!("first frame {ms:.0} ms"));
         }

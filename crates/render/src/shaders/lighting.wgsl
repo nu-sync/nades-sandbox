@@ -377,3 +377,20 @@ fn evaluate_indoor_lights(
     }
     return acc;
 }
+
+// Dynamic throw point light (fire, flash, HE): three.js PointLight diffuse Lambert / pi.
+fn evaluate_throw_point_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    if frame.point.w <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let to_light = frame.point.xyz - world;
+    let dist_m = length(to_light);
+    let d = dist_m / frame.point_falloff.y;
+    var falloff = 1.0 / max(pow(d, frame.point_falloff.x), 0.01);
+    if frame.point_color.w > 0.0 {
+        let edge = clamp(1.0 - pow(d / frame.point_color.w, 4.0), 0.0, 1.0);
+        falloff *= edge * edge;
+    }
+    let l_dir = to_light / max(dist_m, 1e-6);
+    return frame.point_color.rgb * (frame.point.w * falloff * max(dot(n, l_dir), 0.0) * 0.318309886);
+}

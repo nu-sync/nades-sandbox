@@ -114,6 +114,35 @@ struct Args {
     bench_maps: Option<Vec<String>>,
     budget_mb: Option<u64>,
     packs: Option<PathBuf>,
+    quality: Option<nades_render::Quality>,
+}
+
+pub(crate) fn render_quality(q: nades_control::Quality) -> nades_render::Quality {
+    match q {
+        nades_control::Quality::Low => nades_render::Quality::Low,
+        nades_control::Quality::Medium => nades_render::Quality::Medium,
+        nades_control::Quality::High => nades_render::Quality::High,
+        nades_control::Quality::Ultra => nades_render::Quality::Ultra,
+    }
+}
+
+pub(crate) fn control_quality(q: nades_render::Quality) -> nades_control::Quality {
+    match q {
+        nades_render::Quality::Low => nades_control::Quality::Low,
+        nades_render::Quality::Medium => nades_control::Quality::Medium,
+        nades_render::Quality::High => nades_control::Quality::High,
+        nades_render::Quality::Ultra => nades_control::Quality::Ultra,
+    }
+}
+
+fn env_quality() -> Result<Option<nades_render::Quality>> {
+    match std::env::var("NADES_SANDBOX_QUALITY") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .parse()
+            .map(Some)
+            .map_err(|e| anyhow!("invalid NADES_SANDBOX_QUALITY '{raw}': {e}")),
+        _ => Ok(None),
+    }
 }
 
 /// Numbers separated by commas: `1,2,3`.
@@ -143,6 +172,9 @@ fn args() -> Result<Args> {
             "--fov" => args.fov = Some(numbers::<1>(it.next(), "--fov")?[0]),
             "--bench-maps" => args.bench_maps = Some(it.next().context("--bench-maps needs maps, comma-separated")?.split(',').map(str::to_string).collect()),
             "--map" => args.map = Some(it.next().context("--map needs a map name")?),
+            "--quality" => {
+                args.quality = Some(it.next().context("--quality needs low, medium, high, or ultra")?.parse().map_err(anyhow::Error::msg)?);
+            }
             "--budget-mb" => args.budget_mb = Some(it.next().and_then(|n| n.parse().ok()).context("--budget-mb needs megabytes")?),
             "--exit-after-first-frame" => args.exit_after_first_frame = true,
             "--screenshot" => args.screenshot = Some(it.next().context("--screenshot needs a file")?.into()),
@@ -191,6 +223,8 @@ fn main() {
 fn run() -> Result<()> {
     let args = args()?;
     assets::set_packs(args.packs.as_deref())?;
+    let cli_or_env_quality = args.quality.or(env_quality()?);
+    let default_quality = cli_or_env_quality.unwrap_or(nades_render::Quality::High);
     if args.control_stdio { clock::enable_logs(); }
     if let Some(request) = &args.video_request {
         // how the frames leave: PNGs, or for an encoder packed RGBA, or the NV12 it would make of that (S51)
@@ -199,7 +233,7 @@ fn run() -> Result<()> {
             Ok(_) => offscreen::Frames::Rgba,
             Err(_) => offscreen::Frames::Png,
         };
-        return offscreen::render_video(request, format);
+        return offscreen::render_video(request, format, default_quality);
     }
     if let (true, Some(scene)) = (args.report, &args.scene) {
         return offscreen::simulate(scene);
@@ -207,21 +241,24 @@ fn run() -> Result<()> {
     if let (Some(frames), Some(scene)) = (args.bench_offscreen, &args.scene) {
         let setpos = args.setpos.zip(args.setang).map(|(p, a)| (p, a, args.eye.unwrap_or(64.0)));
         let size = args.size.unwrap_or(((WINDOW.0 * EXPECTED_SCALE) as u32, (WINDOW.1 * EXPECTED_SCALE) as u32));
-        return offscreen::bench(offscreen::Shot { scene, time: args.time.unwrap_or(0.0), view: args.view, throw: args.throw, setpos, fov: args.fov, arcs: false, size, out: Path::new("") }, frames, WARM_UP_FRAMES);
+        return offscreen::bench(offscreen::Shot { scene, time: args.time.unwrap_or(0.0), view: args.view, throw: args.throw, setpos, fov: args.fov, arcs: false, size, quality: default_quality, out: Path::new("") }, frames, WARM_UP_FRAMES);
     }
     if let (Some(out), Some(scene)) = (&args.render, &args.scene) {
         let setpos = args.setpos.zip(args.setang).map(|(p, a)| (p, a, args.eye.unwrap_or(64.0)));
-        return offscreen::render(offscreen::Shot { scene, time: args.time.unwrap_or(0.0), view: args.view, throw: args.throw, setpos, fov: args.fov, arcs: args.arcs, size: args.size.unwrap_or((1138, 640)), out });
+        return offscreen::render(offscreen::Shot { scene, time: args.time.unwrap_or(0.0), view: args.view, throw: args.throw, setpos, fov: args.fov, arcs: args.arcs, size: args.size.unwrap_or((1138, 640)), quality: default_quality, out });
     }
     if let Some(out) = &args.render {
-        return render_offscreen(&args, out);
+        return render_offscreen(&args, default_quality, out);
     }
     if let Some(frames) = args.bench_offscreen {
-        return bench_offscreen(&args, frames);
+        return bench_offscreen(&args, default_quality, frames);
     }
     // the map and the camera the last run left, unless told otherwise (benches start from the bench camera)
     let bench = args.screenshot.is_some() || args.bench_frames.is_some();
     let remembered = state::load().filter(|_| !bench);
+    let quality = cli_or_env_quality
+        .or_else(|| (!args.control_stdio).then(|| remembered.as_ref().and_then(|r| r.quality).map(render_quality)).flatten())
+        .unwrap_or(nades_render::Quality::High);
     // a scene file to open shows on its own map from the first frame
     let opened = match &args.scene {
         Some(path) => {
@@ -237,7 +274,7 @@ fn run() -> Result<()> {
     let loader = std::thread::Builder::new().name("loader".into()).spawn({
         let instance = instance.clone();
         let path = pack_path(Some(&map));
-        move || load(instance, &path, eye)
+        move || load(instance, &path, eye, quality)
     })?;
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     // no menu bar: building AppKit's default one costs the launch ≈8 ms (Cmd+Q is handled as a key instead)
@@ -251,7 +288,7 @@ fn run() -> Result<()> {
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = proxy.send_event(UserEvent::Wake);
     });
-    let mut sandbox = app::Sandbox::new(&map, remembered, bench, egui::Rect::NOTHING);
+    let mut sandbox = app::Sandbox::new(&map, quality, remembered, bench, egui::Rect::NOTHING);
     if let Some(scene) = opened {
         sandbox.scene.file = args.scene.as_ref().expect("a scene file").display().to_string();
         sandbox.set_scene(scene);
@@ -293,7 +330,7 @@ fn open_pack(path: &Path) -> Result<(&'static Pack, nades_pack::scene::Scene)> {
     Ok((pack, scene))
 }
 
-fn load(instance: wgpu::Instance, path: &Path, eye: Option<Eye>) -> Result<Loaded> {
+fn load(instance: wgpu::Instance, path: &Path, eye: Option<Eye>, quality: nades_render::Quality) -> Result<Loaded> {
     let (pack, scene) = open_pack(path)?;
     clock::mark("load:pack");
     let gpu = Gpu::new(instance, None)?;
@@ -305,7 +342,7 @@ fn load(instance: wgpu::Instance, path: &Path, eye: Option<Eye>) -> Result<Loade
     if scene.has_shared_textures() && shared_tex.is_none() {
         bail!("{} uses shared textures, but {} is missing (run `nades-pack --shared-textures`)", path.display(), nades_config::shared_textures_pack(assets::packs()).display());
     }
-    let map = Map::new(&gpu.device, &gpu.queue, pack, &scene, shared_tex, SURFACE_FORMAT, &|stage| {
+    let map = Map::new_with_quality(&gpu.device, &gpu.queue, pack, &scene, shared_tex, SURFACE_FORMAT, quality.config(), &|stage| {
         clock::mark(stage);
     });
     // the 3D view sits between the shell's panels
@@ -321,7 +358,7 @@ fn load(instance: wgpu::Instance, path: &Path, eye: Option<Eye>) -> Result<Loade
 }
 
 /// One frame offscreen from a CS2 console position and angles, written as a PNG; no window.
-fn render_offscreen(args: &Args, out: &Path) -> Result<()> {
+fn render_offscreen(args: &Args, quality: nades_render::Quality, out: &Path) -> Result<()> {
     let (setpos, [pitch, yaw]) = (args.setpos.context("--render needs --setpos x,y,z")?, args.setang.context("--render needs --setang pitch,yaw")?);
     let (width, height) = args.size.unwrap_or((1138, 640));
     let (pack, scene) = open_pack(&pack_path(args.map.as_deref()))?;
@@ -334,7 +371,7 @@ fn render_offscreen(args: &Args, out: &Path) -> Result<()> {
     if scene.has_shared_textures() && shared_tex.is_none() {
         bail!("map uses shared textures, but {} is missing (run `nades-pack --shared-textures`)", nades_config::shared_textures_pack(assets::packs()).display());
     }
-    let map = Map::new(&gpu.device, &gpu.queue, pack, &scene, shared_tex, OFFSCREEN_FORMAT, &|stage| {
+    let map = Map::new_with_quality(&gpu.device, &gpu.queue, pack, &scene, shared_tex, OFFSCREEN_FORMAT, quality.config(), &|stage| {
         clock::mark(stage);
     });
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
@@ -381,12 +418,12 @@ fn render_offscreen(args: &Args, out: &Path) -> Result<()> {
 
 /// The steady frame offscreen: `frames` frames from the bench camera into a target of the window's size, each submitted
 /// and finished on the GPU before the next (so a frame's time is its whole cost, CPU and GPU, without pipelining).
-fn bench_offscreen(args: &Args, frames: usize) -> Result<()> {
+fn bench_offscreen(args: &Args, quality: nades_render::Quality, frames: usize) -> Result<()> {
     let (width, height) = args.size.unwrap_or(((WINDOW.0 * EXPECTED_SCALE) as u32, (WINDOW.1 * EXPECTED_SCALE) as u32));
     let (pack, scene) = open_pack(&pack_path(args.map.as_deref()))?;
     let gpu = Gpu::new(nades_render::instance(), None)?;
     let shared_tex = assets::shared_textures();
-    let map = Map::new(&gpu.device, &gpu.queue, pack, &scene, shared_tex, SURFACE_FORMAT, &|_| {});
+    let map = Map::new_with_quality(&gpu.device, &gpu.queue, pack, &scene, shared_tex, SURFACE_FORMAT, quality.config(), &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
     let output = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench"),
@@ -1053,6 +1090,7 @@ struct View {
 #[derive(PartialEq)]
 struct ViewSignature {
     map: String,
+    quality: nades_control::Quality,
     camera: nades_control::CameraPose,
     scene: nades_control::SceneSummary,
     viewport: nades_control::ViewportRect,
@@ -1129,7 +1167,7 @@ impl View {
     fn refresh_revision(&mut self) {
         if !self.collect_metrics { return; }
         let current = ViewSignature {
-            map: self.name.clone(), camera: self.camera.pose(), scene: self.app.summary(),
+            map: self.name.clone(), quality: control_quality(self.map.quality.preset), camera: self.camera.pose(), scene: self.app.summary(),
             viewport: self.scene_rect(), window_size: (self.config.width, self.config.height),
         };
         current.observe(&mut self.observed, &mut self.revision);
@@ -1141,7 +1179,7 @@ impl View {
         let at = |fraction: f64| ms.get(((ms.len().saturating_sub(1)) as f64 * fraction).round() as usize).copied();
         let pre_main = clock::pre_main();
         AppState {
-            instance_id: instance_id.into(), map: self.name.clone(), camera: self.camera.pose(),
+            instance_id: instance_id.into(), map: self.name.clone(), quality: control_quality(self.map.quality.preset), camera: self.camera.pose(),
             viewport: Viewport { width: self.config.width, height: self.config.height, scale_factor: self.window.scale_factor(), visible: self.window_visible },
             scene_viewport: self.scene_rect(),
             frame_id: self.frames, revision: self.revision, presented_revision: self.rendered_revision, render_time_seconds: self.rendered_time,
@@ -1258,7 +1296,7 @@ impl View {
             self.app.moved(self.camera.cs());
         }
         // a map switching in stays clear, rather than drawn from another map's camera
-        let show_map = !self.app.switching() || self.app.bench;
+        let show_map = !self.app.switching() || self.app.reloading_quality() || self.app.bench;
         let eye = self.camera.view();
         let Some(effects) = self.app.frame(&self.gpu, &mut self.map, &eye, size, first || capture) else {
             // the picture is final (its smoke averaged): nothing to draw
@@ -1455,7 +1493,7 @@ mod control_view_tests {
 
     fn signature(map: &str) -> ViewSignature {
         ViewSignature {
-            map: map.into(), camera: Camera::bench().pose(), scene: nades_control::SceneSummary::default(),
+            map: map.into(), quality: nades_control::Quality::High, camera: Camera::bench().pose(), scene: nades_control::SceneSummary::default(),
             viewport: nades_control::ViewportRect { x: 0, y: 0, width: 100, height: 100 }, window_size: (100, 100),
         }
     }

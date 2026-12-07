@@ -33,13 +33,18 @@ struct Frame {
 @group(0) @binding(5) var book2: texture_2d<f32>;
 @group(0) @binding(6) var repeated: sampler;
 @group(0) @binding(7) var clamped: sampler;
-@group(1) @binding(0) var scene_depth: texture_depth_2d;
+@group(1) @binding(0) var scene_depth: texture_2d<f32>;
 
 const INCH: f32 = 0.0254;
 
+fn scene_depth_at(clip: vec4<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(scene_depth));
+    let pixel = clamp(vec2<i32>(clip.xy), vec2<i32>(0), size - 1);
+    return textureLoad(scene_depth, pixel, 0).r;
+}
+
 // how far the scene is from the eye at this pixel, in Hammer units along the view (three's perspectiveDepthToViewZ)
-fn scene_distance(clip: vec4<f32>) -> f32 {
-    let d = textureLoad(scene_depth, vec2<i32>(clip.xy), 0);
+fn scene_distance(d: f32) -> f32 {
     let near = frame.screen.z;
     let far = frame.screen.w;
     return near * far / (d * (far - near) + near) / INCH;
@@ -314,6 +319,10 @@ fn sprite(in: SpriteOut) -> @location(0) vec4<f32> {
     // the derivatives, taken before any branch
     let duv = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
     let dbook = vec4<f32>(dpdx(in.book_uv), dpdy(in.book_uv));
+    let bg_d = scene_depth_at(in.clip);
+    if in.clip.z < bg_d {
+        discard;
+    }
     let d = length(in.quad);
     let book = in.look.w < 0.5 && in.book_frame.x > -0.5;
     if !book && d >= 1.0 {
@@ -321,7 +330,7 @@ fn sprite(in: SpriteOut) -> @location(0) vec4<f32> {
     }
     let age = in.look.y;
     let o = vec2<f32>(in.seed * 7.31, in.seed * 3.17);
-    let feather = in.look.x * clamp((scene_distance(in.clip) - in.distance) / 6.0, 0.0, 1.0);
+    let feather = in.look.x * clamp((scene_distance(bg_d) - in.distance) / 6.0, 0.0, 1.0);
     var colour: vec3<f32>;
     var a: f32;
     if book {
@@ -404,6 +413,10 @@ fn patch_vertex(in: PatchIn) -> PatchOut {
 @fragment
 fn fire_patch(in: PatchOut) -> @location(0) vec4<f32> {
     let dq = vec4<f32>(dpdx(in.quad), dpdy(in.quad));
+    let bg_d = scene_depth_at(in.clip);
+    if in.clip.z < bg_d {
+        discard;
+    }
     let d = length(in.quad);
     if d >= 1.0 {
         discard;
@@ -411,7 +424,7 @@ fn fire_patch(in: PatchOut) -> @location(0) vec4<f32> {
     let o = vec2<f32>(in.patch_data.w * 5.1, in.patch_data.w * 9.7);
     let n = noise4(in.quad * 0.35 + o, dq, 0.35).r;
     // only where it lies on a surface: a projected decal, not a card over a drop
-    let mask = (1.0 - smoothstep(0.35, 1.0, d + (n - 0.5) * 0.6)) * (1.0 - smoothstep(5.0, 16.0, abs(scene_distance(in.clip) - in.distance)));
+    let mask = (1.0 - smoothstep(0.35, 1.0, d + (n - 0.5) * 0.6)) * (1.0 - smoothstep(5.0, 16.0, abs(scene_distance(bg_d) - in.distance)));
     let time = frame.eye.w;
     let flicker = noise4(in.quad * 0.55 + o + vec2<f32>(time * 0.31, -time * 0.23), dq, 0.55).g;
     // a film of burning fuel: deep red to orange, the white of the flames above it

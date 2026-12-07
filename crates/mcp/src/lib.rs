@@ -204,6 +204,7 @@ pub struct CaptureResponse {
 pub struct RenderResponse {
     pub summary: String,
     pub map: String,
+    pub quality: nades_control::Quality,
     /// The camera given; none when a view of a throw chose it.
     pub camera: Option<CameraPose>,
     pub image: ImageInfo,
@@ -269,6 +270,9 @@ pub struct StartParams {
     /// Locally packed CS2 map ID, such as de_cache. No path or extension.
     #[serde(default = "default_map")]
     pub map: String,
+    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `high`.
+    #[serde(default)]
+    pub quality: Option<nades_control::Quality>,
 }
 fn default_map() -> String {
     "de_cache".into()
@@ -405,6 +409,9 @@ pub struct VideoParams {
     /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
     #[serde(default)]
     pub encoder: nades_control::video::VideoEncoder,
+    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `high`.
+    #[serde(default)]
+    pub quality: Option<nades_control::Quality>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -463,6 +470,9 @@ pub struct LineupRenderParams {
     /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
     #[serde(default)]
     pub encoder: nades_control::video::VideoEncoder,
+    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `high`.
+    #[serde(default)]
+    pub quality: Option<nades_control::Quality>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -531,6 +541,9 @@ pub struct RenderParams {
     /// Material animation timestamp in seconds. Copy capture metadata to reproduce its animation phase.
     #[serde(default)]
     pub render_time_seconds: f64,
+    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `high`.
+    #[serde(default)]
+    pub quality: Option<nades_control::Quality>,
 }
 fn default_width() -> u32 {
     1138
@@ -653,8 +666,10 @@ impl NadesMcp {
         Parameters(params): Parameters<StartParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        self.state_result(cancellable(&context, self.backend.start(&params.map)).await)
-            .await
+        self.state_result(
+            cancellable(&context, self.backend.start(&params.map, params.quality)).await,
+        )
+        .await
     }
 
     #[tool(description = "Close only the specified agent-owned window and confirm process exit. Repeated stop of the last stopped instance is harmless. Never closes manually opened or previously handed-off windows.", output_schema = output_schema::<StatusResponse>(), annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false))]
@@ -775,6 +790,7 @@ impl NadesMcp {
                 params.height,
                 params.render_time_seconds,
                 params.scene,
+                params.quality,
             ),
         )
         .await
@@ -790,6 +806,7 @@ impl NadesMcp {
                     ),
                     image: image_info(rendered.width, rendered.height, false, &rendered.png_base64),
                     map: rendered.map,
+                    quality: rendered.quality,
                     camera: rendered.camera,
                     render_time_seconds: rendered.render_time_seconds,
                     startup_marks: rendered.startup_marks,
@@ -842,6 +859,7 @@ impl NadesMcp {
             stills: stills.clone(),
             max_megabytes: params.max_megabytes,
             encoder: params.encoder,
+            quality: params.quality,
         };
         let mut status = match self.backend.video_start(request, Some(output)).await {
             Ok(status) => status,
@@ -914,6 +932,7 @@ impl NadesMcp {
             max_megabytes: params.max_megabytes,
             stills: params.stills,
             encoder: params.encoder,
+            quality: params.quality,
         };
         match self.backend.video_start(request, params.output.map(std::path::PathBuf::from)).await {
             Ok(v) => success(v),

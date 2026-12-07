@@ -35,7 +35,7 @@ struct Smoke {
 @group(0) @binding(3) var clamped: sampler;
 @group(0) @binding(4) var repeated: sampler;
 @group(1) @binding(0) var scene_color: texture_2d<f32>;
-@group(1) @binding(1) var scene_depth: texture_depth_2d;
+@group(1) @binding(1) var scene_depth: texture_2d<f32>;
 
 // smoke_volume's settings as the game's material sets them
 const RAY_STEP: f32 = 6.0;
@@ -123,7 +123,9 @@ fn composite(in: Out) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let ro = smoke.eye.xyz;
     let rd = normalize(world_at(ndc, 0.5) - ro);
-    let dz = textureLoad(scene_depth, pixel, 0);
+    let depth_size = vec2<i32>(textureDimensions(scene_depth));
+    let depth_px = clamp(pixel, vec2<i32>(0), depth_size - 1);
+    let dz = textureLoad(scene_depth, depth_px, 0).r;
     var t_scene = 1e20;
     // reversed depth: 0 is the far plane, where nothing was drawn
     if dz > 0.0 {

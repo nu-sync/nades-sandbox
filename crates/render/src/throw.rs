@@ -544,7 +544,7 @@ pub struct SharedThrow {
 }
 
 impl SharedThrow {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, msaa_samples: u32) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("throw"), source: wgpu::ShaderSource::Wgsl(include_str!("throw.wgsl").into()) });
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -576,7 +576,7 @@ impl SharedThrow {
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                 count: None,
             }],
         });
@@ -610,14 +610,20 @@ impl SharedThrow {
             attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4],
         })];
         let patch_buffers = [Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<PatchInstance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4] })];
-        let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vertex: &str, fragment: &str, buffers: &[Option<wgpu::VertexBufferLayout>], blend: Option<wgpu::BlendState>, depth: (bool, wgpu::CompareFunction), cull: Option<wgpu::Face>| {
+        let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vertex: &str, fragment: &str, buffers: &[Option<wgpu::VertexBufferLayout>], blend: Option<wgpu::BlendState>, depth: Option<(bool, wgpu::CompareFunction)>, cull: Option<wgpu::Face>, samples: u32| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some(vertex), compilation_options: Default::default(), buffers },
                 primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: Some(depth.0), depth_compare: Some(depth.1), stencil: Default::default(), bias: Default::default() }),
-                multisample: Default::default(),
+                depth_stencil: depth.map(|(write, compare)| wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fragment), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })] }),
                 multiview_mask: None,
                 cache: None,
@@ -666,16 +672,16 @@ impl SharedThrow {
                 attributes: &wgpu::vertex_attr_array![5 => Uint32],
             }),
         ];
-        let model = pipeline("grenade models", &model_pipeline_layout, "model_vertex", "model", &model_buffers, None, (true, GreaterEqual), None);
-        let view_model = pipeline("view model", &vm_pipeline_layout, "viewmodel_vertex", "model", &vm_buffers, None, (true, GreaterEqual), None);
-        let mesh_opaque = pipeline("throw meshes", &layout, "mesh_vertex", "mesh", &mesh_buffers, None, (true, GreaterEqual), Some(wgpu::Face::Back));
-        let flash_opaque = pipeline("flash star", &layout, "flash_vertex", "mesh", &flash_buffers, None, (true, GreaterEqual), Some(wgpu::Face::Back));
-        let flash_outline = pipeline("flash outline", &layout, "flash_vertex", "mesh", &flash_buffers, None, (true, GreaterEqual), Some(wgpu::Face::Front));
-        let mesh_tube = pipeline("throw tube", &layout, "mesh_vertex", "mesh", &mesh_buffers, Some(over), (false, GreaterEqual), Some(wgpu::Face::Back));
-        let mesh_overlay = pipeline("throw overlay", &layout, "mesh_vertex", "mesh", &mesh_buffers, Some(over), (false, Always), Some(wgpu::Face::Back));
-        let glow = pipeline("throw glow", &layout, "glow_vertex", "glow", &glow_buffers, Some(add), (false, GreaterEqual), None);
-        let sprite = pipeline("fire sprites", &depth_reading, "sprite_vertex", "sprite", &sprite_buffers, Some(premultiplied), (false, GreaterEqual), None);
-        let patch = pipeline("fire ground", &depth_reading, "patch_vertex", "fire_patch", &patch_buffers, Some(premultiplied), (false, GreaterEqual), None);
+        let model = pipeline("grenade models", &model_pipeline_layout, "model_vertex", "model", &model_buffers, None, Some((true, GreaterEqual)), None, msaa_samples);
+        let view_model = pipeline("view model", &vm_pipeline_layout, "viewmodel_vertex", "model", &vm_buffers, None, Some((true, GreaterEqual)), None, msaa_samples);
+        let mesh_opaque = pipeline("throw meshes", &layout, "mesh_vertex", "mesh", &mesh_buffers, None, Some((true, GreaterEqual)), Some(wgpu::Face::Back), msaa_samples);
+        let flash_opaque = pipeline("flash star", &layout, "flash_vertex", "mesh", &flash_buffers, None, Some((true, GreaterEqual)), Some(wgpu::Face::Back), msaa_samples);
+        let flash_outline = pipeline("flash outline", &layout, "flash_vertex", "mesh", &flash_buffers, None, Some((true, GreaterEqual)), Some(wgpu::Face::Front), msaa_samples);
+        let mesh_tube = pipeline("throw tube", &layout, "mesh_vertex", "mesh", &mesh_buffers, Some(over), Some((false, GreaterEqual)), Some(wgpu::Face::Back), msaa_samples);
+        let mesh_overlay = pipeline("throw overlay", &layout, "mesh_vertex", "mesh", &mesh_buffers, Some(over), Some((false, Always)), Some(wgpu::Face::Back), msaa_samples);
+        let glow = pipeline("throw glow", &layout, "glow_vertex", "glow", &glow_buffers, Some(add), Some((false, GreaterEqual)), None, msaa_samples);
+        let sprite = pipeline("fire sprites", &depth_reading, "sprite_vertex", "sprite", &sprite_buffers, Some(premultiplied), None, None, 1);
+        let patch = pipeline("fire ground", &depth_reading, "patch_vertex", "fire_patch", &patch_buffers, Some(premultiplied), None, None, 1);
         let noise = fire::fire_noise();
         let noise = mipmapped(device, queue, "fire noise", &noise, (128, 128), &mips_below(&noise, (128, 128), true)).create_view(&Default::default());
         let palette = texture_2d(device, queue, "fire palette", &fire::palette(), (fire::PALETTE_WIDTH as u32, 6));
@@ -758,8 +764,8 @@ fn texture_2d(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, pixels: &
 }
 
 impl ThrowLayer {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        Self::with_shared(device, Shared::new(SharedThrow::new(device, queue)))
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, msaa_samples: u32) -> Self {
+        Self::with_shared(device, Shared::new(SharedThrow::new(device, queue, msaa_samples)))
     }
 
     pub fn with_shared(device: &wgpu::Device, shared: Shared<SharedThrow>) -> Self {
@@ -1174,6 +1180,15 @@ impl ThrowLayer {
             pass.set_vertex_buffer(0, arcs.meshes.slice(..));
             pass.draw(arcs.overlay.clone(), 0..1);
         }
+    }
+
+    /// Whether `draw_scene` writes to the depth buffer this frame (arc marks, grenades, viewmodel, or flash stars).
+    pub fn writes_depth(&self) -> bool {
+        self.arcs.as_ref().is_some_and(|a| !a.opaque.is_empty())
+            || self.model_instances.as_ref().is_some_and(|(_, n)| *n > 0)
+            || !self.held_drawn.is_empty()
+            || self.flashes.as_ref().is_some_and(|(_, n)| *n > 0)
+            || self.moving.as_ref().is_some_and(|(_, n)| *n > 0)
     }
 
     /// Whether the effects pass has anything of the throw's to draw.

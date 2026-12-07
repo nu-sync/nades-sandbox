@@ -7,6 +7,54 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 
+/// Rendering quality tier (matching `nades_render::Quality`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Quality {
+    /// 512 px textures, 1× MSAA, no AO, fast water.
+    Low,
+    /// 1024 px textures, 1× MSAA, half-res XeGTAO, indoor cubemaps & parallax windows.
+    Medium,
+    /// 1024 px textures, 4× MSAA + sharpened A2C, full-res XeGTAO, complex PBR & refractive water (default).
+    #[default]
+    High,
+    /// 2048 px textures, 4× MSAA, 4×4 XeGTAO, 16× anisotropy.
+    Ultra,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 4] = [Quality::Low, Quality::Medium, Quality::High, Quality::Ultra];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Quality::Low => "low",
+            Quality::Medium => "medium",
+            Quality::High => "high",
+            Quality::Ultra => "ultra",
+        }
+    }
+}
+
+impl std::fmt::Display for Quality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Quality {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(Quality::Low),
+            "medium" | "med" => Ok(Quality::Medium),
+            "high" => Ok(Quality::High),
+            "ultra" => Ok(Quality::Ultra),
+            other => Err(format!("unknown quality '{other}' (expected low, medium, high, or ultra)")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CameraPose {
@@ -98,6 +146,8 @@ pub struct MemoryUsage {
 pub struct AppState {
     pub instance_id: String,
     pub map: String,
+    #[serde(default)]
+    pub quality: Quality,
     pub camera: CameraPose,
     pub scene: SceneSummary,
     pub viewport: Viewport,

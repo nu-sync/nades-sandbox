@@ -28,7 +28,7 @@ pub struct Staged {
 }
 
 /// Puts `scene`'s map on the GPU for frames of `size`, and simulates its throws against the map's collider.
-pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usize>>) -> Result<Staged> {
+pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usize>>, quality: nades_render::Quality) -> Result<Staged> {
     // the colliders' trees and the throws' simulation against them are most of a start: both on one thread beside the
     // map going to the GPU, as a clip's sight collider is (S48), not after it (S55). The smoke is lit from the pack's
     // sun, which is the one the map's composite keeps (`app::toward_sun` reads it from there), sent once the pack is open
@@ -64,7 +64,7 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
     if data.has_shared_textures() && shared_tex.is_none() {
         bail!("{} uses shared textures, but {} is missing (run `nades-pack --shared-textures`)", scene.map, nades_config::shared_textures_pack(crate::assets::packs()).display());
     }
-    let mut map = Map::new(&gpu.device, &gpu.queue, pack, &data, shared_tex, crate::OFFSCREEN_FORMAT, &|_| {});
+    let mut map = Map::new_with_quality(&gpu.device, &gpu.queue, pack, &data, shared_tex, crate::OFFSCREEN_FORMAT, quality.config(), &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
     let (noise, books) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?.context("the effects' thread had no device")?;
     map.composite.set_noise(&gpu.device, &noise);
@@ -149,6 +149,7 @@ pub struct Shot<'a> {
     pub fov: Option<f32>,
     pub arcs: bool,
     pub size: (u32, u32),
+    pub quality: nades_render::Quality,
     pub out: &'a Path,
 }
 
@@ -157,7 +158,7 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     let text = std::fs::read_to_string(shot.scene).with_context(|| format!("reading {}", shot.scene.display()))?;
     let scene = Scene::parse(&text).map_err(|e| anyhow!("{}: {}", shot.scene.display(), e.message))?;
     let k = shot.throw.unwrap_or(0);
-    let mut s = stage(&scene, shot.size, shot.arcs.then_some(shot.throw))?;
+    let mut s = stage(&scene, shot.size, shot.arcs.then_some(shot.throw), shot.quality)?;
     for (i, (b, start)) in s.placed.iter().enumerate() {
         println!("{}", report(i, b, *start));
     }
@@ -197,7 +198,7 @@ pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize) -> Result<()> {
     let text = std::fs::read_to_string(shot.scene).with_context(|| format!("reading {}", shot.scene.display()))?;
     let scene = Scene::parse(&text).map_err(|e| anyhow!("{}: {}", shot.scene.display(), e.message))?;
     let (width, height) = shot.size;
-    let mut s = stage(&scene, shot.size, None)?;
+    let mut s = stage(&scene, shot.size, None, shot.quality)?;
     let mut eye = match shot.setpos {
         Some((setpos, [pitch, yaw], height)) => Eye::from_setpos(setpos, pitch, yaw, height),
         None => view_camera(&s, shot.view.unwrap_or(ViewName::Orbit), shot.throw.unwrap_or(0), shot.time)?,
@@ -334,12 +335,13 @@ fn unpadded(rows: &[u8], row: usize, packed: usize) -> Vec<u8> {
 
 /// A scene's clip as a stream of frames on stdout (PNGs, packed RGBA or NV12: [`Frames`]), with JSON progress on
 /// stderr; stills, when asked for, written as PNGs.
-pub fn render_video(path: &Path, format: Frames) -> Result<()> {
+pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::Quality) -> Result<()> {
     use nades_control::video::{FrameTimings, ProcessUse, Spread, StageTime, VideoRequest, VideoTimings};
     use std::time::Instant;
     let ms = |since: Instant| since.elapsed().as_secs_f64() * 1e3;
     let request: VideoRequest = serde_json::from_slice(&std::fs::read(path)?)?;
     let request = request.validated().map_err(|e| anyhow!("{}: {}", e.code, e.message))?;
+    let quality = request.quality.map(crate::render_quality).unwrap_or(default_quality);
     let (width, height) = (request.width, request.height);
     if format == Frames::Nv12 && height < nades_control::video::NV12_MIN_HEIGHT {
         bail!("NV12 frames need at least {} rows: ask for RGBA", nades_control::video::NV12_MIN_HEIGHT);
@@ -359,7 +361,7 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
         let map = request.scene.map.clone();
         std::thread::spawn(move || crate::assets::sight(&map))
     });
-    let mut s = stage(&request.scene, (width, height), request.arcs.then_some(strong))?;
+    let mut s = stage(&request.scene, (width, height), request.arcs.then_some(strong), quality)?;
     mark("stage: the map on the GPU, the throws simulated", &mut setup);
     for (i, (b, start)) in s.placed.iter().enumerate() {
         eprintln!("{}", report(i, b, *start));
@@ -723,7 +725,7 @@ mod tests {
         for (map, feet, pitch, yaw) in [("de_anubis", [837.97, -763.97, -11.97], -13.82, 151.83), ("de_mirage", [1296.0, 32.0, -167.97], -28.89, -166.0)] {
             let mut scene = Scene::new(map);
             scene.throws = [Grenade::Smoke, Grenade::Molotov, Grenade::Flash, Grenade::He].into_iter().map(|g| SceneThrow { movement: Movement::Jumpthrow, ..SceneThrow::new(g, feet, pitch, yaw) }).collect();
-            let s = stage(&scene, (64, 36), None).unwrap();
+            let s = stage(&scene, (64, 36), None, nades_render::Quality::High).unwrap();
             let colliders = crate::assets::colliders(map).ok();
             assert!(colliders.is_some(), "{map} has no colliders");
             let sun = crate::app::toward_sun(&s.map);
@@ -753,7 +755,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // the map drawn from above, then (after new targets, as a kept map shown again gets) from the orbit
         let shown = |again: bool| -> Vec<u8> {
-            let mut s = stage(&scene, size, None).unwrap();
+            let mut s = stage(&scene, size, None, nades_render::Quality::High).unwrap();
             draw(&mut s, &Eye::from_setpos([0.0, 0.0, 6000.0], 89.0, 0.0, 64.0), t, 0.0);
             if again {
                 s.targets = s.map.targets(&s.gpu.device, &s.gpu.queue, size.0, size.1);

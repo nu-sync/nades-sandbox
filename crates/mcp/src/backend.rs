@@ -39,6 +39,7 @@ pub struct Snapshot {
 pub struct RenderedView {
     pub png_base64: String,
     pub map: String,
+    pub quality: nades_control::Quality,
     pub camera: Option<CameraPose>,
     pub width: u32,
     pub height: u32,
@@ -191,7 +192,11 @@ impl Backend {
         Ok(path)
     }
 
-    pub async fn start(&self, map: &str) -> Result<AppState, ControlError> {
+    pub async fn start(
+        &self,
+        map: &str,
+        quality: Option<nades_control::Quality>,
+    ) -> Result<AppState, ControlError> {
         let mutation = self.mutation().await?;
         let this = self.clone();
         let map = map.to_owned();
@@ -199,7 +204,7 @@ impl Backend {
         let mut guard = StartCancellation(Some(cancel));
         let result = tokio::spawn(async move {
             let _mutation = mutation;
-            this.start_locked(&map, Some(cancellation)).await
+            this.start_locked(&map, quality, Some(cancellation)).await
         })
         .await
         .map_err(join_error)?;
@@ -210,6 +215,7 @@ impl Backend {
     async fn start_locked(
         &self,
         map: &str,
+        quality: Option<nades_control::Quality>,
         mut cancellation: Option<watch::Receiver<bool>>,
     ) -> Result<AppState, ControlError> {
         if self.0.detached.load(Ordering::Acquire) {
@@ -257,8 +263,12 @@ impl Backend {
             session.last_error = None;
             session.log_path = Some(log_path);
         }
-        let spawned = Command::new(&self.0.config.sandbox_binary)
-            .args(["--control-stdio", "--instance-id", &id, "--map", map])
+        let mut cmd = Command::new(&self.0.config.sandbox_binary);
+        cmd.args(["--control-stdio", "--instance-id", &id, "--map", map]);
+        if let Some(q) = quality {
+            cmd.args(["--quality", q.name()]);
+        }
+        let spawned = cmd
             .env("NADES_PACK", &path)
             .env("NADES_SANDBOX_PACKS", &self.0.config.packs_dir)
             .env(
@@ -690,7 +700,7 @@ impl Backend {
             let restarted = current.map != map;
             let state = if restarted {
                 this.stop_locked(&instance_id).await?;
-                this.start_locked(&map, Some(cancellation.clone())).await?
+                this.start_locked(&map, Some(current.quality), Some(cancellation.clone())).await?
             } else {
                 current
             };
@@ -792,6 +802,7 @@ impl Backend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn render(
         &self,
         map: &str,
@@ -800,6 +811,7 @@ impl Backend {
         height: u32,
         render_time_seconds: f64,
         scene: Option<SceneShot>,
+        quality: Option<nades_control::Quality>,
     ) -> Result<RenderedView, ControlError> {
         if width == 0
             || height == 0
@@ -864,6 +876,9 @@ impl Backend {
             .arg("--render")
             .arg(&out)
             .args(["--map", map, "--render-time", &render_time_seconds.to_string(), "--size", &format!("{width}x{height}")]);
+        if let Some(q) = quality {
+            command.args(["--quality", q.name()]);
+        }
         if let Some(camera) = &camera {
             let position = camera.position.map(|v| v.to_string()).join(",");
             let angles = format!("{},{}", camera.pitch_degrees, camera.yaw_degrees);
@@ -931,6 +946,7 @@ impl Backend {
         Ok(RenderedView {
             png_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
             map: map.to_owned(),
+            quality: quality.unwrap_or_default(),
             camera,
             width,
             height,
@@ -1264,6 +1280,7 @@ mod tests {
         let state = AppState {
             instance_id: "replaced-by-child".into(),
             map: "de_cache".into(),
+            quality: nades_control::Quality::default(),
             camera: CameraPose {
                 position: [0.0; 3],
                 pitch_degrees: 0.0,
@@ -1375,7 +1392,7 @@ for line in sys.stdin:
     async fn stopped_reply_does_not_mask_a_nonzero_shutdown_exit() {
         let root = tempfile::tempdir().unwrap();
         let backend = responding_child(root.path(), "sys.exit(7)");
-        let state = backend.start("de_cache").await.unwrap();
+        let state = backend.start("de_cache", None).await.unwrap();
         let live = backend.0.session.lock().await.live.clone().unwrap();
         let failure = backend.stop(&state.instance_id).await.unwrap_err();
         assert_eq!(failure.code, "app_exit_failed");
@@ -1399,8 +1416,8 @@ for line in sys.stdin:
         let other_root = tempfile::tempdir().unwrap();
         let backend = responding_child(root.path(), "time.sleep(60)");
         let other = responding_child(other_root.path(), "sys.exit(0)");
-        let state = backend.start("de_cache").await.unwrap();
-        let other_state = other.start("de_cache").await.unwrap();
+        let state = backend.start("de_cache", None).await.unwrap();
+        let other_state = other.start("de_cache", None).await.unwrap();
         let live = backend.0.session.lock().await.live.clone().unwrap();
         let failure = backend.stop(&state.instance_id).await.unwrap_err();
         assert_eq!(failure.code, "app_stop_forced");
@@ -1453,13 +1470,13 @@ for line in sys.stdin:
     print(json.dumps({"type":"reply","id":request["id"],"result":{"Ok":{"kind":"state","state":state}}}), flush=True)
 "#;
         std::fs::write(&backend.0.config.sandbox_binary, script).unwrap();
-        let first = backend.start("de_cache").await.unwrap();
+        let first = backend.start("de_cache", None).await.unwrap();
         std::fs::write(root.path().join("ui-map"), "de_mirage").unwrap();
         assert_eq!(
-            backend.start("de_cache").await.unwrap_err().code,
+            backend.start("de_cache", None).await.unwrap_err().code,
             "already_running"
         );
-        let reused = backend.start("de_mirage").await.unwrap();
+        let reused = backend.start("de_mirage", None).await.unwrap();
         assert_eq!(reused.instance_id, first.instance_id);
         assert_eq!(reused.map, "de_mirage");
         assert_eq!(
@@ -1489,7 +1506,7 @@ for line in sys.stdin:
         let root = tempfile::tempdir().unwrap();
         let backend = mock_child(root.path(), false);
         let start_backend = backend.clone();
-        let startup = tokio::spawn(async move { start_backend.start("de_cache").await });
+        let startup = tokio::spawn(async move { start_backend.start("de_cache", None).await });
         let live = wait_live(&backend).await;
         startup.abort();
         let _ = startup.await;
@@ -1525,7 +1542,7 @@ for line in sys.stdin:
         let root = tempfile::tempdir().unwrap();
         let backend = mock_child(root.path(), true);
         let start_backend = backend.clone();
-        let startup = tokio::spawn(async move { start_backend.start("de_cache").await });
+        let startup = tokio::spawn(async move { start_backend.start("de_cache", None).await });
         let live = wait_live(&backend).await;
         backend.detach().await;
         assert!(live.child.lock().await.try_wait().unwrap().is_none());
@@ -1546,7 +1563,7 @@ for line in sys.stdin:
         let backend = mock_child(root.path(), false);
         let session = backend.0.session.lock().await;
         let start_backend = backend.clone();
-        let startup = tokio::spawn(async move { start_backend.start("de_cache").await });
+        let startup = tokio::spawn(async move { start_backend.start("de_cache", None).await });
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
         let detach_backend = backend.clone();
@@ -1574,7 +1591,7 @@ for line in sys.stdin:
         };
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            backend.render("de_cache", Some(camera), 100, 100, 0.0, None),
+            backend.render("de_cache", Some(camera), 100, 100, 0.0, None, None),
         )
         .await
         .expect("busy is immediate");
@@ -1647,21 +1664,21 @@ for line in sys.stdin:
             vertical_fov_degrees: 73.739_8,
         };
         let failure = backend
-            .render("de_cache", Some(camera), 0, 640, 0.0, None)
+            .render("de_cache", Some(camera), 0, 640, 0.0, None, None)
             .await
             .unwrap_err();
         assert_eq!(failure.code, "invalid_render");
         // a map render needs a camera; a scene's render a camera or a view of one of its throws, on its own map
-        let failure = backend.render("de_cache", None, 640, 360, 0.0, None).await.unwrap_err();
+        let failure = backend.render("de_cache", None, 640, 360, 0.0, None, None).await.unwrap_err();
         assert_eq!(failure.code, "invalid_render");
         let shot = |map: &str, throws: usize, throw: Option<usize>| {
             let throw_input = nades_control::scene::ThrowInput::from(nades_control::scene::SceneThrow::new(nades_control::scene::Grenade::Smoke, [0.0; 3], 0.0, 0.0));
             let scene = nades_control::scene::SceneInput { format: None, version: None, map: map.into(), throws: vec![throw_input; throws] };
             Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, arcs: false })
         };
-        assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_mirage", 1, None)).await.unwrap_err().code, "invalid_render");
-        assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_cache", 0, None)).await.unwrap_err().code, "invalid_render");
-        assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_cache", 1, Some(1))).await.unwrap_err().code, "invalid_throw");
+        assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_mirage", 1, None), None).await.unwrap_err().code, "invalid_render");
+        assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_cache", 0, None), None).await.unwrap_err().code, "invalid_render");
+        assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_cache", 1, Some(1)), None).await.unwrap_err().code, "invalid_throw");
         assert!(!root.path().join("runs").exists());
         assert_eq!(backend.status().await.lifecycle, "stopped");
     }

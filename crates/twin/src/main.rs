@@ -135,7 +135,7 @@ fn main() -> Result<()> {
     }
     let cfg = args.quality.config();
     let t_load = start.elapsed().as_secs_f64() * 1e3;
-    let map = TwinMap::new(&gpu.device, &gpu.queue, pack, &scene, shared_source.as_deref(), OFFSCREEN_FORMAT, cfg);
+    let map = TwinMap::new(&gpu.device, &gpu.queue, pack, &scene, shared_source, OFFSCREEN_FORMAT, cfg);
     let t_upload = start.elapsed().as_secs_f64() * 1e3;
 
     let (width, height) = args.size;

@@ -30,3 +30,14 @@ fn resolve_1x(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_depth, id.xy, vec4<f32>(d, 0.0, 0.0, 1.0));
     textureStore(out_normal, id.xy, vec4<f32>(vn, valid));
 }
+
+// Depth-only 1x copy used on Low (no prepass/normals allocated) and after forward depth writers on Medium.
+@compute @workgroup_size(8, 8)
+fn resolve_depth_1x(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(out_depth);
+    if id.x >= size.x || id.y >= size.y {
+        return;
+    }
+    let d = textureLoad(single_depth, vec2<i32>(id.xy), 0);
+    textureStore(out_depth, id.xy, vec4<f32>(d, 0.0, 0.0, 1.0));
+}

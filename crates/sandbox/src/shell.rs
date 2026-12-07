@@ -28,6 +28,7 @@ pub const BOTTOM: f32 = 46.0;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Map(String),
+    Quality(nades_render::Quality),
     Copy(String),
     /// The throw tool's settings.
     Tool(Tool),
@@ -53,6 +54,7 @@ pub enum Action {
 pub struct Status<'a> {
     pub map: &'a str,
     pub maps: &'a [String],
+    pub quality: nades_render::Quality,
     pub notice: Option<&'a str>,
     /// One line of timings: the first frame, the maps on the GPU.
     pub timings: String,
@@ -69,7 +71,7 @@ pub struct Status<'a> {
 impl<'a> Status<'a> {
     /// The shell before anything is read: for laying it out once while the window is made.
     pub fn empty(map: &'a str, maps: &'a [String]) -> Self {
-        Self { map, maps, notice: None, timings: String::new(), loading_map: None, copied: false, scene: None, practice: None, free: true }
+        Self { map, maps, quality: nades_render::Quality::High, notice: None, timings: String::new(), loading_map: None, copied: false, scene: None, practice: None, free: true }
     }
 }
 
@@ -156,6 +158,24 @@ fn top_bar(ui: &mut egui::Ui, status: &Status<'_>, actions: &mut Vec<Action>) {
                 for map in status.maps {
                     if ui.selectable_label(map == status.map, map).clicked() && map != status.map {
                         actions.push(Action::Map(map.clone()));
+                    }
+                }
+            });
+            let quality_label = match status.quality {
+                nades_render::Quality::Low => "Low",
+                nades_render::Quality::Medium => "Medium",
+                nades_render::Quality::High => "High",
+                nades_render::Quality::Ultra => "Ultra",
+            };
+            egui::ComboBox::from_id_salt("quality").selected_text(quality_label).width(78.0).show_ui(ui, |ui| {
+                for (q, label, hint) in [
+                    (nades_render::Quality::Low, "Low", "512 px, 1× MSAA, no AO, fast water"),
+                    (nades_render::Quality::Medium, "Medium", "1024 px, 1× MSAA, half-res XeGTAO"),
+                    (nades_render::Quality::High, "High", "1024 px, 4× MSAA, full-res XeGTAO (default)"),
+                    (nades_render::Quality::Ultra, "Ultra", "2048 px, 4× MSAA, 4×4 XeGTAO, 16× AF"),
+                ] {
+                    if ui.selectable_label(q == status.quality, label).on_hover_text(hint).clicked() && q != status.quality {
+                        actions.push(Action::Quality(q));
                     }
                 }
             });

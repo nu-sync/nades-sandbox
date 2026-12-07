@@ -8,7 +8,7 @@ const NONE: u32 = 0xffffffffu;
 const PI: f32 = 3.14159265;
 const LUMA: vec3<f32> = vec3<f32>(0.2125, 0.7154, 0.0721);
 
-// Frame.quality_flags.x bits (mirrors crates/twin/src/quality.rs)
+// Frame.quality_flags.x bits (mirrors crates/render/src/quality.rs)
 const Q_AO: u32 = 1u << 0u;
 const Q_AO_MULTI_BOUNCE: u32 = 1u << 1u;
 const Q_SPECULAR_AO: u32 = 1u << 2u;
@@ -22,7 +22,7 @@ const Q_INDOOR_CUBEMAPS: u32 = 1u << 9u;
 const Q_INDOOR_LIGHTS: u32 = 1u << 10u;
 const Q_DETAIL_TEX: u32 = 1u << 11u;
 
-// Material.info.z flags (mirrors crates/twin/src/renderer.rs)
+// Material.info.z flags (mirrors crates/render/src/map.rs)
 const MODEL_TINT_1: u32 = 1u;
 const NEW_BLENDING: u32 = 8u;
 const UV2_1: u32 = 16u;
@@ -78,6 +78,12 @@ struct Frame {
     // x: quality feature flags, y: debug mode (0=shaded, 1=ao, 2=normals, 3=depth, 4=albedo, 5=ibl, 6=lights),
     // z: prepass active (1/0), w: indoor light count
     quality_flags: vec4<u32>,
+    // Dynamic throw point light (fire, flash, HE): xyz position in scene metres, w intensity (candela)
+    point: vec4<f32>,
+    // rgb linear colour, w outer distance in Hammer units (0 = infinite)
+    point_color: vec4<f32>,
+    // x decay exponent, y INCH (0.0254 m/HU), zw unused
+    point_falloff: vec4<f32>,
 }
 
 struct ProbeVolume {

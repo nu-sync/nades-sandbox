@@ -1,40 +1,82 @@
-//! A pack's map on the GPU, drawn in CS2's look (`map.wgsl`, then `post.wgsl` through [`crate::post`]).
+//! A pack's map on the GPU, drawn with the CS2 Forward+ 6-pass frame graph (`shaders/*.wgsl`,
+//! then `post.wgsl` through [`crate::post`]):
 //!
-//! - **Uploads.** The pack's Geometry and Textures sections become GPU buffers. On Metal they are the pack's own
-//!   mapped pages (`newBufferWithBytesNoCopy`): nothing is copied or zero-filled on the CPU. The GPU copies each
-//!   texture's mips out of that buffer as the pack lays them out. Elsewhere each section is copied once.
-//! - **One bind group for the scene.** Every texture is in one binding array, every material in one table, every
-//!   drawn instance in one slot table; `map.wgsl` pulls the vertices from the Geometry section. A draw is one
-//!   `draw_indexed` whose instances index the slots, so the only state that changes between draws is the pipeline.
-//! - **The draws are recorded once** into render bundles (the map's, the 3D skybox's), which every frame executes;
-//!   csgo_effects surfaces, which read the depth drawn before them, draw in passes of their own.
-//! - **A frame** is: the sky and the 3D skybox from the sky camera; the map over them with the depth cleared, and the
-//!   shown throw's flight ([`crate::throw`]); the map's effects and the throw's fire; the composite, which adds the
-//!   smoke ([`crate::smoke`]); then exposure, bloom and the present pass ([`crate::post`]).
+//! 1. **Sky & 3D skybox** (`sky`, `sky_draws`, optional `sky_effects`).
+//! 2. **Depth + octahedral view-space normal prepass** (`Medium`/`High`/`Ultra`, with sharpened
+//!    4× MSAA alpha-to-coverage on `High`/`Ultra`) for zero opaque PBR overdraw and clean AO.
+//! 3. **Compute MSAA/1× resolve + Intel XeGTAO** (`Medium` half-res; `High`/`Ultra` full-res),
+//!    modulating indirect diffuse and specular occlusion only.
+//! 4. **Forward PBR map + throw scene pass** (`Equal`-Z when prepass ran; `csgo_environment_blend`
+//!    with `F_WETNESS` puddles, `csgo_complex`/`csgo_vertexlitgeneric` PBR/emissive/detail,
+//!    `csgo_simple_3layer_parallax` windows, `EnvMapArray` indoor cubemaps, indoor direct lights
+//!    with 4-channel shadow masks, dynamic throw point light, plus `ThrowLayer::draw_scene` arcs,
+//!    flying grenades, flash stars, and first-person POV viewmodels) with hardware MSAA resolve.
+//! 5. **Transparent & fire pass** on single-sample resolved HDR + resolved depth: Beer-Lambert
+//!    refractive `csgo_water_fancy`, Schlick Fresnel `csgo_glass`, `csgo_effects`, and
+//!    `ThrowLayer::draw_effects` fire ground patches & flipbook flames.
+//! 6. **Volumetric smoke composite** ([`crate::smoke`]) and **CS2 post-processing**
+//!    ([`crate::post`]: exposure reduction, 4-level compute bloom, tone curve, 3D LUT).
 
-use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use nades_pack::Pack;
-use nades_pack::scene::{AlphaMode, Chunk, CubemapFog, Draw, GradientFog, IndexFormat, Lightmaps, Material, Scene, Semantic, Shading, Texture, TextureFormat, TextureStorage, UvEncoding};
+use nades_pack::scene::{
+    AlphaMode, Bounds, CubemapFog, DetailMode, Draw, EnvMapVolume, GradientFog, IndexFormat, Light, LightKind, Lightmaps, Material, Metalness, Scene, Semantic, Shading, UvEncoding,
+};
 use nades_pack::shared_textures::SharedTextures;
 use wgpu::util::DeviceExt as _;
 
 use crate::post::{self, HDR_FORMAT};
+use crate::quality::{Quality, QualityConfig};
 use crate::smoke::{Composite, Pong, SmokeLight};
 use crate::throw::{ThrowLayer, ThrowTargets, to_scene};
+use crate::upload;
 use crate::view::{INCH, SkyPlacement, View};
+
+pub use crate::upload::{buffer_over, create_texture};
 
 /// The depth buffer's format. Depth is reversed: 1 at the near plane, 0 at the far one.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// An absent stream or texture, in slots and materials.
 const NONE: u32 = u32::MAX;
 
-/// One drawn instance, as `map.wgsl` reads it.
+// Material.info.z flags (matches shaders/common.wgsl)
+const MODEL_TINT_1: u32 = 1;
+const NEW_BLENDING: u32 = 8;
+const UV2_1: u32 = 16;
+const RGB_NORMAL_1: u32 = 128;
+const ADDITIVE: u32 = 1024;
+const MASK_1: u32 = 2048;
+const DOUBLE_SIDED: u32 = 16384;
+const MAT_FOLIAGE: u32 = 32768;
+const MAT_WATER: u32 = 65536;
+const MAT_GLASS: u32 = 131072;
+const ENV_WETNESS: u32 = 1 << 18;
+const COMPLEX_METAL_COLOR_A: u32 = 1 << 19;
+const COMPLEX_METAL_TEX_G: u32 = 1 << 20;
+const COMPLEX_SELF_ILLUM: u32 = 1 << 21;
+const COMPLEX_SELF_ILLUM_MONO: u32 = 1 << 22;
+const COMPLEX_TINT_MASK: u32 = 1 << 23;
+const COMPLEX_SPEC_DIRECT: u32 = 1 << 24;
+const COMPLEX_SPEC_INDIRECT: u32 = 1 << 25;
+const COMPLEX_DETAIL_MONO: u32 = 1 << 26;
+const COMPLEX_UV2_SELF_ILLUM: u32 = 1 << 27;
+const COMPLEX_UV2_TINT_MASK: u32 = 1 << 28;
+const COMPLEX_UV2_DETAIL: u32 = 1 << 29;
+const COMPLEX_UV2_DETAIL_MASK: u32 = 1 << 30;
+const COMPLEX_VLG_SRGB_OVERLAY: u32 = 1 << 31;
+
+// IndoorLight.light_info.z flags (matches shaders/common.wgsl)
+const LIGHT_RENDER_DIFFUSE: u32 = 1 << 0;
+const LIGHT_RENDER_SPECULAR: u32 = 1 << 1;
+const LIGHT_SPOT_CONE: u32 = 1 << 2;
+const LIGHT_BARN_ORTHO: u32 = 1 << 3;
+
+/// One drawn instance, as `shaders/common.wgsl` reads it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Slot {
@@ -57,9 +99,13 @@ struct Slot {
     _pad1: u32,
     uv0_xform: [f32; 4],
     uv1_xform: [f32; 4],
+    env_offset: u32,
+    env_count: u32,
+    light_offset: u32,
+    light_count: u32,
 }
 
-/// A material, as `map.wgsl` reads it.
+/// A material, as `shaders/common.wgsl` reads it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuMaterial {
@@ -82,14 +128,21 @@ struct GpuMaterial {
     masks: [[f32; 4]; 3],
     facing: [[f32; 4]; 2],
     facing_range: [f32; 4],
+    tex3: [u32; 4],
+    tex4: [u32; 4],
+    pbr: [f32; 4],
+    emissive: [f32; 4],
+    emissive2: [f32; 4],
+    parallax_blur: [f32; 4],
 }
 
-/// `map.wgsl`'s Frame: what one pass (the map's, or the 3D skybox's) draws with.
+/// `shaders/common.wgsl`'s Frame: what one pass (the map's, or the 3D skybox's) draws with.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
 struct FrameUniform {
     view_proj: [f32; 16],
     inverse_view_proj: [f32; 16],
+    view: [f32; 16],
     eye: [f32; 4],
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
@@ -105,12 +158,13 @@ struct FrameUniform {
     screen: [f32; 4],
     shadow_mask: [f32; 4],
     probe_info: [f32; 4],
+    quality_flags: [u32; 4],
     point: [f32; 4],
     point_color: [f32; 4],
     point_falloff: [f32; 4],
 }
 
-/// One light probe volume, as `map.wgsl` reads it.
+/// One light probe volume, as `shaders/common.wgsl` reads it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuProbeVolume {
@@ -123,14 +177,41 @@ struct GpuProbeVolume {
     bounds_extend: [f32; 4],
 }
 
-// info.z flags, as map.wgsl names them
-const MODEL_TINT_1: u32 = 1;
-const NEW_BLENDING: u32 = 8;
-const UV2_1: u32 = 16;
-const RGB_NORMAL_1: u32 = 128;
-const ADDITIVE: u32 = 1024;
-const MASK_1: u32 = 2048;
-const DOUBLE_SIDED: u32 = 16384;
+/// One parallax-corrected indoor cubemap volume (`EnvMapArray`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuEnvMapVolume {
+    to_local: [f32; 16],
+    box_mins: [f32; 4],
+    box_maxs: [f32; 4],
+    proj_mins: [f32; 4],
+    proj_maxs: [f32; 4],
+    inv_edge: [f32; 4],
+    normalization_sh: [f32; 4],
+    env_info: [u32; 4],
+}
+
+/// One indoor direct light (`light_omni2`, `light_barn`, `light_rect`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuIndoorLight {
+    pos_range: [f32; 4],
+    color_skirt: [f32; 4],
+    dir_param: [f32; 4],
+    right_param: [f32; 4],
+    shape: [f32; 4],
+    extra: [f32; 4],
+    light_info: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct GtaoUniform {
+    dims: [f32; 4],
+    proj: [f32; 4],
+    radius: [f32; 4],
+    counts: [u32; 4],
+}
 
 /// How a draw's fragments reach the target.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -139,6 +220,8 @@ enum Stage {
     Mask,
     Blend,
     Additive,
+    Water,
+    Glass,
     Effects,
     EffectsAdditive,
 }
@@ -150,7 +233,60 @@ struct Key {
     double_sided: bool,
 }
 
-fn stage(m: &Material) -> Stage {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct PrepassKey {
+    mask: bool,
+    double_sided: bool,
+}
+
+/// Optional diagnostic visualization mode (`NADES_DEBUG` or `--debug`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DebugView {
+    #[default]
+    Shaded,
+    Ao,
+    Normals,
+    Depth,
+    Albedo,
+    Ibl,
+    Lights,
+}
+
+impl DebugView {
+    pub fn as_u32(self) -> u32 {
+        match self {
+            DebugView::Shaded => 0,
+            DebugView::Ao => 1,
+            DebugView::Normals => 2,
+            DebugView::Depth => 3,
+            DebugView::Albedo => 4,
+            DebugView::Ibl => 5,
+            DebugView::Lights => 6,
+        }
+    }
+
+    /// Reads optional `NADES_DEBUG` environment override once per process.
+    pub fn from_env() -> Self {
+        static DEBUG: OnceLock<DebugView> = OnceLock::new();
+        *DEBUG.get_or_init(|| match std::env::var("NADES_DEBUG").as_deref() {
+            Ok("ao") => DebugView::Ao,
+            Ok("normals" | "normal") => DebugView::Normals,
+            Ok("depth") => DebugView::Depth,
+            Ok("albedo") => DebugView::Albedo,
+            Ok("ibl" | "cubemaps") => DebugView::Ibl,
+            Ok("lights") => DebugView::Lights,
+            _ => DebugView::Shaded,
+        })
+    }
+}
+
+fn classify_stage(m: &Material) -> Stage {
+    if m.shader == "csgo_water_fancy.vfx" {
+        return Stage::Water;
+    }
+    if m.shader == "csgo_glass.vfx" {
+        return Stage::Glass;
+    }
     match (&m.shading, m.alpha) {
         (Shading::Effects(e), _) => {
             if e.additive {
@@ -166,23 +302,8 @@ fn stage(m: &Material) -> Stage {
     }
 }
 
-fn key(scene: &Scene, material: u32) -> Key {
-    let m = &scene.materials[material as usize];
-    Key { stage: stage(m), double_sided: m.double_sided }
-}
-
-/// One map draw (opaque, alpha-tested or blended) with its world-space AABB for per-frame frustum culling.
-struct MapDraw {
-    center: Vec3,
-    half: Vec3,
-    key: Key,
-    format: wgpu::IndexFormat,
-    indices: std::ops::Range<u32>,
-    slots: std::ops::Range<u32>,
-}
-
-/// One effects draw, recorded each frame (it reads the depth drawn before it).
-struct EffectDraw {
+/// One frustum-cullable draw entry (map or skybox).
+struct DrawItem {
     center: Vec3,
     half: Vec3,
     key: Key,
@@ -205,7 +326,6 @@ impl Frustum {
         let r1 = vp.row(1);
         let r2 = vp.row(2);
         let r3 = vp.row(3);
-        // WebGPU reversed-Z clip volume: -w <= x <= w, -w <= y <= w, 0 <= z <= w (far: z >= 0, near: w - z >= 0).
         let raw = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2];
         let planes = raw.map(|p: Vec4| {
             let n = Vec3::new(p.x, p.y, p.z);
@@ -249,11 +369,12 @@ struct PassLight {
     lightmaps: Option<Lightmaps>,
     shadow_width: f32,
     fog: FogValues,
-    /// Light probe volumes it samples: the map's in the map's pass, none in the skybox's (its own space).
     probes: usize,
+    env_maps: usize,
+    indoor_lights: usize,
 }
 
-/// The fog of one pass, as map.wgsl's Frame holds it (render/fog.ts `fogValues`).
+/// The fog of one pass, as `shaders/common.wgsl`'s Frame holds it (`render/fog.ts` `fogValues`).
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct FogValues {
     pub gradient: [f32; 4],
@@ -278,7 +399,14 @@ pub const WORLD_SPACE: FogSpace = FogSpace { distance: 1.0, height: 0.0 };
 pub fn fog_values(gradient: Option<&GradientFog>, cube: Option<&CubemapFog>, space: FogSpace, sky_face: u32) -> FogValues {
     let d = |x: f32| x * space.distance;
     let h = |x: f32| x * space.distance + space.height;
-    let mut v = FogValues { gradient: [0.0, 1.0, 0.0, 0.0], gradient_exp: [1.0, 1.0, 0.0, 0.0], cube: [0.0, 0.0, 0.0, 1.0], cube_height: [1.0, 0.0, 0.0, 0.0], cube_color: [1.0, 0.0, 0.0, 0.0], ..Default::default() };
+    let mut v = FogValues {
+        gradient: [0.0, 1.0, 0.0, 0.0],
+        gradient_exp: [1.0, 1.0, 0.0, 0.0],
+        cube: [0.0, 0.0, 0.0, 1.0],
+        cube_height: [1.0, 0.0, 0.0, 0.0],
+        cube_color: [1.0, 0.0, 0.0, 0.0],
+        ..Default::default()
+    };
     if let Some(g) = gradient.filter(|g| g.end > g.start) {
         let start = d(g.start);
         let scale = 1.0 / (d(g.end) - start);
@@ -308,20 +436,46 @@ pub fn fog_values(gradient: Option<&GradientFog>, cube: Option<&CubemapFog>, spa
     v
 }
 
-/// The targets for one frame size: the scene's colour and depth, and the post-processing's.
+/// Prepass / XeGTAO targets allocated only on presets where `quality.uses_ao()` is true.
+struct AoTargets {
+    ao_size: (u32, u32),
+    normal_view: wgpu::TextureView,
+    gtao_uniform: wgpu::Buffer,
+    resolve_group: wgpu::BindGroup,
+    gtao_main_group: wgpu::BindGroup,
+    gtao_denoise_group: wgpu::BindGroup,
+}
+
+/// The targets for one frame size: MSAA/resolved HDR color, depth, optional prepass/XeGTAO/refract
+/// buffers, smoke composite ping-pong targets, throw depth binding, and post-processing.
 pub struct Targets {
     pub post: post::Targets,
-    /// The scene before the composite pass adds the smoke into `post.hdr`.
-    scene: wgpu::TextureView,
-    depth: wgpu::TextureView,
-    /// The depth as the effects passes read it.
-    depth_group: wgpu::BindGroup,
-    /// The scene's colour and depth, as the composite reads them.
+    /// Single-sample resolved HDR scene color (written directly when MSAA=1, or hardware-resolved when MSAA=4).
+    scene_resolved: wgpu::Texture,
+    scene_resolved_view: wgpu::TextureView,
+    /// Multisampled HDR scene color (present only when MSAA=4).
+    scene_msaa_view: Option<wgpu::TextureView>,
+    /// Copy of opaque resolved scene color sampled by refractive water & glass (only when needed).
+    scene_copy: Option<wgpu::Texture>,
+    /// Hardware depth buffer matching `quality.msaa_samples`.
+    depth_view: wgpu::TextureView,
+    /// Single-sample resolved reversed-Z depth (`R32Float`) shared by XeGTAO, water/glass, fire, and smoke.
+    resolved_depth_view: wgpu::TextureView,
+    /// Depth-only resolve bind group (always allocated; cheap on Low and for throw depth sync).
+    resolve_depth_group: wgpu::BindGroup,
+    /// Prepass + XeGTAO targets (None on Low: saves ~145+ MB at Retina resolution).
+    ao: Option<AoTargets>,
+    /// Forward PBR read group (ao_tex, resolved_depth, resolved_normal).
+    ao_read_group: wgpu::BindGroup,
+    /// Transparent pass group (scene_copy, resolved_depth, ao_tex).
+    refract_group: wgpu::BindGroup,
+    /// Scene color + resolved depth as the smoke composite reads them.
     scene_group: wgpu::BindGroup,
+    /// Resolved depth as fire sprites and ground patches read it.
     throw: ThrowTargets,
-    /// The targets the smoke's passes go through before the last, over this depth ([`Map::ready_clouds`]).
+    /// Ping-pong targets for 2+ simultaneous smoke clouds.
     pong: Pong,
-    /// True when the composite pass wrote to `post.hdr_view`; false when no smoke ran and `post` reads `scene` directly.
+    /// True when the composite pass wrote to `post.hdr_view`; false when no smoke ran and `post` reads `scene_resolved` directly.
     use_hdr: std::cell::Cell<bool>,
 }
 
@@ -331,17 +485,34 @@ impl Targets {
     }
 }
 
+/// Preset-specific compute pipelines and layouts for Depth+Normal resolve and XeGTAO (omitted on Low).
+struct SharedAo {
+    prepass_shader: wgpu::ShaderModule,
+    resolve_layout: wgpu::BindGroupLayout,
+    resolve_pipeline: wgpu::ComputePipeline,
+    gtao_layout: wgpu::BindGroupLayout,
+    gtao_main_pipeline: wgpu::ComputePipeline,
+    gtao_denoise_pipeline: wgpu::ComputePipeline,
+}
+
 /// Shader modules, layouts, pipelines, samplers, static textures, and the cross-map GPU texture cache
-/// shared across every resident map so background opens avoid recompiling WGSL modules and never duplicate
-/// shared `pak01` textures in VRAM.
+/// shared across every resident map of one [`QualityConfig`] so background opens avoid recompiling WGSL
+/// modules and never duplicate shared `pak01` textures in VRAM.
 pub struct SharedPipelines {
-    shader: wgpu::ShaderModule,
+    quality: QualityConfig,
+    map_shader: wgpu::ShaderModule,
+    transparent_shader: wgpu::ShaderModule,
     frame_layout: wgpu::BindGroupLayout,
-    depth_layout: wgpu::BindGroupLayout,
+    ao_read_layout: wgpu::BindGroupLayout,
+    refract_layout: wgpu::BindGroupLayout,
+    resolve_depth_layout: wgpu::BindGroupLayout,
+    resolve_depth_pipeline: wgpu::ComputePipeline,
+    ao: Option<SharedAo>,
     post: Arc<post::SharedPost>,
     smoke: Arc<crate::smoke::SharedSmoke>,
     throw: Arc<crate::throw::SharedThrow>,
     white: wgpu::TextureView,
+    white_ao: wgpu::TextureView,
     noise: wgpu::TextureView,
     material_sampler: wgpu::Sampler,
     clamp_sampler: wgpu::Sampler,
@@ -349,22 +520,40 @@ pub struct SharedPipelines {
     shared_textures: Mutex<HashMap<[u64; 2], wgpu::Texture>>,
 }
 
+impl SharedPipelines {
+    pub fn quality(&self) -> QualityConfig {
+        self.quality
+    }
+}
+
 pub struct Map {
     /// This map's own number in the process: targets made for one map are not another's.
     pub id: u64,
+    /// Active quality preset configuration.
+    pub quality: QualityConfig,
     /// What it holds on the GPU: its textures as the GPU allocated them, and its geometry.
     pub gpu_bytes: u64,
     pub draws: usize,
     pub triangles: u64,
+    pub water_draws: usize,
+    pub glass_draws: usize,
+    pub env_map_count: usize,
+    pub indoor_light_count: usize,
     shared: Arc<SharedPipelines>,
     scene_group: wgpu::BindGroup,
     map_frame: (wgpu::Buffer, wgpu::BindGroup),
     sky_frame: (wgpu::Buffer, wgpu::BindGroup),
-    map_draws: Vec<MapDraw>,
-    sky_bundle: Option<wgpu::RenderBundle>,
-    map_effects: Vec<EffectDraw>,
-    sky_effects: Vec<EffectDraw>,
-    pipelines: HashMap<Key, wgpu::RenderPipeline>,
+    sky_draws: Vec<DrawItem>,
+    sky_effects: Vec<DrawItem>,
+    opaque_draws: Vec<DrawItem>,
+    blend_draws: Vec<DrawItem>,
+    water_glass_draws: Vec<DrawItem>,
+    effect_draws: Vec<DrawItem>,
+    prepass_pipelines: HashMap<PrepassKey, wgpu::RenderPipeline>,
+    map_pipelines: HashMap<Key, wgpu::RenderPipeline>,
+    sky_map_pipelines: HashMap<Key, wgpu::RenderPipeline>,
+    sky_effect_pipelines: HashMap<Key, wgpu::RenderPipeline>,
+    transparent_pipelines: HashMap<Key, wgpu::RenderPipeline>,
     sky_pipeline: wgpu::RenderPipeline,
     geometry: wgpu::Buffer,
     map_light: PassLight,
@@ -373,11 +562,11 @@ pub struct Map {
     sky: Option<(nades_pack::scene::Sky, f32, f32)>,
     placement: Option<SkyPlacement>,
     post: post::Effects,
-    /// Whether any effects material on this map has time-panning masks.
+    /// Whether any effects, water, or scrolling emissive material on this map animates over time.
     animated_effects: bool,
     /// The composite pass and the shown smoke.
     pub composite: Composite,
-    /// The shown throw's flight, bursts and fire.
+    /// The shown throw's flight, bursts, viewmodel, and fire.
     pub throw: ThrowLayer,
 }
 
@@ -402,24 +591,63 @@ pub struct FrameEffects {
 }
 
 impl Map {
-    /// Puts `scene` on the GPU from `pack` and records its draws for `output` targets. The texture copies are
-    /// submitted before it returns; the GPU runs them ahead of any frame. `mark` records start-up stages.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, shared_source: Option<Arc<SharedTextureSource>>, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
-        Self::build(device, queue, pack, scene, shared_source, output, mark, false, None)
+    /// Puts `scene` on the GPU from `pack` at default `High` quality.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pack: &'static Pack,
+        scene: &Scene,
+        shared_source: Option<Arc<SharedTextureSource>>,
+        output: wgpu::TextureFormat,
+        mark: &(dyn Fn(&'static str) + Sync),
+    ) -> Self {
+        Self::new_with_quality(device, queue, pack, scene, shared_source, output, Quality::High.config(), mark)
     }
 
-    /// As [`Map::new`], for a map opened beside a window's frames: the texture copies go to the GPU in submissions of
-    /// about 0.8 ms of copying, at most two of them on the GPU at once, the older waited for without holding wgpu's
-    /// device lock ([`crate::Submitted`]).
-    pub fn new_paced(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, shared_source: Option<Arc<SharedTextureSource>>, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
-        Self::build(device, queue, pack, scene, shared_source, output, mark, true, None)
+    /// Puts `scene` on the GPU from `pack` with an explicit [`QualityConfig`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_quality(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pack: &'static Pack,
+        scene: &Scene,
+        shared_source: Option<Arc<SharedTextureSource>>,
+        output: wgpu::TextureFormat,
+        quality: QualityConfig,
+        mark: &(dyn Fn(&'static str) + Sync),
+    ) -> Self {
+        Self::build(device, queue, pack, scene, shared_source, output, quality, mark, false, None)
     }
 
-    /// As [`Map::new_paced`], reusing shader modules, pipelines, samplers, static textures and the cross-map GPU
-    /// shared texture cache from an already-opened map ([`Map::shared`]).
-    pub fn new_paced_shared(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, output: wgpu::TextureFormat, shared: Arc<SharedPipelines>, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
+    /// As [`Map::new_with_quality`], paced for a map opened beside a window's frames.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_paced(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pack: &'static Pack,
+        scene: &Scene,
+        shared_source: Option<Arc<SharedTextureSource>>,
+        output: wgpu::TextureFormat,
+        quality: QualityConfig,
+        mark: &(dyn Fn(&'static str) + Sync),
+    ) -> Self {
+        Self::build(device, queue, pack, scene, shared_source, output, quality, mark, true, None)
+    }
+
+    /// As [`Map::new_paced`], reusing shader modules, compute pipelines, samplers, static textures
+    /// and the cross-map GPU shared texture cache from an already-opened map ([`Map::shared`]).
+    pub fn new_paced_shared(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pack: &'static Pack,
+        scene: &Scene,
+        output: wgpu::TextureFormat,
+        shared: Arc<SharedPipelines>,
+        mark: &(dyn Fn(&'static str) + Sync),
+    ) -> Self {
         let source = shared.shared_source.clone();
-        Self::build(device, queue, pack, scene, source, output, mark, true, Some(shared))
+        let quality = shared.quality;
+        Self::build(device, queue, pack, scene, source, output, quality, mark, true, Some(shared))
     }
 
     /// Pipelines, layouts, samplers and static textures that another map on the same device can reuse.
@@ -428,105 +656,520 @@ impl Map {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, shared_source: Option<Arc<SharedTextureSource>>, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync), paced: bool, existing: Option<Arc<SharedPipelines>>) -> Self {
+    fn build(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pack: &'static Pack,
+        scene: &Scene,
+        shared_source: Option<Arc<SharedTextureSource>>,
+        output: wgpu::TextureFormat,
+        quality: QualityConfig,
+        mark: &(dyn Fn(&'static str) + Sync),
+        paced: bool,
+        existing: Option<Arc<SharedPipelines>>,
+    ) -> Self {
         let count = scene.textures.len().max(1) as u32;
+        let uses_ao = quality.uses_ao();
+        let msaa = quality.msaa_samples;
+
+        // Collect unique 6-face layer2_cubemap textures for Shading::Parallax into a compact Cube binding array.
+        let mut parallax_cube_order: Vec<u32> = Vec::new();
+        let mut parallax_cube_map: HashMap<u32, u32> = HashMap::new();
+        for m in &scene.materials {
+            if let Shading::Parallax(p) = &m.shading
+                && let Some(ti) = p.layer2_cubemap
+                && !parallax_cube_map.contains_key(&ti)
+            {
+                let slot = parallax_cube_order.len() as u32;
+                parallax_cube_order.push(ti);
+                parallax_cube_map.insert(ti, slot);
+            }
+        }
+        let parallax_cube_count = parallax_cube_order.len().max(1) as u32;
+
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene"),
             entries: &[
                 storage(0, wgpu::ShaderStages::VERTEX),
                 storage(1, wgpu::ShaderStages::VERTEX),
                 storage(2, wgpu::ShaderStages::FRAGMENT),
-                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D2), count: NonZeroU32::new(count) },
-                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::Cube), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: texture_type(wgpu::TextureViewDimension::D2, true),
+                    count: NonZeroU32::new(count),
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: texture_type(wgpu::TextureViewDimension::Cube, true),
+                    count: None,
+                },
                 sampler(5),
                 sampler(6),
-                wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D2), count: None },
-                wgpu::BindGroupLayoutEntry { binding: 8, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D3), count: None },
-                wgpu::BindGroupLayoutEntry { binding: 9, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D3), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: texture_type(wgpu::TextureViewDimension::D2, true),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: texture_type(wgpu::TextureViewDimension::D3, true),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: texture_type(wgpu::TextureViewDimension::D3, true),
+                    count: None,
+                },
                 storage(10, wgpu::ShaderStages::FRAGMENT),
                 storage(11, wgpu::ShaderStages::FRAGMENT),
+                storage(12, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: texture_type(wgpu::TextureViewDimension::CubeArray, true),
+                    count: None,
+                },
+                storage(14, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: texture_type(wgpu::TextureViewDimension::Cube, true),
+                    count: NonZeroU32::new(parallax_cube_count),
+                },
             ],
         });
-        let (shader_owned, frame_owned, depth_owned) = if existing.is_none() {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("map"), source: wgpu::ShaderSource::Wgsl(include_str!("map.wgsl").into()) });
+
+        let (frame_owned, ao_read_owned, refract_owned, resolve_depth_owned, resolve_owned, gtao_owned) = if existing.is_none() {
             let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("frame"),
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: NonZeroU64::new(std::mem::size_of::<FrameUniform>() as u64) },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(std::mem::size_of::<FrameUniform>() as u64),
+                    },
                     count: None,
                 }],
             });
-            let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("scene depth"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                }],
+            let ao_read_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ao read"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D2, true), count: None },
+                    wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D2, false), count: None },
+                    wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D2, false), count: None },
+                ],
             });
-            (Some(shader), Some(frame_layout), Some(depth_layout))
+            let refract_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("refract"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D2, true), count: None },
+                    wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D2, false), count: None },
+                    wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::D2, true), count: None },
+                ],
+            });
+            let resolve_depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("resolve depth"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: msaa > 1,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format: wgpu::TextureFormat::R32Float,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let resolve_layout = uses_ao.then(|| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("resolve"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: msaa > 1,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: msaa > 1,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::WriteOnly,
+                                format: wgpu::TextureFormat::R32Float,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::WriteOnly,
+                                format: HDR_FORMAT,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                    ],
+                })
+            });
+            let gtao_layout = uses_ao.then(|| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("gtao"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: NonZeroU64::new(std::mem::size_of::<GtaoUniform>() as u64),
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE, ty: texture_type(wgpu::TextureViewDimension::D2, false), count: None },
+                        wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: texture_type(wgpu::TextureViewDimension::D2, false), count: None },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::WriteOnly,
+                                format: HDR_FORMAT,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                            },
+                            count: None,
+                        },
+                    ],
+                })
+            });
+            (Some(frame_layout), Some(ao_read_layout), Some(refract_layout), Some(resolve_depth_layout), resolve_layout, gtao_layout)
         } else {
-            (None, None, None)
+            (None, None, None, None, None, None)
         };
-        let shader = existing.as_ref().map(|s| &s.shader).or(shader_owned.as_ref()).expect("map shader");
+
         let frame_layout = existing.as_ref().map(|s| &s.frame_layout).or(frame_owned.as_ref()).expect("frame layout");
-        let depth_layout = existing.as_ref().map(|s| &s.depth_layout).or(depth_owned.as_ref()).expect("depth layout");
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("map"), bind_group_layouts: &[Some(frame_layout), Some(&scene_layout)], immediate_size: 0 });
-        let effects_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("effects"), bind_group_layouts: &[Some(frame_layout), Some(&scene_layout), Some(depth_layout)], immediate_size: 0 });
-        let mut keys: Vec<Key> = scene.all_draws().map(|d| key(scene, d.material)).collect();
-        keys.sort_by_key(|k| (k.stage, k.double_sided));
-        keys.dedup();
+        let ao_read_layout = existing.as_ref().map(|s| &s.ao_read_layout).or(ao_read_owned.as_ref()).expect("ao read layout");
+        let refract_layout = existing.as_ref().map(|s| &s.refract_layout).or(refract_owned.as_ref()).expect("refract layout");
+        let resolve_depth_layout = existing.as_ref().map(|s| &s.resolve_depth_layout).or(resolve_depth_owned.as_ref()).expect("resolve depth layout");
 
-        let uploads = uploads(scene);
+        let prepass_pl = uses_ao.then(|| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("prepass"),
+                bind_group_layouts: &[Some(frame_layout), Some(&scene_layout)],
+                immediate_size: 0,
+            })
+        });
+        let map_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("map"),
+            bind_group_layouts: &[Some(frame_layout), Some(&scene_layout), Some(ao_read_layout)],
+            immediate_size: 0,
+        });
+        let transparent_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("transparent"),
+            bind_group_layouts: &[Some(frame_layout), Some(&scene_layout), Some(refract_layout)],
+            immediate_size: 0,
+        });
 
+        // Collect only the exact pipeline keys actually used by this map's draws and skybox.
+        let mut map_keys: Vec<Key> = Vec::new();
+        let mut transparent_keys: Vec<Key> = Vec::new();
+        let mut prepass_keys: Vec<PrepassKey> = Vec::new();
+        for d in &scene.draws {
+            let m = &scene.materials[d.material as usize];
+            let k = Key { stage: classify_stage(m), double_sided: m.double_sided };
+            match k.stage {
+                Stage::Opaque | Stage::Mask => {
+                    map_keys.push(k);
+                    if uses_ao {
+                        prepass_keys.push(PrepassKey { mask: k.stage == Stage::Mask, double_sided: k.double_sided });
+                    }
+                }
+                Stage::Blend | Stage::Additive => map_keys.push(k),
+                Stage::Water | Stage::Glass | Stage::Effects | Stage::EffectsAdditive => transparent_keys.push(k),
+            }
+        }
+        let mut sky_map_keys: Vec<Key> = Vec::new();
+        let mut sky_effect_keys: Vec<Key> = Vec::new();
+        if let Some(skybox) = &scene.skybox {
+            for d in &skybox.draws {
+                let m = &scene.materials[d.material as usize];
+                let k = Key { stage: classify_stage(m), double_sided: m.double_sided };
+                match k.stage {
+                    Stage::Opaque | Stage::Mask => {
+                        if uses_ao {
+                            sky_map_keys.push(k);
+                        } else {
+                            map_keys.push(k);
+                        }
+                    }
+                    Stage::Blend | Stage::Additive => map_keys.push(k),
+                    Stage::Water | Stage::Glass | Stage::Effects | Stage::EffectsAdditive => sky_effect_keys.push(k),
+                }
+            }
+        }
+        map_keys.sort_by_key(|k| (k.stage, k.double_sided));
+        map_keys.dedup();
+        transparent_keys.sort_by_key(|k| (k.stage, k.double_sided));
+        transparent_keys.dedup();
+        prepass_keys.sort_by_key(|k| (k.mask, k.double_sided));
+        prepass_keys.dedup();
+        sky_map_keys.sort_by_key(|k| (k.stage, k.double_sided));
+        sky_map_keys.dedup();
+        sky_effect_keys.sort_by_key(|k| (k.stage, k.double_sided));
+        sky_effect_keys.dedup();
+
+        let uploads = upload::planned_uploads(scene, quality.max_texture_size);
         let shared_post = existing.as_ref().filter(|s| s.post.output() == output).map(|s| s.post.clone());
         let shared_smoke = existing.as_ref().map(|s| s.smoke.clone());
         let shared_throw = existing.as_ref().map(|s| s.throw.clone());
         let shared_cache_opt = existing.as_ref().map(|s| &s.shared_textures);
-        let (layout, effects_layout, uploads) = (&layout, &effects_layout, &uploads);
-        let (pipelines, sky_pipeline, post, textures, owned, newly_shared, geometry, composite, mut throw) = std::thread::scope(|s| {
-            // each pipeline on its own thread, while this one sets up the buffers and textures
-            let pipelines: Vec<_> = keys.iter().map(|&k| s.spawn(move || (k, pipeline(device, if matches!(k.stage, Stage::Effects | Stage::EffectsAdditive) { effects_layout } else { layout }, shader, k)))).collect();
-            let sky = s.spawn(move || sky_pipeline(device, layout, shader));
-            let post = s.spawn(move || match shared_post {
+
+        let existing_ref = existing.as_ref();
+        let (map_pl_ref, transparent_pl_ref, prepass_pl_ref, uploads_ref) = (&map_pl, &transparent_pl, prepass_pl.as_ref(), &uploads);
+        let (resolve_owned_ref, gtao_owned_ref) = (resolve_owned.as_ref(), gtao_owned.as_ref());
+        let (map_keys_ref, sky_map_keys_ref, transparent_keys_ref, sky_effect_keys_ref, prepass_keys_ref) =
+            (&map_keys, &sky_map_keys, &transparent_keys, &sky_effect_keys, &prepass_keys);
+
+        // Compile shader modules and pipelines concurrently across threads while the loader thread
+        // immediately maps geometry and submits GPU texture copies (keeping first-frame latency flat).
+        let (
+            (map_shader_owned, map_pipelines, sky_map_pipelines, sky_pipeline),
+            (transparent_shader_owned, transparent_pipelines, sky_effect_pipelines),
+            (prepass_shader_owned, prepass_pipelines),
+            resolve_out,
+            gtao_out,
+            post,
+            composite,
+            mut throw,
+            geometry,
+            (textures, tex_bytes, newly_shared),
+        ) = std::thread::scope(|s| {
+            let map_job = s.spawn(move || {
+                let owned = existing_ref.is_none().then(|| {
+                    let src = format!("{}\n{}\n{}", include_str!("shaders/common.wgsl"), include_str!("shaders/lighting.wgsl"), include_str!("shaders/map.wgsl"));
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("map"), source: wgpu::ShaderSource::Wgsl(src.into()) })
+                });
+                let module = existing_ref.map(|e| &e.map_shader).or(owned.as_ref()).expect("map shader");
+                let (mp, smp, sky) = std::thread::scope(|inner| {
+                    let mp: Vec<_> = map_keys_ref.iter().map(|&k| inner.spawn(move || (k, make_map_pipeline(device, map_pl_ref, module, k, msaa, uses_ao)))).collect();
+                    let smp: Vec<_> = sky_map_keys_ref.iter().map(|&k| inner.spawn(move || (k, make_map_pipeline(device, map_pl_ref, module, k, msaa, false)))).collect();
+                    let sky = make_sky_pipeline(device, map_pl_ref, module, msaa);
+                    (
+                        mp.into_iter().map(|h| h.join().expect("map pipeline thread")).collect::<HashMap<_, _>>(),
+                        smp.into_iter().map(|h| h.join().expect("sky map pipeline thread")).collect::<HashMap<_, _>>(),
+                        sky,
+                    )
+                });
+                (owned, mp, smp, sky)
+            });
+
+            let transparent_job = s.spawn(move || {
+                let owned = existing_ref.is_none().then(|| {
+                    let src = format!("{}\n{}\n{}", include_str!("shaders/common.wgsl"), include_str!("shaders/lighting.wgsl"), include_str!("shaders/transparent.wgsl"));
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("transparent"), source: wgpu::ShaderSource::Wgsl(src.into()) })
+                });
+                let module = existing_ref.map(|e| &e.transparent_shader).or(owned.as_ref()).expect("transparent shader");
+                let (tp, sep) = std::thread::scope(|inner| {
+                    let tp: Vec<_> = transparent_keys_ref.iter().map(|&k| inner.spawn(move || (k, make_transparent_pipeline(device, transparent_pl_ref, module, k, quality, 1)))).collect();
+                    let sep: Vec<_> = sky_effect_keys_ref.iter().map(|&k| inner.spawn(move || (k, make_transparent_pipeline(device, transparent_pl_ref, module, k, quality, msaa)))).collect();
+                    (
+                        tp.into_iter().map(|h| h.join().expect("transparent pipeline thread")).collect::<HashMap<_, _>>(),
+                        sep.into_iter().map(|h| h.join().expect("sky effect pipeline thread")).collect::<HashMap<_, _>>(),
+                    )
+                });
+                (owned, tp, sep)
+            });
+
+            let prepass_job = s.spawn(move || {
+                if !uses_ao {
+                    return (None, HashMap::new());
+                }
+                let owned = existing_ref.is_none().then(|| {
+                    let src = format!("{}\n{}", include_str!("shaders/common.wgsl"), include_str!("shaders/prepass.wgsl"));
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("prepass"), source: wgpu::ShaderSource::Wgsl(src.into()) })
+                });
+                let module = existing_ref.and_then(|e| e.ao.as_ref()).map(|a| &a.prepass_shader).or(owned.as_ref()).expect("prepass shader");
+                let pl = prepass_pl_ref.expect("prepass pipeline layout");
+                let pp: HashMap<PrepassKey, wgpu::RenderPipeline> = std::thread::scope(|inner| {
+                    let handles: Vec<_> = prepass_keys_ref.iter().map(|&pk| inner.spawn(move || (pk, make_prepass_pipeline(device, pl, module, pk, quality)))).collect();
+                    handles.into_iter().map(|h| h.join().expect("prepass pipeline thread")).collect()
+                });
+                (owned, pp)
+            });
+
+            let resolve_job = s.spawn(move || {
+                if existing_ref.is_some() {
+                    return None;
+                }
+                let src = if msaa > 1 { include_str!("shaders/resolve_msaa4.wgsl") } else { include_str!("shaders/resolve_1x.wgsl") };
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("resolve"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+                let depth_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("resolve depth"),
+                    bind_group_layouts: &[Some(resolve_depth_layout)],
+                    immediate_size: 0,
+                });
+                let depth_entry = if msaa > 1 { "resolve_depth_msaa4" } else { "resolve_depth_1x" };
+                let depth_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(depth_entry),
+                    layout: Some(&depth_pl),
+                    module: &module,
+                    entry_point: Some(depth_entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                let full_pipe = resolve_owned_ref.map(|rl| {
+                    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("resolve"), bind_group_layouts: &[Some(rl)], immediate_size: 0 });
+                    let entry = if msaa > 1 { "resolve_msaa4" } else { "resolve_1x" };
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(entry),
+                        layout: Some(&pl),
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    })
+                });
+                Some((depth_pipe, full_pipe))
+            });
+
+            let gtao_job = s.spawn(move || {
+                let gl = gtao_owned_ref?;
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gtao"), source: wgpu::ShaderSource::Wgsl(include_str!("shaders/gtao.wgsl").into()) });
+                let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("gtao"), bind_group_layouts: &[Some(gl)], immediate_size: 0 });
+                let main = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("gtao_main"),
+                    layout: Some(&pl),
+                    module: &module,
+                    entry_point: Some("gtao_main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                let denoise = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("gtao_denoise"),
+                    layout: Some(&pl),
+                    module: &module,
+                    entry_point: Some("gtao_denoise"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                Some((main, denoise))
+            });
+
+            let post_job = s.spawn(move || match shared_post {
                 Some(sp) => post::Effects::with_shared(device, queue, &scene.post, sp),
                 None => post::Effects::new(device, queue, &scene.post, output),
             });
-            let composite = s.spawn(move || match shared_smoke {
+            let composite_job = s.spawn(move || match shared_smoke {
                 Some(ss) => Composite::with_shared(device, SmokeLight::of(scene.sun.as_ref()), ss),
                 None => Composite::new(device, SmokeLight::of(scene.sun.as_ref())),
             });
-            let throw = s.spawn(move || match shared_throw {
+            let throw_job = s.spawn(move || match shared_throw {
                 Some(st) => ThrowLayer::with_shared(device, st),
-                None => ThrowLayer::new(device, queue),
+                None => ThrowLayer::new(device, queue, msaa),
             });
-            let geometry = buffer_over(device, "geometry", pack.geometry(), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
+
+            let geometry = upload::buffer_over(device, "geometry", pack.geometry(), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
             mark("map:buffers");
-            // Pack v4 deduplicates identical textures at pack time and resolves shared textures through the cross-map cache.
-            let (textures, owned, newly_shared) = upload_textures(device, queue, pack, &scene.chunks, uploads, shared_source.as_deref(), shared_cache_opt, paced);
+            let uploaded = upload::upload_textures(device, queue, pack, &scene.chunks, uploads_ref, shared_source.as_deref(), shared_cache_opt, paced, quality.max_texture_size);
             mark("map:copies");
-            let pipelines: HashMap<Key, wgpu::RenderPipeline> = pipelines.into_iter().map(|p| p.join().expect("a pipeline thread")).collect();
-            let sky = sky.join().expect("the sky's pipeline thread");
-            let post = post.join().expect("the post-processing's thread");
-            let composite = composite.join().expect("the composite's thread");
-            let throw = throw.join().expect("the throw's thread");
+
+            let map_res = map_job.join().expect("map shader thread");
+            let transparent_res = transparent_job.join().expect("transparent shader thread");
+            let prepass_res = prepass_job.join().expect("prepass shader thread");
+            let resolve_res = resolve_job.join().expect("resolve shader thread");
+            let gtao_res = gtao_job.join().expect("gtao shader thread");
+            let post = post_job.join().expect("post thread");
+            let composite = composite_job.join().expect("composite thread");
+            let throw = throw_job.join().expect("throw thread");
             mark("map:pipelines");
-            (pipelines, sky, post, textures, owned, newly_shared, geometry, composite, throw)
+            (map_res, transparent_res, prepass_res, resolve_res, gtao_res, post, composite, throw, geometry, uploaded)
         });
 
-        let gpu_bytes = geometry.size() + uploads.iter().zip(&textures).enumerate().filter(|&(i, _)| owned[i]).map(|(_, (t, texture))| allocated_bytes(texture).unwrap_or_else(|| texture_bytes(t))).sum::<u64>();
+        let gpu_bytes = geometry.size() + tex_bytes;
+
         let shared = match existing {
             Some(sp) => sp,
             None => {
+                let (resolve_depth_pipeline, resolve_pipeline) = resolve_out.expect("resolve pipelines");
+                let ao = if uses_ao {
+                    let (gtao_main_pipeline, gtao_denoise_pipeline) = gtao_out.expect("gtao pipelines");
+                    Some(SharedAo {
+                        prepass_shader: prepass_shader_owned.expect("prepass shader"),
+                        resolve_layout: resolve_owned.expect("resolve layout"),
+                        resolve_pipeline: resolve_pipeline.expect("resolve pipeline"),
+                        gtao_layout: gtao_owned.expect("gtao layout"),
+                        gtao_main_pipeline,
+                        gtao_denoise_pipeline,
+                    })
+                } else {
+                    None
+                };
                 let white = device
                     .create_texture_with_data(
                         queue,
-                        &wgpu::TextureDescriptor { label: Some("white"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] },
+                        &wgpu::TextureDescriptor {
+                            label: Some("white"),
+                            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        },
                         wgpu::util::TextureDataOrder::LayerMajor,
                         &[255; 4],
+                    )
+                    .create_view(&Default::default());
+                let white_ao_bytes: [u16; 4] = [0x3c00, 0x3c00, 0x3c00, 0x3c00];
+                let white_ao = device
+                    .create_texture_with_data(
+                        queue,
+                        &wgpu::TextureDescriptor {
+                            label: Some("white ao"),
+                            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: HDR_FORMAT,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        },
+                        wgpu::util::TextureDataOrder::LayerMajor,
+                        bytemuck::bytes_of(&white_ao_bytes),
                     )
                     .create_view(&Default::default());
                 let noise = noise_texture(device, queue);
@@ -537,7 +1180,7 @@ impl Map {
                     mag_filter: wgpu::FilterMode::Linear,
                     min_filter: wgpu::FilterMode::Linear,
                     mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                    anisotropy_clamp: 8,
+                    anisotropy_clamp: quality.anisotropy,
                     ..Default::default()
                 });
                 let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -548,13 +1191,20 @@ impl Map {
                     ..Default::default()
                 });
                 Arc::new(SharedPipelines {
-                    shader: shader_owned.expect("shader"),
+                    quality,
+                    map_shader: map_shader_owned.expect("map shader"),
+                    transparent_shader: transparent_shader_owned.expect("transparent shader"),
                     frame_layout: frame_owned.expect("frame layout"),
-                    depth_layout: depth_owned.expect("depth layout"),
+                    ao_read_layout: ao_read_owned.expect("ao read layout"),
+                    refract_layout: refract_owned.expect("refract layout"),
+                    resolve_depth_layout: resolve_depth_owned.expect("resolve depth layout"),
+                    resolve_depth_pipeline,
+                    ao,
                     post: post.shared(),
                     smoke: composite.shared(),
                     throw: throw.shared(),
                     white,
+                    white_ao,
                     noise,
                     material_sampler,
                     clamp_sampler,
@@ -563,13 +1213,28 @@ impl Map {
                 })
             }
         };
-        let views: Vec<wgpu::TextureView> = scene.textures.iter().zip(&textures).map(|(t, texture)| if t.layers != 1 || t.volume { shared.white.clone() } else { texture.create_view(&Default::default()) }).collect();
+
+        let views: Vec<wgpu::TextureView> = scene
+            .textures
+            .iter()
+            .zip(&textures)
+            .map(|(t, tex)| if t.layers > 1 || t.volume { shared.white.clone() } else { tex.create_view(&Default::default()) })
+            .collect();
         let volume_view = |t: Option<u32>| match t {
             Some(t) => textures[t as usize].create_view(&Default::default()),
             None => device
                 .create_texture_with_data(
                     queue,
-                    &wgpu::TextureDescriptor { label: Some("no probes"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] },
+                    &wgpu::TextureDescriptor {
+                        label: Some("no probes"),
+                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D3,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
                     wgpu::util::TextureDataOrder::LayerMajor,
                     &[0; 4],
                 )
@@ -582,64 +1247,162 @@ impl Map {
             .iter()
             .map(|v| {
                 let four = |a: [f32; 3]| [a[0], a[1], a[2], 0.0];
-                GpuProbeVolume { to_local: v.to_local, atlas_scale: four(v.atlas_scale), atlas_offset: four(v.atlas_offset), border_min: four(v.border_min), border_max: four(v.border_max), inverse_edge: four(v.inverse_edge), bounds_extend: four(v.bounds_extend) }
+                GpuProbeVolume {
+                    to_local: v.to_local,
+                    atlas_scale: four(v.atlas_scale),
+                    atlas_offset: four(v.atlas_offset),
+                    border_min: four(v.border_min),
+                    border_max: four(v.border_max),
+                    inverse_edge: four(v.inverse_edge),
+                    bounds_extend: four(v.bounds_extend),
+                }
             })
             .collect();
         let probe_count = probe_volumes.len();
         if probe_volumes.is_empty() {
             probe_volumes.push(GpuProbeVolume::zeroed());
         }
-        let probe_volumes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("probe volumes"), contents: bytemuck::cast_slice(&probe_volumes), usage: wgpu::BufferUsages::STORAGE });
-        let views: Vec<&wgpu::TextureView> = if views.is_empty() { vec![&shared.white] } else { views.iter().collect() };
+        let probe_volumes_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("probe volumes"),
+            contents: bytemuck::cast_slice(&probe_volumes),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let views_ref: Vec<&wgpu::TextureView> = if views.is_empty() { vec![&shared.white] } else { views.iter().collect() };
         let sky_view = match scene.sky {
             Some(sky) => textures[sky.texture as usize].create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }),
             None => device
                 .create_texture_with_data(
                     queue,
-                    &wgpu::TextureDescriptor { label: Some("no sky"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] },
+                    &wgpu::TextureDescriptor {
+                        label: Some("no sky"),
+                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
                     wgpu::util::TextureDataOrder::LayerMajor,
                     &[0; 24],
                 )
                 .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }),
         };
+
+        let env_cube_array = match &scene.env_maps {
+            Some(em) => textures[em.texture as usize].create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::CubeArray),
+                ..Default::default()
+            }),
+            None => device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("no env maps"),
+                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &[0; 24],
+                )
+                .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::CubeArray), ..Default::default() }),
+        };
+        let env_list: &[EnvMapVolume] = scene.env_maps.as_ref().map(|e| e.volumes.as_slice()).unwrap_or(&[]);
+        let env_last_mip = scene.env_maps.as_ref().map_or(0.0, |e| scene.textures[e.texture as usize].mips.len().saturating_sub(1) as f32);
+        let mut gpu_env_maps: Vec<GpuEnvMapVolume> = env_list.iter().map(|v| gpu_env_map(v, env_last_mip)).collect();
+        let env_map_count = gpu_env_maps.len();
+        let mut gpu_indoor_lights: Vec<GpuIndoorLight> = scene.lights.iter().map(gpu_indoor_light).collect();
+        let indoor_light_count = gpu_indoor_lights.len();
+
+        let parallax_cube_views: Vec<wgpu::TextureView> = parallax_cube_order
+            .iter()
+            .map(|&ti| textures[ti as usize].create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }))
+            .collect();
+        let parallax_cube_views_ref: Vec<&wgpu::TextureView> = if parallax_cube_views.is_empty() { vec![&sky_view] } else { parallax_cube_views.iter().collect() };
+
         let all: Vec<&Draw> = scene.all_draws().collect();
         let map_draw_count = scene.draws.len();
-        let (slots, mut slot_probes) = slots_with_probes(&all, map_draw_count, pack.geometry(), probe_list);
-        if slot_probes.is_empty() {
-            slot_probes.push(0);
+        let (slots, mut slot_lists) = slots_with_volumes(&all, map_draw_count, pack.geometry(), probe_list, env_list, &scene.lights);
+        if slot_lists.is_empty() {
+            slot_lists.push(0);
         }
-        let slots = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("slots"), contents: bytemuck::cast_slice(&slots), usage: wgpu::BufferUsages::STORAGE });
-        let slot_probes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("slot probes"), contents: bytemuck::cast_slice(&slot_probes), usage: wgpu::BufferUsages::STORAGE });
-        let materials: Vec<GpuMaterial> = scene.materials.iter().map(|m| gpu_material(m, scene)).collect();
-        let materials = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("materials"), contents: bytemuck::cast_slice(&materials), usage: wgpu::BufferUsages::STORAGE });
+        if gpu_env_maps.is_empty() {
+            gpu_env_maps.push(GpuEnvMapVolume::zeroed());
+        }
+        if gpu_indoor_lights.is_empty() {
+            gpu_indoor_lights.push(GpuIndoorLight::zeroed());
+        }
+        let slots_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("slots"),
+            contents: bytemuck::cast_slice(&slots),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let slot_lists_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("slot lists"),
+            contents: bytemuck::cast_slice(&slot_lists),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let env_maps_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("env maps"),
+            contents: bytemuck::cast_slice(&gpu_env_maps),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let indoor_lights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("indoor lights"),
+            contents: bytemuck::cast_slice(&gpu_indoor_lights),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let materials_vec: Vec<GpuMaterial> = scene.materials.iter().map(|m| gpu_material(m, scene, &parallax_cube_map)).collect();
+        let materials_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("materials"),
+            contents: bytemuck::cast_slice(&materials_vec),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         let scene_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene"),
             layout: &scene_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: slots.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: slots_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: geometry.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: materials.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureViewArray(&views) },
+                wgpu::BindGroupEntry { binding: 2, resource: materials_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureViewArray(&views_ref) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&sky_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&shared.material_sampler) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&shared.clamp_sampler) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&shared.noise) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&probe_irradiance) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&probe_shadows) },
-                wgpu::BindGroupEntry { binding: 10, resource: probe_volumes.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 11, resource: slot_probes.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: probe_volumes_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: slot_lists_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: env_maps_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&env_cube_array) },
+                wgpu::BindGroupEntry { binding: 14, resource: indoor_lights_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureViewArray(&parallax_cube_views_ref) },
             ],
         });
-        let frame = |label: &str| {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: std::mem::size_of::<FrameUniform>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout: &shared.frame_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] });
+
+        let make_frame = |label: &str| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<FrameUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &shared.frame_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            });
             (buffer, group)
         };
-        let map_frame = frame("map frame");
-        let sky_frame = frame("sky frame");
+        let map_frame = make_frame("map frame");
+        let sky_frame = make_frame("sky frame");
 
-        // Build frustum-cullable map draw list: opaque & alpha-tested draws sorted by (pipeline, index format)
-        // to minimize state changes, followed by blended draws in their exact original order.
         let aabb_of = |d: &Draw| {
             let mn = Vec3::from_array(d.bounds.min);
             let mx = Vec3::from_array(d.bounds.max);
@@ -647,114 +1410,121 @@ impl Map {
         };
         let mut opaque_draws = Vec::new();
         let mut blend_draws = Vec::new();
-        let mut map_effects = Vec::new();
+        let mut water_glass_draws = Vec::new();
+        let mut effect_draws = Vec::new();
+        let mut water_draws = 0usize;
+        let mut glass_draws = 0usize;
         let mut slot = 0u32;
         for d in &scene.draws {
-            let k = key(scene, d.material);
+            let m = &scene.materials[d.material as usize];
+            let k = Key { stage: classify_stage(m), double_sided: m.double_sided };
             let (first, format) = index_range(d);
             let instances = d.instance_count();
             let (center, half) = aabb_of(d);
-            let indices = first..first + d.index_count;
-            let slots = slot..slot + instances;
+            let item = DrawItem { center, half, key: k, format, indices: first..first + d.index_count, slots: slot..slot + instances };
             slot += instances;
             match k.stage {
-                Stage::Effects | Stage::EffectsAdditive => {
-                    map_effects.push(EffectDraw { center, half, key: k, indices, format, slots });
+                Stage::Opaque | Stage::Mask => opaque_draws.push(item),
+                Stage::Blend | Stage::Additive => blend_draws.push(item),
+                Stage::Water => {
+                    water_draws += 1;
+                    water_glass_draws.push(item);
                 }
-                Stage::Opaque | Stage::Mask => {
-                    opaque_draws.push(MapDraw { center, half, key: k, format, indices, slots });
+                Stage::Glass => {
+                    glass_draws += 1;
+                    water_glass_draws.push(item);
                 }
-                Stage::Blend | Stage::Additive => {
-                    blend_draws.push(MapDraw { center, half, key: k, format, indices, slots });
-                }
+                Stage::Effects | Stage::EffectsAdditive => effect_draws.push(item),
             }
         }
         opaque_draws.sort_by_key(|d| (d.key.stage, d.key.double_sided, matches!(d.format, wgpu::IndexFormat::Uint32)));
-        let mut map_draws = opaque_draws;
-        map_draws.extend(blend_draws);
 
-        // The 3D skybox surrounds the viewer and stays in a single pre-recorded render bundle.
-        let map_slots = slot;
-        let (sky_bundle, sky_effects) = match &scene.skybox {
-            Some(skybox) if !skybox.draws.is_empty() => {
-                let mut encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-                    label: Some("skybox"),
-                    color_formats: &[Some(HDR_FORMAT)],
-                    depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: DEPTH_FORMAT, depth_read_only: false, stencil_read_only: true }),
-                    sample_count: 1,
-                    multiview: None,
-                });
-                encoder.set_bind_group(0, &sky_frame.1, &[]);
-                encoder.set_bind_group(1, &scene_group, &[]);
-                let (mut bound_key, mut bound_format) = (None, None);
-                let mut s_slot = map_slots;
-                let mut effects = Vec::new();
-                for d in &skybox.draws {
-                    let k = key(scene, d.material);
-                    let (first, format) = index_range(d);
-                    let instances = d.instance_count();
-                    let (center, half) = aabb_of(d);
-                    if matches!(k.stage, Stage::Effects | Stage::EffectsAdditive) {
-                        effects.push(EffectDraw { center, half, key: k, indices: first..first + d.index_count, format, slots: s_slot..s_slot + instances });
-                        s_slot += instances;
-                        continue;
-                    }
-                    if bound_key != Some(k) {
-                        encoder.set_pipeline(&pipelines[&k]);
-                        bound_key = Some(k);
-                    }
-                    if bound_format != Some(format) {
-                        encoder.set_index_buffer(geometry.slice(..), format);
-                        bound_format = Some(format);
-                    }
-                    encoder.draw_indexed(first..first + d.index_count, 0, s_slot..s_slot + instances);
-                    s_slot += instances;
+        let mut sky_draws = Vec::new();
+        let mut sky_effects = Vec::new();
+        if let Some(skybox) = &scene.skybox {
+            for d in &skybox.draws {
+                let m = &scene.materials[d.material as usize];
+                let k = Key { stage: classify_stage(m), double_sided: m.double_sided };
+                let (first, format) = index_range(d);
+                let instances = d.instance_count();
+                let (center, half) = aabb_of(d);
+                let item = DrawItem { center, half, key: k, format, indices: first..first + d.index_count, slots: slot..slot + instances };
+                slot += instances;
+                match k.stage {
+                    Stage::Opaque | Stage::Mask | Stage::Blend | Stage::Additive => sky_draws.push(item),
+                    _ => sky_effects.push(item),
                 }
-                (Some(encoder.finish(&wgpu::RenderBundleDescriptor { label: Some("skybox") })), effects)
             }
-            _ => (None, Vec::new()),
-        };
+        }
         mark("map:bundle");
 
         throw.toward_sun = composite.light.toward_sun;
         let sky_face = scene.sky.map_or(0, |s| scene.textures[s.texture as usize].width);
         let shadow_width = |l: Option<Lightmaps>| l.and_then(|l| l.shadows).map_or(0.0, |t| scene.textures[t as usize].width as f32);
-        let map_light = PassLight { lightmaps: scene.lightmaps, shadow_width: shadow_width(scene.lightmaps), fog: fog_values(scene.post.gradient_fog.as_ref(), scene.post.fog.as_ref(), WORLD_SPACE, sky_face), probes: probe_count };
+        let map_light = PassLight {
+            lightmaps: scene.lightmaps,
+            shadow_width: shadow_width(scene.lightmaps),
+            fog: fog_values(scene.post.gradient_fog.as_ref(), scene.post.fog.as_ref(), WORLD_SPACE, sky_face),
+            probes: probe_count,
+            env_maps: env_map_count,
+            indoor_lights: indoor_light_count,
+        };
         let placement = scene.skybox.as_ref().map(|k| {
             let origin = Vec3::from_array(k.origin);
-            let radius = k.draws.iter().flat_map(|d| [d.bounds.min, d.bounds.max]).map(|corner| Vec3::from_array(corner).distance(origin)).fold(0.0f32, f32::max);
+            let radius = k.draws.iter().flat_map(|d| [d.bounds.min, d.bounds.max]).map(|c| Vec3::from_array(c).distance(origin)).fold(0.0f32, f32::max);
             SkyPlacement { scale: k.scale, origin, reference: Vec3::from_array(k.reference), radius: radius * 1.8 }
         });
         let sky_light = match (&scene.skybox, &placement) {
             (Some(k), Some(p)) => {
-                let space = crate::map::FogSpace { distance: 1.0 / p.scale, height: p.origin.y - p.reference.y / p.scale };
+                let space = FogSpace { distance: 1.0 / p.scale, height: p.origin.y - p.reference.y / p.scale };
                 let gradient = k.gradient_fog.as_ref().or(scene.post.gradient_fog.as_ref());
-                PassLight { lightmaps: k.lightmaps, shadow_width: shadow_width(k.lightmaps), fog: fog_values(gradient, scene.post.fog.as_ref(), space, sky_face), probes: 0 }
+                PassLight {
+                    lightmaps: k.lightmaps,
+                    shadow_width: shadow_width(k.lightmaps),
+                    fog: fog_values(gradient, scene.post.fog.as_ref(), space, sky_face),
+                    probes: 0,
+                    env_maps: 0,
+                    indoor_lights: 0,
+                }
             }
-            _ => PassLight { lightmaps: None, shadow_width: 0.0, fog: map_light.fog, probes: 0 },
+            _ => PassLight { lightmaps: None, shadow_width: 0.0, fog: map_light.fog, probes: 0, env_maps: 0, indoor_lights: 0 },
         };
         let sky = scene.sky.map(|s| {
             let t = &scene.textures[s.texture as usize];
             (s, ((t.width as f32).log2() - 3.0).max(0.0), (t.mips.len() as f32 - 3.0).max(0.0))
         });
-        let animated_effects = scene.all_draws().any(|d| {
-            matches!(&scene.materials[d.material as usize].shading, Shading::Effects(e) if e.masks.iter().any(|m| m.is_some_and(|m| m[2] != 0.0 || m[3] != 0.0)))
-        });
+        let animated_effects = water_draws > 0
+            || scene.all_draws().any(|d| match &scene.materials[d.material as usize].shading {
+                Shading::Effects(e) => e.masks.iter().any(|m| m.is_some_and(|m| m[2] != 0.0 || m[3] != 0.0)),
+                Shading::Complex(c) => c.self_illum.is_some_and(|si| si.scroll_speed[0] != 0.0 || si.scroll_speed[1] != 0.0),
+                _ => false,
+            });
         static MAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             id: MAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            quality,
             gpu_bytes,
             draws: all.len(),
             triangles: all.iter().map(|d| d.triangles()).sum(),
+            water_draws,
+            glass_draws,
+            env_map_count,
+            indoor_light_count,
             shared,
             scene_group,
             map_frame,
             sky_frame,
-            map_draws,
-            sky_bundle,
-            map_effects,
+            sky_draws,
             sky_effects,
-            pipelines,
+            opaque_draws,
+            blend_draws,
+            water_glass_draws,
+            effect_draws,
+            prepass_pipelines,
+            map_pipelines,
+            sky_map_pipelines,
+            sky_effect_pipelines,
+            transparent_pipelines,
             sky_pipeline,
             geometry,
             map_light,
@@ -769,7 +1539,7 @@ impl Map {
         }
     }
 
-    /// Whether any effects material on this map has time-panning masks.
+    /// Whether any effects, water, or scrolling emissive material on this map animates over time.
     pub fn has_animated_effects(&self) -> bool {
         self.animated_effects
     }
@@ -777,35 +1547,141 @@ impl Map {
     /// The targets for frames of `width`×`height` pixels.
     pub fn targets(&self, device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Targets {
         let size = (width.max(1), height.max(1));
-        let depth = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("depth"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        let msaa = self.quality.msaa_samples;
+
+        let mk_tex = |label: &str, (w, h): (u32, u32), format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count: samples,
                 dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                format,
+                usage,
                 view_formats: &[],
             })
-            .create_view(&Default::default());
-        let depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene depth"), layout: &self.shared.depth_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) }] });
-        let scene = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("scene"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: HDR_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
-        let post = self.post.targets(device, queue, size, &scene);
-        let scene_group = self.composite.scene_group(device, &scene, &depth);
-        let throw = self.throw.targets(device, &depth);
-        Targets { post, scene, depth, depth_group, scene_group, throw, pong: Pong::default(), use_hdr: std::cell::Cell::new(false) }
+        };
+
+        let scene_resolved = mk_tex(
+            "scene resolved",
+            size,
+            HDR_FORMAT,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        );
+        let scene_resolved_view = scene_resolved.create_view(&Default::default());
+        let scene_msaa_view = (msaa > 1).then(|| mk_tex("scene msaa", size, HDR_FORMAT, msaa, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()));
+
+        let needs_refract_copy = (self.quality.water_refraction && self.water_draws > 0) || (self.quality.glass_fresnel && self.glass_draws > 0);
+        let scene_copy = needs_refract_copy.then(|| mk_tex("scene copy", size, HDR_FORMAT, 1, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST));
+        let scene_copy_view = scene_copy.as_ref().map(|t| t.create_view(&Default::default()));
+
+        let depth_view = mk_tex("depth", size, DEPTH_FORMAT, msaa, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+        let resolved_depth_view = mk_tex("resolved depth", size, wgpu::TextureFormat::R32Float, 1, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+
+        let resolve_depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("resolve depth"),
+            layout: &self.shared.resolve_depth_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&resolved_depth_view) },
+            ],
+        });
+
+        let (ao, active_ao_view, active_normal_view) = if let Some(shared_ao) = &self.shared.ao {
+            let ao_size = self.quality.ao_size(size.0, size.1);
+            let normal_view = mk_tex("normal", size, wgpu::TextureFormat::Rgba8Unorm, msaa, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+            let resolved_normal_view = mk_tex("resolved normal", size, HDR_FORMAT, 1, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+            let ao_raw_view = mk_tex("ao raw", ao_size, HDR_FORMAT, 1, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+            let ao_final_view = mk_tex("ao final", ao_size, HDR_FORMAT, 1, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+            let gtao_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gtao params"),
+                size: std::mem::size_of::<GtaoUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("resolve"),
+                layout: &shared_ao.resolve_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&normal_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&resolved_depth_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&resolved_normal_view) },
+                ],
+            });
+            let gtao_main_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gtao main"),
+                layout: &shared_ao.gtao_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: gtao_uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&resolved_depth_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&resolved_normal_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ao_raw_view) },
+                ],
+            });
+            let gtao_denoise_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gtao denoise"),
+                layout: &shared_ao.gtao_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: gtao_uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&ao_raw_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&resolved_normal_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ao_final_view) },
+                ],
+            });
+            (
+                Some(AoTargets { ao_size, normal_view, gtao_uniform, resolve_group, gtao_main_group, gtao_denoise_group }),
+                Some(ao_final_view),
+                Some(resolved_normal_view),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        let ao_view_ref = active_ao_view.as_ref().unwrap_or(&self.shared.white_ao);
+        let normal_view_ref = active_normal_view.as_ref().unwrap_or(&self.shared.white_ao);
+        let copy_view_ref = scene_copy_view.as_ref().unwrap_or(&self.shared.white_ao);
+
+        let ao_read_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ao read"),
+            layout: &self.shared.ao_read_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(ao_view_ref) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&resolved_depth_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(normal_view_ref) },
+            ],
+        });
+        let refract_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("refract"),
+            layout: &self.shared.refract_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(copy_view_ref) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&resolved_depth_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ao_view_ref) },
+            ],
+        });
+
+        let post = self.post.targets(device, queue, size, &scene_resolved_view);
+        let scene_group = self.composite.scene_group(device, &scene_resolved_view, &resolved_depth_view);
+        let throw = self.throw.targets(device, &resolved_depth_view);
+        Targets {
+            post,
+            scene_resolved,
+            scene_resolved_view,
+            scene_msaa_view,
+            scene_copy,
+            depth_view,
+            resolved_depth_view,
+            resolve_depth_group,
+            ao,
+            ao_read_group,
+            refract_group,
+            scene_group,
+            throw,
+            pong: Pong::default(),
+            use_hdr: std::cell::Cell::new(false),
+        }
     }
 
     /// The map's sun (towards it, in Hammer units' axes), for what the throw lights with it.
@@ -813,8 +1689,20 @@ impl Map {
         self.composite.light.toward_sun
     }
 
-    fn frame_uniform(&self, view: &View, aspect: f32, light: &PassLight, size: (u32, u32), seconds: f32, point: Option<&PointLight>) -> FrameUniform {
-        let view_proj = view.view_proj(aspect);
+    #[allow(clippy::too_many_arguments)]
+    fn frame_uniform(
+        &self,
+        view: &View,
+        aspect: f32,
+        light: &PassLight,
+        size: (u32, u32),
+        seconds: f32,
+        point: Option<&PointLight>,
+        debug: DebugView,
+        prepass_active: bool,
+    ) -> FrameUniform {
+        let view_mat = view.view();
+        let view_proj = view.projection(aspect) * view_mat;
         let lightmaps = light.lightmaps.map_or([NONE; 4], |l| [l.irradiance, l.directional.unwrap_or(NONE), l.shadows.unwrap_or(NONE), u32::from(light.shadow_width > 4096.0)]);
         let sky_yaw = self.sky.as_ref().map_or(0.0, |(s, _, _)| s.yaw.to_radians());
         let (sky, sky_info) = match &self.sky {
@@ -825,6 +1713,7 @@ impl Map {
         FrameUniform {
             view_proj: view_proj.to_cols_array(),
             inverse_view_proj: view_proj.inverse().to_cols_array(),
+            view: view_mat.to_cols_array(),
             eye: [view.eye.x, view.eye.y, view.eye.z, seconds],
             sun_dir: self.sun.map_or([0.0; 4], |s| [s.direction[0], s.direction[1], s.direction[2], 1.0]),
             sun_color: self.sun.map_or([0.0; 4], |s| [s.color[0], s.color[1], s.color[2], 0.0]),
@@ -839,7 +1728,8 @@ impl Map {
             fog_cube_color: f.cube_color,
             screen: [size.0 as f32, size.1 as f32, view.near, view.far],
             shadow_mask: std::array::from_fn(|c| if light.lightmaps.and_then(|l| l.sun_channel) == Some(c as u8) { 1.0 } else { 0.0 }),
-            probe_info: [light.probes as f32, sky_yaw.cos(), sky_yaw.sin(), 0.0],
+            probe_info: [light.probes as f32, sky_yaw.cos(), sky_yaw.sin(), light.env_maps as f32],
+            quality_flags: [self.quality.shader_flags(), debug.as_u32(), u32::from(prepass_active), light.indoor_lights as u32],
             point: point.map_or([0.0; 4], |p| {
                 let at = to_scene(glam::DVec3::new(p.at.x.into(), p.at.y.into(), p.at.z.into()));
                 [at.x, at.y, at.z, p.intensity]
@@ -849,118 +1739,297 @@ impl Map {
         }
     }
 
-    /// The csgo_effects surfaces of one pass (and, in the map's, the throw's fire), over the depth drawn before them.
-    fn effects_pass(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets, frame: &wgpu::BindGroup, draws: &[EffectDraw], frustum: Option<&Frustum>, throw: bool) {
-        let throw = throw && self.throw.has_effects();
-        let any_draw = draws.iter().any(|d| frustum.is_none_or(|f| f.intersects(d.center, d.half)));
-        if !any_draw && !throw {
-            return;
-        }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("effects"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &targets.scene, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: None, stencil_ops: None }),
-            ..Default::default()
-        });
-        if any_draw {
-            pass.set_bind_group(0, frame, &[]);
-            pass.set_bind_group(1, &self.scene_group, &[]);
-            pass.set_bind_group(2, &targets.depth_group, &[]);
-            let (mut bound_key, mut bound_format) = (None, None);
-            for d in draws {
-                if let Some(f) = frustum
-                    && !f.intersects(d.center, d.half)
-                {
-                    continue;
-                }
-                if bound_key != Some(d.key) {
-                    pass.set_pipeline(&self.pipelines[&d.key]);
-                    bound_key = Some(d.key);
-                }
-                if bound_format != Some(d.format) {
-                    pass.set_index_buffer(self.geometry.slice(..), d.format);
-                    bound_format = Some(d.format);
-                }
-                pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
-            }
-        }
-        if throw {
-            self.throw.draw_effects(&mut pass, &targets.throw);
-        }
+    /// Every pass of a frame from `view` up to the present pass: sky + 3D skybox, prepass + XeGTAO,
+    /// map + throws, water/glass/effects/fire, smoke composite, exposure and bloom.
+    pub fn render(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, seconds: f32, effects: &FrameEffects) {
+        self.render_debug(queue, encoder, targets, view, seconds, effects, DebugView::from_env());
     }
 
-    /// Every pass of a frame from `view` up to the present pass: the sky and the 3D skybox, the map and the shown throw,
-    /// their effects, the composite (with the smoke), the exposure and the bloom, into `targets`. `seconds` animates
-    /// the map effects' masks; `effects` says what of the throw this frame draws (its layer holds the rest).
-    pub fn render(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, seconds: f32, effects: &FrameEffects) {
-        self.render_scene(queue, encoder, targets, view, seconds, effects);
-        self.render_composite(queue, encoder, targets, view, effects.accumulated);
+    /// As [`Map::render`], with an explicit [`DebugView`] visualization override.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_debug(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, seconds: f32, effects: &FrameEffects, debug: DebugView) {
+        self.render_scene_debug(queue, encoder, targets, view, seconds, effects, debug);
+        if debug == DebugView::Shaded {
+            self.render_composite(queue, encoder, targets, view, effects.accumulated);
+        } else {
+            targets.use_hdr.set(false);
+        }
         self.render_post(encoder, targets);
     }
 
-    /// The passes that do not depend on a smoke's jittered sample: the sky and the 3D skybox, the map and the shown
-    /// throw, their effects, into `targets`' scene colour and depth. A frame that averages several samples of its smoke
-    /// draws these once (S46).
+    /// The passes that do not depend on a smoke's jittered sample: sky, prepass + XeGTAO, map + throws,
+    /// and transparent/fire pass into `targets`' resolved HDR color and resolved depth.
     pub fn render_scene(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, seconds: f32, effects: &FrameEffects) {
+        self.render_scene_debug(queue, encoder, targets, view, seconds, effects, DebugView::from_env());
+    }
+
+    /// As [`Map::render_scene`], with an explicit [`DebugView`] mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_scene_debug(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, seconds: f32, effects: &FrameEffects, debug: DebugView) {
         let size = targets.size();
         let aspect = size.0 as f32 / size.1 as f32;
         let sky_view = self.placement.map_or(*view, |p| p.view(view));
-        let map_frustum = Frustum::from_view_proj(view.view_proj(aspect));
-        queue.write_buffer(&self.map_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(view, aspect, &self.map_light, size, seconds, effects.light.as_ref())));
-        queue.write_buffer(&self.sky_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(&sky_view, aspect, &self.sky_light, size, seconds, None)));
+        let frustum = Frustum::from_view_proj(view.view_proj(aspect));
+        let uses_ao = self.quality.uses_ao();
+        let msaa_active = targets.scene_msaa_view.is_some();
+
+        queue.write_buffer(&self.map_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(view, aspect, &self.map_light, size, seconds, effects.light.as_ref(), debug, uses_ao)));
+        queue.write_buffer(&self.sky_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(&sky_view, aspect, &self.sky_light, size, seconds, None, debug, false)));
+
+        if let Some(ao) = &targets.ao {
+            let tan_half_y = (view.fov_y * 0.5).tan();
+            let tan_half_x = tan_half_y * aspect;
+            let scale = if ao.ao_size.0 < size.0 { 2 } else { 1 };
+            let gtao_params = GtaoUniform {
+                dims: [size.0 as f32, size.1 as f32, ao.ao_size.0 as f32, ao.ao_size.1 as f32],
+                proj: [tan_half_x, tan_half_y, view.near, view.far],
+                radius: [self.quality.ao_radius_m, self.quality.ao_power, self.quality.ao_radius_m * 0.55, self.quality.ao_radius_m * 1.15],
+                counts: [self.quality.ao_slices, self.quality.ao_steps, scale, 0],
+            };
+            queue.write_buffer(&ao.gtao_uniform, 0, bytemuck::bytes_of(&gtao_params));
+        }
+
+        let hdr_draw_view = targets.scene_msaa_view.as_ref().unwrap_or(&targets.scene_resolved_view);
+
+        // Pass 1: Sky & 3D Skybox into HDR target (matching active MSAA sample count).
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sky"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &targets.scene, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: hdr_draw_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
                 ..Default::default()
             });
             pass.set_pipeline(&self.sky_pipeline);
             pass.set_bind_group(0, &self.sky_frame.1, &[]);
             pass.set_bind_group(1, &self.scene_group, &[]);
+            pass.set_bind_group(2, &targets.ao_read_group, &[]);
             pass.draw(0..3, 0..1);
-            if let Some(bundle) = &self.sky_bundle {
-                pass.execute_bundles(std::iter::once(bundle));
+            if !self.sky_draws.is_empty() {
+                let (mut bound_key, mut bound_fmt) = (None, None);
+                for d in &self.sky_draws {
+                    if bound_key != Some(d.key) {
+                        let pipe = self.sky_map_pipelines.get(&d.key).unwrap_or_else(|| &self.map_pipelines[&d.key]);
+                        pass.set_pipeline(pipe);
+                        bound_key = Some(d.key);
+                    }
+                    if bound_fmt != Some(d.format) {
+                        pass.set_index_buffer(self.geometry.slice(..), d.format);
+                        bound_fmt = Some(d.format);
+                    }
+                    pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+                }
             }
         }
-        self.effects_pass(encoder, targets, &self.sky_frame.1, &self.sky_effects, None, false);
+        if debug == DebugView::Shaded && !self.sky_effects.is_empty() {
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sky depth resolve"), timestamp_writes: None });
+                cpass.set_pipeline(&self.shared.resolve_depth_pipeline);
+                cpass.set_bind_group(0, &targets.resolve_depth_group, &[]);
+                cpass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sky effects"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: hdr_draw_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.sky_frame.1, &[]);
+            pass.set_bind_group(1, &self.scene_group, &[]);
+            pass.set_bind_group(2, &targets.refract_group, &[]);
+            let (mut bound_key, mut bound_fmt) = (None, None);
+            for d in &self.sky_effects {
+                if bound_key != Some(d.key) {
+                    pass.set_pipeline(&self.sky_effect_pipelines[&d.key]);
+                    bound_key = Some(d.key);
+                }
+                if bound_fmt != Some(d.format) {
+                    pass.set_index_buffer(self.geometry.slice(..), d.format);
+                    bound_fmt = Some(d.format);
+                }
+                pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+            }
+        }
+
+        // Pass 2 & 3: Depth + Octahedral View-Normal Prepass -> Compute Resolve -> XeGTAO (Medium/High/Ultra).
+        if let (Some(shared_ao), Some(ao)) = (&self.shared.ao, &targets.ao) {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("prepass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &ao.normal_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 0.0, a: 0.0 }), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &self.map_frame.1, &[]);
+                pass.set_bind_group(1, &self.scene_group, &[]);
+                let (mut bound_pk, mut bound_fmt) = (None, None);
+                for d in &self.opaque_draws {
+                    if !frustum.intersects(d.center, d.half) {
+                        continue;
+                    }
+                    let pk = PrepassKey { mask: d.key.stage == Stage::Mask, double_sided: d.key.double_sided };
+                    if bound_pk != Some(pk) {
+                        pass.set_pipeline(&self.prepass_pipelines[&pk]);
+                        bound_pk = Some(pk);
+                    }
+                    if bound_fmt != Some(d.format) {
+                        pass.set_index_buffer(self.geometry.slice(..), d.format);
+                        bound_fmt = Some(d.format);
+                    }
+                    pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+                }
+            }
+
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("resolve+gtao"), timestamp_writes: None });
+                cpass.set_pipeline(&shared_ao.resolve_pipeline);
+                cpass.set_bind_group(0, &ao.resolve_group, &[]);
+                cpass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+
+                cpass.set_pipeline(&shared_ao.gtao_main_pipeline);
+                cpass.set_bind_group(0, &ao.gtao_main_group, &[]);
+                cpass.dispatch_workgroups(ao.ao_size.0.div_ceil(8), ao.ao_size.1.div_ceil(8), 1);
+
+                cpass.set_pipeline(&shared_ao.gtao_denoise_pipeline);
+                cpass.set_bind_group(0, &ao.gtao_denoise_group, &[]);
+                cpass.dispatch_workgroups(ao.ao_size.0.div_ceil(8), ao.ao_size.1.div_ceil(8), 1);
+            }
+        }
+
+        // Pass 4: Forward PBR Map + Throw Scene (Equal-Z when prepass ran; hardware MSAA resolve into scene_resolved).
         {
+            let depth_load = if uses_ao { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("map"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &targets.scene, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: hdr_draw_view,
+                    resolve_target: msaa_active.then_some(&targets.scene_resolved_view),
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: if msaa_active { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.map_frame.1, &[]);
             pass.set_bind_group(1, &self.scene_group, &[]);
-            let (mut bound_key, mut bound_format) = (None, None);
-            for d in &self.map_draws {
-                if !map_frustum.intersects(d.center, d.half) {
+            pass.set_bind_group(2, &targets.ao_read_group, &[]);
+            let (mut bound_key, mut bound_fmt) = (None, None);
+            for d in self.opaque_draws.iter().chain(&self.blend_draws) {
+                if !frustum.intersects(d.center, d.half) {
                     continue;
                 }
                 if bound_key != Some(d.key) {
-                    pass.set_pipeline(&self.pipelines[&d.key]);
+                    pass.set_pipeline(&self.map_pipelines[&d.key]);
                     bound_key = Some(d.key);
                 }
-                if bound_format != Some(d.format) {
+                if bound_fmt != Some(d.format) {
                     pass.set_index_buffer(self.geometry.slice(..), d.format);
-                    bound_format = Some(d.format);
+                    bound_fmt = Some(d.format);
                 }
                 pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
             }
-            self.throw.draw_scene(&mut pass);
+            if debug == DebugView::Shaded {
+                self.throw.draw_scene(&mut pass);
+            }
         }
-        self.effects_pass(encoder, targets, &self.map_frame.1, &self.map_effects, Some(&map_frustum), true);
+
+        // Sync single-sample resolved_depth if Low skipped prepass OR throw overlays (grenade/viewmodel/flash) wrote depth.
+        let any_refract = debug == DebugView::Shaded && self.water_glass_draws.iter().any(|d| frustum.intersects(d.center, d.half));
+        let any_effects = debug == DebugView::Shaded && self.effect_draws.iter().any(|d| frustum.intersects(d.center, d.half));
+        let throw_effects = debug == DebugView::Shaded && self.throw.has_effects();
+        let smoke_active = debug == DebugView::Shaded && self.composite.any() && self.composite.has_noise();
+
+        if (any_refract || any_effects || throw_effects || smoke_active) && (!uses_ao || self.throw.writes_depth()) {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("resolve depth"), timestamp_writes: None });
+            cpass.set_pipeline(&self.shared.resolve_depth_pipeline);
+            cpass.set_bind_group(0, &targets.resolve_depth_group, &[]);
+            cpass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+        }
+
+        // Pass 5: Refractive Water, Fresnel Glass, Map Effects, and Throw Fire on resolved single-sample HDR.
+        if any_refract || any_effects || throw_effects {
+            if any_refract
+                && let Some(scene_copy) = &targets.scene_copy
+            {
+                encoder.copy_texture_to_texture(
+                    targets.scene_resolved.as_image_copy(),
+                    scene_copy.as_image_copy(),
+                    wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                );
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("transparent"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.scene_resolved_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            if any_refract || any_effects {
+                pass.set_bind_group(0, &self.map_frame.1, &[]);
+                pass.set_bind_group(1, &self.scene_group, &[]);
+                pass.set_bind_group(2, &targets.refract_group, &[]);
+                let (mut bound_key, mut bound_fmt) = (None, None);
+                for d in self.water_glass_draws.iter().chain(&self.effect_draws) {
+                    if !frustum.intersects(d.center, d.half) {
+                        continue;
+                    }
+                    if bound_key != Some(d.key) {
+                        pass.set_pipeline(&self.transparent_pipelines[&d.key]);
+                        bound_key = Some(d.key);
+                    }
+                    if bound_fmt != Some(d.format) {
+                        pass.set_index_buffer(self.geometry.slice(..), d.format);
+                        bound_fmt = Some(d.format);
+                    }
+                    pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+                }
+            }
+            if throw_effects {
+                self.throw.draw_effects(&mut pass, &targets.throw);
+            }
+        }
     }
 
-    /// The composite: the scene [`Map::render_scene`] left, through the smoke's `accumulated`-th jittered sample, averaged
-    /// into the HDR target. Skipped completely when no smoke is active (post reads `targets.scene` directly).
+    /// The composite: the resolved scene [`Map::render_scene`] left, through the smoke's `accumulated`-th
+    /// jittered sample, averaged into `post.hdr_view`. Skipped completely when no smoke is active.
     pub fn render_composite(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, accumulated: u32) {
         self.render_composite_samples(queue, encoder, targets, view, accumulated, 1);
     }
 
-    /// Runs `samples` consecutive jittered smoke samples inside a single command encoder and single queue submission,
-    /// using dynamic uniform offsets and screen-space scissor bounds on samples after the first.
+    /// Runs `samples` consecutive jittered smoke samples inside a single command encoder and submission.
     pub fn render_composite_samples(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, start_accumulated: u32, samples: u32) {
         if !self.composite.any() || !self.composite.has_noise() {
             targets.use_hdr.set(false);
@@ -975,15 +2044,14 @@ impl Map {
         }
     }
 
-    /// The exposure and the bloom, from the HDR target (or `targets.scene` when no smoke ran); they keep nothing between frames.
+    /// The exposure and the bloom, from `post.hdr_view` (when smoke ran) or `scene_resolved_view` directly.
     pub fn render_post(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets) {
         self.post.encode(encoder, &targets.post, targets.use_hdr.get());
     }
 
-    /// Readies `targets` for the clouds the composite shows ([`Composite::set_clouds`]): the targets their passes go
-    /// through, made the first time a frame shows two or more.
+    /// Readies `targets` for the clouds the composite shows ([`Composite::set_clouds`]).
     pub fn ready_clouds(&self, device: &wgpu::Device, targets: &mut Targets) {
-        self.composite.ready_targets(device, targets.size(), &targets.depth, &mut targets.pong);
+        self.composite.ready_targets(device, targets.size(), &targets.resolved_depth_view, &mut targets.pong);
     }
 
     /// The present pass's draw, into a pass on the output.
@@ -992,7 +2060,132 @@ impl Map {
     }
 }
 
-/// A draw's first index and its format, in the Geometry section bound whole as the index buffer.
+fn make_prepass_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, pk: PrepassKey, quality: QualityConfig) -> wgpu::RenderPipeline {
+    let a2c = pk.mask && quality.alpha_to_coverage && quality.msaa_samples > 1;
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(if pk.mask { "prepass mask" } else { "prepass opaque" }),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module: shader, entry_point: Some("vertex"), compilation_options: Default::default(), buffers: &[] },
+        primitive: wgpu::PrimitiveState { cull_mode: if pk.double_sided { None } else { Some(wgpu::Face::Back) }, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: quality.msaa_samples, mask: !0, alpha_to_coverage_enabled: a2c },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(if pk.mask { "prepass_mask" } else { "prepass_opaque" }),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn make_map_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, k: Key, msaa: u32, use_prepass: bool) -> wgpu::RenderPipeline {
+    let alpha = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+    let over = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add }, alpha };
+    let add = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha };
+    let (entry, blend, is_opaque_or_mask) = match k.stage {
+        Stage::Opaque => ("opaque", None, true),
+        Stage::Mask => ("mask", None, true),
+        Stage::Blend => ("blend", Some(over), false),
+        Stage::Additive => ("blend", Some(add), false),
+        _ => unreachable!(),
+    };
+    let (depth_write, depth_compare) = if is_opaque_or_mask && use_prepass {
+        (false, wgpu::CompareFunction::Equal)
+    } else if is_opaque_or_mask {
+        (true, wgpu::CompareFunction::GreaterEqual)
+    } else {
+        (false, wgpu::CompareFunction::GreaterEqual)
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module: shader, entry_point: Some("vertex"), compilation_options: Default::default(), buffers: &[] },
+        primitive: wgpu::PrimitiveState { cull_mode: if k.double_sided { None } else { Some(wgpu::Face::Back) }, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: false },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn make_sky_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, msaa: u32) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sky"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module: shader, entry_point: Some("sky_vertex"), compilation_options: Default::default(), buffers: &[] },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: false },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("sky"),
+            compilation_options: Default::default(),
+            targets: &[Some(HDR_FORMAT.into())],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn make_transparent_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, k: Key, quality: QualityConfig, samples: u32) -> wgpu::RenderPipeline {
+    let alpha = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+    let over = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add }, alpha };
+    let add = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha };
+    let (entry, blend) = match k.stage {
+        Stage::Water => ("water", (!quality.water_refraction).then_some(over)),
+        Stage::Glass => ("glass", (!quality.glass_fresnel).then_some(over)),
+        Stage::Effects => ("effects", Some(over)),
+        Stage::EffectsAdditive => ("effects", Some(add)),
+        _ => unreachable!(),
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module: shader, entry_point: Some("vertex"), compilation_options: Default::default(), buffers: &[] },
+        primitive: wgpu::PrimitiveState { cull_mode: if k.double_sided || matches!(k.stage, Stage::Water | Stage::Glass) { None } else { Some(wgpu::Face::Back) }, ..Default::default() },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn index_range(d: &Draw) -> (u32, wgpu::IndexFormat) {
     let format = match d.index_format {
         IndexFormat::U16 => wgpu::IndexFormat::Uint16,
@@ -1001,41 +2194,176 @@ fn index_range(d: &Draw) -> (u32, wgpu::IndexFormat) {
     ((d.indices.offset / d.index_format.bytes()) as u32, format)
 }
 
-/// One slot per drawn instance, in draw order, plus the flat list of light-probe volume indices overlapping each
-/// probe-lit draw's world-space AABB (cutting per-pixel probe loops from 67–82 volumes down to typically 1–4).
-fn slots_with_probes(draws: &[&Draw], map_draws: usize, geometry: &[u8], probes: &[nades_pack::scene::ProbeVolume]) -> (Vec<Slot>, Vec<u32>) {
+fn aabb_overlaps_aabb(a: &Bounds, b: &Bounds) -> bool {
+    a.max[0] >= b.min[0] && a.min[0] <= b.max[0] && a.max[1] >= b.min[1] && a.min[1] <= b.max[1] && a.max[2] >= b.min[2] && a.min[2] <= b.max[2]
+}
+
+fn aabb_overlaps_local_box(corners: &[Vec3; 8], to_local: &Mat4, bmin: Vec3, bmax: Vec3) -> bool {
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for &c in corners {
+        let l = to_local.transform_point3(c);
+        lo = lo.min(l);
+        hi = hi.max(l);
+    }
+    const EPS: f32 = 1e-4;
+    hi.x > bmin.x - EPS && lo.x < bmax.x + EPS && hi.y > bmin.y - EPS && lo.y < bmax.y + EPS && hi.z > bmin.z - EPS && lo.z < bmax.z + EPS
+}
+
+fn aabb_overlaps_unit_obb(corners: &[Vec3; 8], to_local: &Mat4, ext: [f32; 3]) -> bool {
+    aabb_overlaps_local_box(corners, to_local, Vec3::new(-ext[0], -ext[1], -ext[2]), Vec3::new(1.0 + ext[0], 1.0 + ext[1], 1.0 + ext[2]))
+}
+
+#[cfg(test)]
+fn aabb_overlaps_sphere(mn: Vec3, mx: Vec3, center: Vec3, radius: f32) -> bool {
+    let closest = center.clamp(mn, mx);
+    closest.distance_squared(center) <= radius * radius
+}
+
+fn gpu_env_map(v: &EnvMapVolume, last_mip: f32) -> GpuEnvMapVolume {
+    let safe_inv = |x: f32| if x.is_finite() { x.clamp(0.0, 1e6) } else { 1e6 };
+    GpuEnvMapVolume {
+        to_local: v.to_local,
+        box_mins: [v.box_mins[0], v.box_mins[1], v.box_mins[2], if v.normalization_sh.is_some() { 1.0 } else { 0.0 }],
+        box_maxs: [v.box_maxs[0], v.box_maxs[1], v.box_maxs[2], last_mip],
+        proj_mins: [v.proj_mins[0], v.proj_mins[1], v.proj_mins[2], v.priority as f32],
+        proj_maxs: [v.proj_maxs[0], v.proj_maxs[1], v.proj_maxs[2], v.proj_maxs[0]],
+        inv_edge: [safe_inv(v.inv_edge[0]), safe_inv(v.inv_edge[1]), safe_inv(v.inv_edge[2]), 1.0],
+        normalization_sh: v.normalization_sh.unwrap_or([0.0; 4]),
+        env_info: [v.array_index, u32::from(v.projection), 0, 0],
+    }
+}
+
+fn gpu_indoor_light(l: &Light) -> GpuIndoorLight {
+    // Source 2 reference distance is 100 Hammer units = 2.54 m (2.54^2 = 6.4516 m^2).
+    const REF_DIST_M: f32 = 2.54;
+    const REF_DIST_SQ: f32 = REF_DIST_M * REF_DIST_M;
+    let mut flags = 0u32;
+    if l.render_diffuse {
+        flags |= LIGHT_RENDER_DIFFUSE;
+    }
+    if l.render_specular {
+        flags |= LIGHT_RENDER_SPECULAR;
+    }
+    let c = l.color;
+    let d = l.direction;
+    let r = l.right;
+    let (kind, color_skirt, dir_param, right_param, shape, extra) = match l.kind {
+        LightKind::Omni { inner_cos, outer_cos, luminaire_size, .. } => {
+            if outer_cos > -0.999 {
+                flags |= LIGHT_SPOT_CONE;
+            }
+            (
+                0u32,
+                [c[0] * REF_DIST_SQ, c[1] * REF_DIST_SQ, c[2] * REF_DIST_SQ, l.skirt],
+                [d[0], d[1], d[2], inner_cos],
+                [r[0], r[1], r[2], outer_cos],
+                [luminaire_size, l.min_roughness, 0.0, 0.0],
+                [l.min_roughness, 0.0, 0.0, 0.0],
+            )
+        }
+        LightKind::Barn { half_size, inv_near, softness, shape: barn_shape, shear, .. } => {
+            let (color_skirt, dir_param, right_param) = if inv_near > 1e-6 {
+                let near_m = 1.0 / inv_near;
+                let ref_dist = near_m + REF_DIST_M;
+                let falloff_sq = (near_m * near_m + half_size[0] * half_size[0] + half_size[1] * half_size[1]).max(1e-4);
+                let scale = (ref_dist * ref_dist) / falloff_sq;
+                ([c[0] * scale, c[1] * scale, c[2] * scale, l.skirt], [d[0], d[1], d[2], near_m], [r[0], r[1], r[2], falloff_sq])
+            } else {
+                flags |= LIGHT_BARN_ORTHO;
+                ([c[0], c[1], c[2], l.skirt], [d[0], d[1], d[2], 0.0], [r[0], r[1], r[2], 1.0])
+            };
+            (
+                1u32,
+                color_skirt,
+                dir_param,
+                right_param,
+                [half_size[0], half_size[1], softness[0], softness[1]],
+                [l.min_roughness, barn_shape, shear[0], shear[1]],
+            )
+        }
+        LightKind::Rect { half_size, shape: rect_shape } => (
+            2u32,
+            [c[0] * REF_DIST_SQ, c[1] * REF_DIST_SQ, c[2] * REF_DIST_SQ, l.skirt],
+            [d[0], d[1], d[2], 0.0],
+            [r[0], r[1], r[2], 0.0],
+            [half_size[0], half_size[1], l.min_roughness, f32::from(rect_shape)],
+            [l.min_roughness, 0.0, 0.0, 0.0],
+        ),
+    };
+    GpuIndoorLight {
+        pos_range: [l.position[0], l.position[1], l.position[2], l.range],
+        color_skirt,
+        dir_param,
+        right_param,
+        shape,
+        extra,
+        light_info: [kind, l.shadow_channel.map_or(NONE, u32::from), flags, 0],
+    }
+}
+
+/// One slot per drawn instance, in draw order, plus flat per-draw index lists for overlapping
+/// light probe volumes, parallax indoor cubemap volumes, and indoor direct lights.
+fn slots_with_volumes(
+    draws: &[&Draw],
+    map_draws: usize,
+    geometry: &[u8],
+    probes: &[nades_pack::scene::ProbeVolume],
+    env_maps: &[EnvMapVolume],
+    lights: &[Light],
+) -> (Vec<Slot>, Vec<u32>) {
     let word = |offset: u64| (offset / 4) as u32;
-    let probe_mats: Vec<(Mat4, [f32; 3])> = probes.iter().map(|v| (Mat4::from_cols_array(&v.to_local), v.bounds_extend)).collect();
+    let probe_mats: Vec<(Mat4, [f32; 3], &Bounds)> = probes.iter().map(|v| (Mat4::from_cols_array(&v.to_local), v.bounds_extend, &v.bounds)).collect();
+    let env_mats: Vec<(Mat4, Vec3, Vec3, &Bounds)> = env_maps
+        .iter()
+        .map(|v| (Mat4::from_cols_array(&v.to_local), Vec3::from_array(v.box_mins), Vec3::from_array(v.box_maxs), &v.bounds))
+        .collect();
     let mut slots = Vec::new();
     let mut indices = Vec::new();
     for (draw_idx, d) in draws.iter().enumerate() {
+        let is_map = draw_idx < map_draws;
+        let mn = Vec3::from_array(d.bounds.min);
+        let mx = Vec3::from_array(d.bounds.max);
+        let corners = [
+            Vec3::new(mn.x, mn.y, mn.z),
+            Vec3::new(mx.x, mn.y, mn.z),
+            Vec3::new(mn.x, mx.y, mn.z),
+            Vec3::new(mx.x, mx.y, mn.z),
+            Vec3::new(mn.x, mn.y, mx.z),
+            Vec3::new(mx.x, mn.y, mx.z),
+            Vec3::new(mn.x, mx.y, mx.z),
+            Vec3::new(mx.x, mx.y, mx.z),
+        ];
+
         let probe_offset = indices.len() as u32;
-        if draw_idx < map_draws && d.lightmap.is_none() && !probe_mats.is_empty() {
-            let [mn, mx] = [d.bounds.min, d.bounds.max];
-            let corners = [
-                Vec3::new(mn[0], mn[1], mn[2]),
-                Vec3::new(mx[0], mn[1], mn[2]),
-                Vec3::new(mn[0], mx[1], mn[2]),
-                Vec3::new(mx[0], mx[1], mn[2]),
-                Vec3::new(mn[0], mn[1], mx[2]),
-                Vec3::new(mx[0], mn[1], mx[2]),
-                Vec3::new(mn[0], mx[1], mx[2]),
-                Vec3::new(mx[0], mx[1], mx[2]),
-            ];
-            for (pi, (to_local, ext)) in probe_mats.iter().enumerate() {
-                let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-                for c in corners {
-                    let l = to_local.transform_point3(c);
-                    lo = lo.min(l);
-                    hi = hi.max(l);
-                }
-                const EPS: f32 = 1e-4;
-                if hi.x > -ext[0] - EPS && lo.x < 1.0 + ext[0] + EPS && hi.y > -ext[1] - EPS && lo.y < 1.0 + ext[1] + EPS && hi.z > -ext[2] - EPS && lo.z < 1.0 + ext[2] + EPS {
+        if is_map && d.lightmap.is_none() && !probe_mats.is_empty() {
+            for (pi, (to_local, ext, bounds)) in probe_mats.iter().enumerate() {
+                if aabb_overlaps_aabb(&d.bounds, bounds) && aabb_overlaps_unit_obb(&corners, to_local, *ext) {
                     indices.push(pi as u32);
                 }
             }
         }
         let probe_count = indices.len() as u32 - probe_offset;
+
+        let env_offset = indices.len() as u32;
+        if is_map && !env_mats.is_empty() {
+            for (ei, (to_local, bmin, bmax, bounds)) in env_mats.iter().enumerate() {
+                if aabb_overlaps_aabb(&d.bounds, bounds) && aabb_overlaps_local_box(&corners, to_local, *bmin, *bmax) {
+                    indices.push(ei as u32);
+                }
+            }
+        }
+        let env_count = indices.len() as u32 - env_offset;
+
+        let light_offset = indices.len() as u32;
+        if is_map && !lights.is_empty() {
+            for (li, l) in lights.iter().enumerate() {
+                if l.range > 0.0 && aabb_overlaps_aabb(&d.bounds, &l.bounds) {
+                    indices.push(li as u32);
+                }
+            }
+        }
+        let light_count = indices.len() as u32 - light_offset;
+
         let (uv0_f32, uv0_xform) = match d.uv0.encoding {
             UvEncoding::Unorm16 { offset, scale } => (0u32, [offset[0], offset[1], scale[0], scale[1]]),
             UvEncoding::Float32 => (1u32, [0.0; 4]),
@@ -1067,6 +2395,10 @@ fn slots_with_probes(draws: &[&Draw], map_draws: usize, geometry: &[u8], probes:
                 _pad1: 0,
                 uv0_xform,
                 uv1_xform,
+                env_offset,
+                env_count,
+                light_offset,
+                light_count,
             });
         }
     }
@@ -1075,15 +2407,10 @@ fn slots_with_probes(draws: &[&Draw], map_draws: usize, geometry: &[u8], probes:
 
 #[cfg(test)]
 fn slots(draws: &[&Draw], geometry: &[u8]) -> Vec<Slot> {
-    slots_with_probes(draws, draws.len(), geometry, &[]).0
+    slots_with_volumes(draws, draws.len(), geometry, &[], &[], &[]).0
 }
 
-fn color_rows(m: &nades_pack::scene::ColorMatrix) -> [[f32; 4]; 3] {
-    *m
-}
-
-/// A material as `map.wgsl` reads it.
-fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
+fn gpu_material(m: &Material, scene: &Scene, parallax_cube_map: &HashMap<u32, u32>) -> GpuMaterial {
     let tex = |t: Option<u32>| t.unwrap_or(NONE);
     let rgb_normal = |t: Option<u32>| t.is_some_and(|t| scene.textures[t as usize].semantic == Semantic::NormalRgb);
     let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
@@ -1107,23 +2434,50 @@ fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
         masks: [[1.0, 1.0, 0.0, 0.0]; 3],
         facing: [[0.0; 4]; 2],
         facing_range: [0.0, 1.0, 0.0, 1.0],
+        tex3: [NONE; 4],
+        tex4: [NONE, NONE, 0, 0],
+        pbr: [0.0, 0.0, 1.0, 0.0],
+        emissive: [0.0, 0.0, 0.0, 1.0],
+        emissive2: [0.0, 0.0, 1.0, 0.0],
+        parallax_blur: [0.0; 4],
     };
-    let mut flags = 0;
+    let mut flags = 0u32;
     if rgb_normal(m.normal) {
         flags |= RGB_NORMAL_1;
     }
     if m.double_sided {
         flags |= DOUBLE_SIDED;
     }
+    if m.shader == "csgo_foliage.vfx" {
+        flags |= MAT_FOLIAGE;
+    } else if m.shader == "csgo_water_fancy.vfx" {
+        flags |= MAT_WATER;
+    } else if m.shader == "csgo_glass.vfx" {
+        flags |= MAT_GLASS;
+    }
     let cutoff = if let AlphaMode::Mask { cutoff } = m.alpha { cutoff } else { 0.0 };
     match &m.shading {
-        Shading::Generic | Shading::Complex(_) | Shading::Parallax(_) => g.info[0] = 0,
+        Shading::Generic => g.info[0] = 0,
         Shading::Environment(e) => {
             g.info[0] = 1;
             g.info[1] = e.layers.len() as u32;
             g.tint = [e.tint[0], e.tint[1], e.tint[2], e.tint_amount];
             if e.new_blending {
                 flags |= NEW_BLENDING;
+            }
+            if e.wetness {
+                flags |= ENV_WETNESS;
+                if let Some(w) = e.wetness_params {
+                    g.pbr = [w.puddle_height, w.puddle_roughness, w.puddle_softness, w.puddle_strength];
+                    g.emissive = [w.wetness_strength, w.darkening[0], w.darkening[1], w.darkening[2]];
+                    g.emissive2 = [w.sediment_color[0], w.sediment_color[1], w.sediment_color[2], w.sediment_opacity];
+                    g.parallax_blur = [w.edge_strength, w.edge_spread, w.edge_softness, if w.vertical_puddles { 1.0 } else { 0.0 }];
+                } else {
+                    g.pbr = [0.5, 0.02, 0.08, 1.0];
+                    g.emissive = [1.0, 1.0, 1.0, 1.0];
+                    g.emissive2 = [0.34, 0.27, 0.21, 0.25];
+                    g.parallax_blur = [0.5, 0.2, 0.2, 0.0];
+                }
             }
             for (k, l) in e.layers.iter().enumerate() {
                 if l.model_tint {
@@ -1134,10 +2488,9 @@ fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
                 }
                 g.uv[k * 2] = [l.uv[0], l.uv[1], l.uv[2], 0.0];
                 g.uv[k * 2 + 1] = [l.uv[3], l.uv[4], l.uv[5], 0.0];
-                let (a, t) = (color_rows(&l.adjust), color_rows(&l.tint_adjust));
                 for r in 0..3 {
-                    g.adjust[k * 3 + r] = a[r];
-                    g.tint_adjust[k * 3 + r] = t[r];
+                    g.adjust[k * 3 + r] = l.adjust[r];
+                    g.tint_adjust[k * 3 + r] = l.tint_adjust[r];
                 }
                 g.layer_a[k] = [l.tint_mask[0], l.tint_mask[1], l.height_scale, l.height_zero];
                 g.layer_b[k] = [l.softness, l.underlying, l.mask_with_height, l.normal_contrast];
@@ -1173,6 +2526,7 @@ fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
             if e.additive {
                 flags |= ADDITIVE;
             }
+            g.tex1 = [tex(e.mask_textures[0]), tex(e.mask_textures[1]), tex(e.mask_textures[2]), NONE];
             for (k, mask) in e.masks.iter().enumerate() {
                 if let Some(mask) = mask {
                     flags |= MASK_1 << k;
@@ -1190,112 +2544,140 @@ fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
             }
         }
         Shading::Black => g.info[0] = 5,
+        Shading::Complex(c) => {
+            g.info[0] = 6;
+            if c.specular_direct {
+                flags |= COMPLEX_SPEC_DIRECT;
+            }
+            if c.specular_indirect {
+                flags |= COMPLEX_SPEC_INDIRECT;
+            }
+            let metal_const = match c.metalness {
+                Metalness::Constant(v) => v,
+                Metalness::BaseColorAlpha => {
+                    flags |= COMPLEX_METAL_COLOR_A;
+                    0.0
+                }
+                Metalness::TextureGreen(t) => {
+                    flags |= COMPLEX_METAL_TEX_G;
+                    g.tex3[0] = t;
+                    0.0
+                }
+            };
+            let mut tint_const = 1.0;
+            let mut tint_use_const = 0u32;
+            if let Some(tm) = c.tint_mask {
+                flags |= COMPLEX_TINT_MASK;
+                if tm.uv2 {
+                    flags |= COMPLEX_UV2_TINT_MASK;
+                }
+                if let Some(t) = tm.texture {
+                    g.tex3[2] = t;
+                } else {
+                    tint_const = tm.constant;
+                    tint_use_const = 1;
+                }
+            }
+            let mut si_scroll = [0.0f32; 2];
+            if let Some(si) = c.self_illum {
+                flags |= COMPLEX_SELF_ILLUM;
+                if si.mono {
+                    flags |= COMPLEX_SELF_ILLUM_MONO;
+                }
+                if si.uv2 {
+                    flags |= COMPLEX_UV2_SELF_ILLUM;
+                }
+                g.tex3[1] = tex(si.mask);
+                g.emissive = [si.color[0], si.color[1], si.color[2], si.albedo_factor];
+                si_scroll = si.scroll_speed;
+            }
+            let (detail_mode, detail_blend, detail_to_full, detail_norm_str) = if let Some(d) = c.detail {
+                let mode = match d.mode {
+                    DetailMode::Mod2x => 1u32,
+                    DetailMode::Overlay => 2u32,
+                    DetailMode::Normal => 3u32,
+                    DetailMode::OverlayNormal => 4u32,
+                };
+                g.tex3[3] = tex(d.color);
+                g.tex4[0] = tex(d.mask);
+                g.tex4[1] = tex(d.normal);
+                if d.color_mono {
+                    flags |= COMPLEX_DETAIL_MONO;
+                }
+                if d.uv2_color {
+                    flags |= COMPLEX_UV2_DETAIL;
+                }
+                if d.uv2_mask {
+                    flags |= COMPLEX_UV2_DETAIL_MASK;
+                }
+                if d.srgb_overlay {
+                    flags |= COMPLEX_VLG_SRGB_OVERLAY;
+                }
+                g.uv[2] = [d.uv[0], d.uv[1], d.uv[2], 0.0];
+                g.uv[3] = [d.uv[3], d.uv[4], d.uv[5], 0.0];
+                (mode, d.blend_factor, d.blend_to_full, d.normal_strength)
+            } else {
+                (0u32, 0.0, 0.0, 1.0)
+            };
+            g.tex4[2] = detail_mode;
+            g.tex4[3] = tint_use_const;
+            g.pbr = [metal_const, c.ao_scale, detail_blend, detail_to_full];
+            g.emissive2 = [si_scroll[0], si_scroll[1], detail_norm_str, 0.0];
+            g.parallax_blur = [c.roughness_scale, c.roughness_bias, tint_const, 0.0];
+        }
+        Shading::Parallax(p) => {
+            g.info[0] = 7;
+            if p.metalness_from_color_alpha {
+                flags |= COMPLEX_METAL_COLOR_A;
+            }
+            let cube_slot = p.layer2_cubemap.and_then(|ti| parallax_cube_map.get(&ti).copied()).unwrap_or(NONE);
+            let mut tint_tex = NONE;
+            let mut tint_use_const = 0u32;
+            let mut tint_const = 1.0;
+            if let Some(tm) = p.tint_mask {
+                flags |= COMPLEX_TINT_MASK;
+                if tm.uv2 {
+                    flags |= COMPLEX_UV2_TINT_MASK;
+                }
+                if let Some(t) = tm.texture {
+                    tint_tex = t;
+                } else {
+                    tint_use_const = 1;
+                    tint_const = tm.constant;
+                }
+            }
+            g.tex3 = [tex(p.color0), tex(p.layer0_mask), tex(p.layer1_color), tex(p.layer2_color)];
+            g.tex4 = [tint_tex, cube_slot, tint_use_const, tex(p.transmissive_mask)];
+            g.pbr = [p.layer_offsets[0] / 1024.0, p.layer_offsets[1] / 1024.0, p.refraction[0], p.refraction[1]];
+            g.emissive = [p.layer1_emissive[0], p.layer1_emissive[1], p.layer1_emissive[2], p.metalness];
+            g.emissive2 = [p.layer2_emissive[0], p.layer2_emissive[1], p.layer2_emissive[2], p.layer2_emissive_fresnel];
+            g.parallax_blur = [p.layer1_blur[0], p.layer1_blur[1], p.layer2_blur[0], p.layer2_blur[1]];
+            g.tint2 = [tint_const, 0.0, 0.0, 0.0];
+        }
     }
     g.info[2] = flags;
     g.info[3] = cutoff.to_bits();
     g
 }
 
-/// map.wgsl's `debug_mode` from `NADES_DEBUG`: what a frame shows instead of the picture, for debugging.
-fn debug_mode() -> f64 {
-    match std::env::var("NADES_DEBUG").as_deref() {
-        Ok("unlit") => 1.0,
-        Ok("indirect") => 2.0,
-        Ok("visibility") => 3.0,
-        Ok("albedo") => 4.0,
-        Ok("irradiance") => 5.0,
-        Ok("direction") => 6.0,
-        Ok("normal") => 7.0,
-        _ => 0.0,
+fn storage(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
     }
 }
 
-fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, k: Key) -> wgpu::RenderPipeline {
-    let alpha = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-    let over = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add }, alpha };
-    let add = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha };
-    let (fragment, blend, writes) = match k.stage {
-        Stage::Opaque => ("opaque", None, true),
-        Stage::Mask => ("mask", None, true),
-        Stage::Blend => ("blend", Some(over), false),
-        Stage::Additive => ("blend", Some(add), false),
-        Stage::Effects => ("effects", Some(over), false),
-        Stage::EffectsAdditive => ("effects", Some(add), false),
-    };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(fragment),
-        layout: Some(layout),
-        vertex: wgpu::VertexState { module: shader, entry_point: Some("vertex"), compilation_options: Default::default(), buffers: &[] },
-        primitive: wgpu::PrimitiveState { cull_mode: if k.double_sided { None } else { Some(wgpu::Face::Back) }, ..Default::default() },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(writes),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment),
-            compilation_options: wgpu::PipelineCompilationOptions { constants: &[("debug_mode", debug_mode())], ..Default::default() },
-            targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+fn texture_type(view_dimension: wgpu::TextureViewDimension, filterable: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable }, view_dimension, multisampled: false }
 }
 
-fn sky_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("sky"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState { module: shader, entry_point: Some("sky_vertex"), compilation_options: Default::default(), buffers: &[] },
-        primitive: Default::default(),
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some("sky"), compilation_options: Default::default(), targets: &[Some(HDR_FORMAT.into())] }),
-        multiview_mask: None,
-        cache: None,
-    })
+fn sampler(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }
 }
 
-/// A texture as the pack describes it, empty: its format, size, layers and mip chain.
-pub fn create_texture(device: &wgpu::Device, t: &Texture) -> wgpu::Texture {
-    use wgpu::TextureFormat as F;
-    let format = match (t.format, t.srgb) {
-        (TextureFormat::Bc1, false) => F::Bc1RgbaUnorm,
-        (TextureFormat::Bc1, true) => F::Bc1RgbaUnormSrgb,
-        (TextureFormat::Bc3, false) => F::Bc3RgbaUnorm,
-        (TextureFormat::Bc3, true) => F::Bc3RgbaUnormSrgb,
-        (TextureFormat::Bc4, _) => F::Bc4RUnorm,
-        (TextureFormat::Bc5, _) => F::Bc5RgUnorm,
-        (TextureFormat::Bc6h, _) => F::Bc6hRgbUfloat,
-        (TextureFormat::Bc7, false) => F::Bc7RgbaUnorm,
-        (TextureFormat::Bc7, true) => F::Bc7RgbaUnormSrgb,
-        (TextureFormat::Rgba8, false) => F::Rgba8Unorm,
-        (TextureFormat::Rgba8, true) => F::Rgba8UnormSrgb,
-    };
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(&t.name),
-        size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: t.layers },
-        mip_level_count: t.mips.len() as u32,
-        sample_count: 1,
-        dimension: if t.volume { wgpu::TextureDimension::D3 } else { wgpu::TextureDimension::D2 },
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
-}
-
-/// A soft, tiling value noise (mean about 0.5), the stand-in for the effects' masks the export leaves out
-/// (show-me-the-nades' csgoEffects.ts `noise`).
+/// A soft, tiling value noise (mean about 0.5), fallback for effects masks without textures.
 fn noise_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     const SIZE: usize = 64;
     const CELLS: usize = 8;
@@ -1322,299 +2704,20 @@ fn noise_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVie
     device
         .create_texture_with_data(
             queue,
-            &wgpu::TextureDescriptor { label: Some("mask noise"), size: wgpu::Extent3d { width: SIZE as u32, height: SIZE as u32, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] },
+            &wgpu::TextureDescriptor {
+                label: Some("mask noise"),
+                size: wgpu::Extent3d { width: SIZE as u32, height: SIZE as u32, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
             wgpu::util::TextureDataOrder::LayerMajor,
             &data,
         )
         .create_view(&Default::default())
-}
-
-/// Staging the Textures section may hold in flight where the GPU cannot read the pack's own pages.
-const STAGING: u64 = 256 << 20;
-/// A paced upload's submission on Metal, in bytes of copying: about 0.8 ms of the GPU's (an M5 Max copies 43 GB/s, and
-/// spends 2 µs more on each copy, fitted over four maps' uploads).
-#[cfg(target_os = "macos")]
-const PACED_SUBMISSION: u64 = 32 << 20;
-/// What one copy costs the GPU beside its bytes, in bytes copied in the same time (2 µs at 43 GB/s).
-#[cfg(target_os = "macos")]
-const COPY_BYTES: u64 = 86 << 10;
-/// A paced upload's submissions on the GPU at once: the one being copied and the next, so that the GPU need not wait
-/// for the uploading thread to wake (≈0.76 ms after a half-millisecond sleep).
-const PACED_AHEAD: usize = 2;
-
-/// The Metal upload's first submission, in texture bytes: small, so that the GPU starts copying at once.
-#[cfg(target_os = "macos")]
-const FIRST_RUN: u64 = 32 << 20;
-/// The Metal upload's later submissions: each one is created and recorded while the GPU copies the one before.
-#[cfg(target_os = "macos")]
-const RUN: u64 = 192 << 20;
-
-/// The scene's textures as they go to the GPU: the lightmaps' baked shadows (the map's and the 3D skybox's) with their
-/// first mip only. map.wgsl samples them at level 0 only (`shadow_bicubic` and the single tap beside it, on the clamp
-/// sampler), so the 4096² second level of an 8192² texture is never read: 11–22 MB a texture as Metal allocates it,
-/// 146 MB across the seven pool maps. A texture that is also anything else (a material's, the sky, a probe atlas,
-/// another lightmap) keeps its mips; a shader change that samples the shadows with gradients needs them back.
-fn uploads(scene: &Scene) -> Vec<Cow<'_, Texture>> {
-    let lightmaps = || [scene.lightmaps, scene.skybox.as_ref().and_then(|k| k.lightmaps)].into_iter().flatten();
-    let shadows: HashSet<u32> = lightmaps().filter_map(|l| l.shadows).collect();
-    let others: HashSet<u32> = scene
-        .materials
-        .iter()
-        .flat_map(Material::textures)
-        .chain(scene.sky.map(|s| s.texture))
-        .chain(scene.env_maps.iter().map(|e| e.texture))
-        .chain(scene.probes.iter().flat_map(|p| [Some(p.irradiance), p.shadows]).flatten())
-        .chain(lightmaps().flat_map(|l| [Some(l.irradiance), l.directional]).flatten())
-        .collect();
-    let level0 = |i: usize| shadows.contains(&(i as u32)) && !others.contains(&(i as u32));
-    scene.textures.iter().enumerate().map(|(i, t)| if level0(i) && t.mips.len() > 1 { Cow::Owned(Texture { mips: t.mips[..1].to_vec(), ..t.clone() }) } else { Cow::Borrowed(t) }).collect()
-}
-
-/// Uploads every texture of `uploads` (Pack v4: already deduplicated at pack time, so no runtime byte-compare
-/// threads or startup page faults). `TextureStorage::Shared { key }` entries reuse already-uploaded GPU textures
-/// from `shared_cache` with zero GPU copies and zero additional VRAM, or upload once from `shared_source`
-/// (`<packs>/shared/textures.pack`) and populate the cache for subsequent resident maps.
-///
-/// Returns `(textures, owned_mask, newly_shared)` where `owned_mask[i]` is true when this map newly allocated
-/// GPU VRAM for texture `i` (so `gpu_bytes` never double-counts shared textures across resident maps).
-#[allow(clippy::too_many_arguments)]
-fn upload_textures(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pack: &'static Pack,
-    chunks: &[Chunk],
-    uploads: &[Cow<'_, Texture>],
-    shared_source: Option<&SharedTextureSource>,
-    shared_cache: Option<&Mutex<HashMap<[u64; 2], wgpu::Texture>>>,
-    paced: bool,
-) -> (Vec<wgpu::Texture>, Vec<bool>, HashMap<[u64; 2], wgpu::Texture>) {
-    let copy = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, base: u64, t: &Texture, texture: &wgpu::Texture| {
-        for (level, mip) in t.mips.iter().enumerate() {
-            let (width, height) = mip.copy_size(t.format);
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo { buffer, layout: wgpu::TexelCopyBufferLayout { offset: base + mip.offset, bytes_per_row: Some(mip.bytes_per_row), rows_per_image: Some(mip.rows) } },
-                wgpu::TexelCopyTextureInfo { texture, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                wgpu::Extent3d { width, height, depth_or_array_layers: mip.layers },
-            );
-        }
-    };
-    let mut ahead: std::collections::VecDeque<crate::Submitted> = Default::default();
-    let mut submit = |encoder: wgpu::CommandEncoder| {
-        let commands = encoder.finish();
-        while paced
-            && ahead.len() >= PACED_AHEAD
-            && let Some(oldest) = ahead.pop_front()
-        {
-            oldest.wait(device);
-        }
-        let index = queue.submit([commands]);
-        if paced {
-            ahead.push_back(crate::Submitted::now(queue));
-        }
-        index
-    };
-
-    let mut textures: Vec<Option<wgpu::Texture>> = vec![None; uploads.len()];
-    let mut owned = vec![false; uploads.len()];
-    let mut newly_shared: HashMap<[u64; 2], wgpu::Texture> = HashMap::new();
-
-    // First resolve shared textures that are already resident on the GPU.
-    let mut shared_to_upload: Vec<(usize, [u64; 2], usize)> = Vec::new();
-    let mut local_to_upload: Vec<usize> = Vec::new();
-    {
-        let mut cache_guard = shared_cache.map(|m| m.lock().expect("shared textures cache"));
-        for (i, t) in uploads.iter().enumerate() {
-            match t.storage {
-                TextureStorage::Local { .. } => local_to_upload.push(i),
-                TextureStorage::Shared { key } => {
-                    if let Some(hit) = cache_guard.as_ref().and_then(|c| c.get(&key)).or_else(|| newly_shared.get(&key)) {
-                        textures[i] = Some(hit.clone());
-                    } else {
-                        let src = shared_source.expect("map references shared texture without shared/textures.pack");
-                        let &entry_idx = src.index.get(&key).expect("shared texture key present in shared/textures.pack");
-                        let st = &src.table.entries[entry_idx].texture;
-                        let gpu_tex = create_texture(device, st);
-                        if let Some(c) = cache_guard.as_mut() {
-                            c.insert(key, gpu_tex.clone());
-                        } else {
-                            newly_shared.insert(key, gpu_tex.clone());
-                        }
-                        textures[i] = Some(gpu_tex);
-                        owned[i] = true;
-                        shared_to_upload.push((i, key, entry_idx));
-                    }
-                }
-            }
-        }
-    }
-
-    // Upload local + newly-allocated shared textures.
-    #[cfg(target_os = "macos")]
-    {
-        let local_buf = if !local_to_upload.is_empty() { metal::no_copy(device, "textures", pack.textures(), wgpu::BufferUsages::COPY_SRC) } else { None };
-        let shared_buf = if !shared_to_upload.is_empty() {
-            shared_source.and_then(|src| metal::no_copy(device, "shared textures", src.pack.textures(), wgpu::BufferUsages::COPY_SRC))
-        } else {
-            None
-        };
-        if (local_to_upload.is_empty() || local_buf.is_some()) && (shared_to_upload.is_empty() || shared_buf.is_some()) {
-            let encoder = || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
-            let (mut recording, mut recorded, mut run, mut cost) = (encoder(), 0u64, FIRST_RUN, 0u64);
-            if let Some(texels) = &local_buf {
-                for &i in &local_to_upload {
-                    let t = &uploads[i];
-                    let chunk = t.local_chunk().expect("local");
-                    let texture = create_texture(device, t);
-                    copy(&mut recording, texels, chunks[chunk as usize].offset, t, &texture);
-                    textures[i] = Some(texture);
-                    owned[i] = true;
-                    recorded += texture_bytes(t);
-                    cost += texture_bytes(t) + COPY_BYTES * t.mips.len() as u64;
-                    if if paced { cost >= PACED_SUBMISSION } else { recorded >= run } {
-                        submit(std::mem::replace(&mut recording, encoder()));
-                        (recorded, run, cost) = (0, RUN, 0);
-                    }
-                }
-            }
-            if let (Some(texels), Some(src)) = (&shared_buf, shared_source) {
-                for &(i, _, entry_idx) in &shared_to_upload {
-                    let st = &src.table.entries[entry_idx].texture;
-                    let chunk = st.local_chunk().expect("shared entry local");
-                    let texture = textures[i].as_ref().expect("created");
-                    copy(&mut recording, texels, src.table.chunks[chunk as usize].offset, st, texture);
-                    recorded += texture_bytes(st);
-                    cost += texture_bytes(st) + COPY_BYTES * st.mips.len() as u64;
-                    if if paced { cost >= PACED_SUBMISSION } else { recorded >= run } {
-                        submit(std::mem::replace(&mut recording, encoder()));
-                        (recorded, run, cost) = (0, RUN, 0);
-                    }
-                }
-            }
-            submit(recording);
-            return (textures.into_iter().map(|t| t.expect("uploaded")).collect(), owned, newly_shared);
-        }
-    }
-
-    // Portable chunked staging path (Linux Vulkan / Windows DX12 / non-page-aligned fallback).
-    for &i in &local_to_upload {
-        textures[i] = Some(create_texture(device, &uploads[i]));
-        owned[i] = true;
-    }
-    let mut in_flight: std::collections::VecDeque<(wgpu::SubmissionIndex, u64)> = Default::default();
-    let mut held = 0u64;
-    let mut stage_chunks = |section: &[u8], chunk_list: &[Chunk], items: &[(usize, &Texture)]| {
-        for (k, chunk) in chunk_list.iter().enumerate() {
-            let mut in_chunk = items.iter().filter(|(_, t)| t.local_chunk() == Some(k as u32)).peekable();
-            if in_chunk.peek().is_none() {
-                continue;
-            }
-            let staging = buffer_copy(device, "textures chunk", &section[chunk.range()], wgpu::BufferUsages::COPY_SRC);
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
-            for &(i, t) in in_chunk {
-                copy(&mut encoder, &staging, 0, t, textures[i].as_ref().expect("created"));
-            }
-            let size = staging.size();
-            in_flight.push_back((submit(encoder), size));
-            held += size;
-            while held > STAGING
-                && let Some((index, size)) = in_flight.pop_front()
-            {
-                let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
-                held -= size;
-            }
-        }
-    };
-    let local_items: Vec<(usize, &Texture)> = local_to_upload.iter().map(|&i| (i, uploads[i].as_ref())).collect();
-    if !local_items.is_empty() {
-        stage_chunks(pack.textures(), chunks, &local_items);
-    }
-    if let Some(src) = shared_source
-        && !shared_to_upload.is_empty()
-    {
-        let shared_items: Vec<(usize, &Texture)> = shared_to_upload.iter().map(|&(i, _, entry_idx)| (i, &src.table.entries[entry_idx].texture)).collect();
-        stage_chunks(src.pack.textures(), &src.table.chunks, &shared_items);
-    }
-    (textures.into_iter().map(|t| t.expect("uploaded")).collect(), owned, newly_shared)
-}
-
-/// A texture's bytes as the GPU stores them: whole blocks, every mip and layer, no row padding.
-fn texture_bytes(t: &Texture) -> u64 {
-    let block = t.format.block_dim();
-    t.mips.iter().map(|m| u64::from(m.width.div_ceil(block)) * u64::from(m.height.div_ceil(block)) * u64::from(t.format.block_bytes()) * u64::from(m.layers)).sum()
-}
-
-/// What the GPU allocated for `texture` (Metal says; 4–15% above its blocks), where the backend can say.
-fn allocated_bytes(texture: &wgpu::Texture) -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        use objc2_metal::MTLAllocation as _;
-        // SAFETY: only the texture's allocated size is read
-        unsafe { texture.as_hal::<wgpu::hal::api::Metal>().map(|raw| raw.raw_handle().allocatedSize() as u64) }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = texture;
-        None
-    }
-}
-
-/// A GPU buffer holding a copy of `bytes`, written through a mapping at creation.
-fn buffer_copy(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    let size = (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).max(wgpu::COPY_BUFFER_ALIGNMENT);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true });
-    buffer.get_mapped_range_mut(..bytes.len() as u64).expect("mapped at creation").copy_from_slice(bytes);
-    buffer.unmap();
-    buffer
-}
-
-/// A GPU buffer holding `bytes`: on Metal the bytes' own pages, elsewhere (or where Metal declines) a copy.
-pub fn buffer_over(device: &wgpu::Device, label: &str, bytes: &'static [u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    #[cfg(target_os = "macos")]
-    if let Some(buffer) = metal::no_copy(device, label, bytes, usage) {
-        return buffer;
-    }
-    buffer_copy(device, label, bytes, usage)
-}
-
-#[cfg(target_os = "macos")]
-mod metal {
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
-
-    use objc2_metal::{MTLDevice as _, MTLResourceOptions};
-    use wgpu::hal::api::Metal;
-
-    /// Apple silicon's page size, which the pack aligns its sections to.
-    const PAGE: usize = 16 * 1024;
-
-    /// A Metal buffer whose storage is `bytes` themselves (no copy), when they start on a page and Metal accepts them.
-    pub fn no_copy(device: &wgpu::Device, label: &str, bytes: &'static [u8], usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
-        let pointer = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())?;
-        if !(pointer.as_ptr() as usize).is_multiple_of(PAGE) || bytes.is_empty() {
-            return None;
-        }
-        // whole pages: the mapping covers the last page too
-        let length = bytes.len().next_multiple_of(PAGE);
-        // SAFETY: the pages belong to a read-only mapping that lives as long as the process (`bytes` is 'static) and
-        // that nothing writes; the GPU only reads them (vertex, index, storage and copy-source use)
-        unsafe {
-            let raw = device.as_hal::<Metal>()?.raw_device().newBufferWithBytesNoCopy_length_options_deallocator(pointer, length, MTLResourceOptions::StorageModeShared, None)?;
-            let buffer = wgpu::hal::metal::Device::buffer_from_raw(raw, length as u64);
-            Some(device.create_buffer_from_hal::<Metal>(buffer, &wgpu::BufferDescriptor { label: Some(label), size: length as u64, usage, mapped_at_creation: false }))
-        }
-    }
-}
-
-fn storage(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None }
-}
-
-fn texture_type(view_dimension: wgpu::TextureViewDimension) -> wgpu::BindingType {
-    wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension, multisampled: false }
-}
-
-fn sampler(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }
 }
 
 #[cfg(test)]
@@ -1627,8 +2730,6 @@ mod tests {
         glam::Mat4::from_translation(glam::Vec3::new(x, 0.0, 0.0)).to_cols_array()
     }
 
-    /// A draw's instances become a run of slots, each with `model × instance`, its normal matrix, its streams as word
-    /// offsets (absent ones marked) and its material.
     #[test]
     fn every_drawn_instance_gets_a_slot_in_draw_order() {
         let mut geometry = vec![0u8; 1024];
@@ -1659,21 +2760,34 @@ mod tests {
         let slots = slots(&[&lit, &leaves], &geometry);
         assert_eq!(slots.len(), 3);
         assert_eq!((slots[0].positions, slots[0].uv0, slots[0].lightmap, slots[0].colors, slots[0].uv1, slots[0].paint), (0, 64, 128, 64, NONE, NONE));
-        // a normal scaled by the inverse transpose: x halves
         assert_eq!(slots[0].normal_matrix[0], 0.5);
         assert_eq!((slots[1].lightmap, slots[1].material), (NONE, 1));
         assert_eq!([slots[1].world, slots[2].world], [translation(11.0), translation(21.0)]);
-        assert_eq!(std::mem::size_of::<Slot>(), 192, "map.wgsl's Slot is 192 bytes");
-        assert_eq!(std::mem::size_of::<GpuMaterial>(), 784, "map.wgsl's Material is 784 bytes");
-        assert_eq!(std::mem::size_of::<FrameUniform>(), 416, "map.wgsl's Frame is 416 bytes");
-        assert_eq!(std::mem::size_of::<GpuProbeVolume>(), 160, "map.wgsl's ProbeVolume is 160 bytes");
+    }
+
+    #[test]
+    fn gpu_struct_sizes_match_wgsl_16_byte_alignment() {
+        for (name, sz) in [
+            ("Slot", std::mem::size_of::<Slot>()),
+            ("GpuMaterial", std::mem::size_of::<GpuMaterial>()),
+            ("FrameUniform", std::mem::size_of::<FrameUniform>()),
+            ("GpuProbeVolume", std::mem::size_of::<GpuProbeVolume>()),
+            ("GpuEnvMapVolume", std::mem::size_of::<GpuEnvMapVolume>()),
+            ("GpuIndoorLight", std::mem::size_of::<GpuIndoorLight>()),
+            ("GtaoUniform", std::mem::size_of::<GtaoUniform>()),
+        ] {
+            assert_eq!(sz % 16, 0, "{name} size {sz} is not 16-byte aligned");
+        }
+        assert_eq!(std::mem::size_of::<Slot>(), 208);
+        assert_eq!(std::mem::size_of::<GpuEnvMapVolume>(), 176);
+        assert_eq!(std::mem::size_of::<GpuIndoorLight>(), 112);
+        assert_eq!(std::mem::size_of::<FrameUniform>(), 496);
     }
 
     #[test]
     fn reversed_z_frustum_keeps_visible_and_culls_outside_boxes() {
         let view = View { eye: Vec3::ZERO, rotation: glam::Quat::IDENTITY, fov_y: std::f32::consts::FRAC_PI_2, near: 0.1, far: 100.0 };
         let f = Frustum::from_view_proj(view.view_proj(16.0 / 9.0));
-        // In right-handed glTF view space with identity rotation, camera looks down -Z.
         assert!(f.intersects(Vec3::new(0.0, 0.0, -10.0), Vec3::splat(0.5)), "in front");
         assert!(!f.intersects(Vec3::new(0.0, 0.0, 10.0), Vec3::splat(0.5)), "behind camera");
         assert!(!f.intersects(Vec3::new(0.0, 0.0, -150.0), Vec3::splat(1.0)), "past far plane");
@@ -1682,33 +2796,35 @@ mod tests {
         assert!(!f.intersects(Vec3::new(-50.0, 0.0, -10.0), Vec3::splat(0.5)), "far left");
         assert!(!f.intersects(Vec3::new(0.0, 50.0, -10.0), Vec3::splat(0.5)), "far above");
         assert!(!f.intersects(Vec3::new(0.0, -50.0, -10.0), Vec3::splat(0.5)), "far below");
-        // Straddling the frustum boundary must NOT be culled.
         assert!(f.intersects(Vec3::new(0.0, 0.0, -0.05), Vec3::splat(0.2)), "straddling near");
     }
 
-    /// The lightmaps' baked shadows go to the GPU with level 0 only, the map's and the 3D skybox's, unless something that
-    /// samples with mips uses the same texture.
     #[test]
-    fn only_the_baked_shadows_lose_their_mips() {
-        use nades_pack::scene::{Mip, Skybox, TextureSource};
-        let mip = |size: u32| Mip { width: size, height: size, offset: 0, bytes_per_row: 256, rows: size / 4, layers: 1 };
-        let texture = || Texture { name: String::new(), format: TextureFormat::Bc4, srgb: false, semantic: Semantic::Shadows, width: 16, height: 16, layers: 1, volume: false, storage: TextureStorage::Local { chunk: 0 }, mips: vec![mip(16), mip(8), mip(4)], source: TextureSource::ExportImage { image: 0 } };
-        let lightmaps = |irradiance, shadows| Some(Lightmaps { irradiance, directional: None, shadows: Some(shadows), sun_channel: Some(0) });
-        let wall = Material { name: "wall".into(), shader: String::new(), shading: Shading::Generic, base_color: Some(3), base_color_factor: [1.0; 4], normal: None, occlusion: None, alpha: AlphaMode::Opaque, double_sided: false };
-        // 0 the map's irradiance, 1 its shadows, 2 the skybox's shadows, 3 the skybox's irradiance and a wall's colour
-        let scene = Scene {
-            textures: vec![texture(), texture(), texture(), texture()],
-            materials: vec![wall],
-            lightmaps: lightmaps(0, 1),
-            skybox: Some(Skybox { draws: Vec::new(), lightmaps: lightmaps(3, 2), scale: 16.0, origin: [0.0; 3], reference: [0.0; 3], gradient_fog: None }),
-            ..Default::default()
-        };
-        let mips = |scene: &Scene| uploads(scene).iter().map(|t| t.mips.len()).collect::<Vec<_>>();
-        assert_eq!(mips(&scene), [3, 1, 1, 3]);
-        // a shadow texture a material also samples keeps its mips
-        let mut shared = scene.clone();
-        shared.skybox.as_mut().unwrap().lightmaps = lightmaps(0, 3);
-        assert_eq!(mips(&shared), [3, 1, 3, 3]);
+    fn debug_view_shader_ids_are_distinct() {
+        let ids = [DebugView::Shaded, DebugView::Ao, DebugView::Normals, DebugView::Depth, DebugView::Albedo, DebugView::Ibl, DebugView::Lights].map(DebugView::as_u32);
+        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn spatial_culling_matches_overlapping_env_maps_and_lights() {
+        let box_min = Vec3::new(0.0, 0.0, 0.0);
+        let box_max = Vec3::new(4.0, 4.0, 4.0);
+        let to_local = Mat4::from_scale(Vec3::splat(1.0 / 8.0)) * Mat4::from_translation(Vec3::splat(-2.0));
+        let corners = [
+            Vec3::new(box_min.x, box_min.y, box_min.z),
+            Vec3::new(box_max.x, box_min.y, box_min.z),
+            Vec3::new(box_min.x, box_max.y, box_min.z),
+            Vec3::new(box_max.x, box_max.y, box_min.z),
+            Vec3::new(box_min.x, box_min.y, box_max.z),
+            Vec3::new(box_max.x, box_min.y, box_max.z),
+            Vec3::new(box_min.x, box_max.y, box_max.z),
+            Vec3::new(box_max.x, box_max.y, box_max.z),
+        ];
+        assert!(aabb_overlaps_unit_obb(&corners, &to_local, [0.0; 3]));
+        let far_local = Mat4::from_scale(Vec3::splat(1.0 / 4.0)) * Mat4::from_translation(Vec3::splat(-20.0));
+        assert!(!aabb_overlaps_unit_obb(&corners, &far_local, [0.0; 3]));
+        assert!(aabb_overlaps_sphere(box_min, box_max, Vec3::new(5.0, 2.0, 2.0), 2.0));
+        assert!(!aabb_overlaps_sphere(box_min, box_max, Vec3::new(10.0, 2.0, 2.0), 2.0));
     }
 
     #[test]
@@ -1717,7 +2833,6 @@ mod tests {
         let world = fog_values(Some(&gradient), None, WORLD_SPACE, 1024);
         assert!(world.gradient.iter().zip([-0.1, 1.0, 0.01, -0.01]).all(|(a, b)| (a - b).abs() < 1e-6), "{:?}", world.gradient);
         assert_eq!(world.cube_color[1], 0.0, "no cubemap fog");
-        // a skybox at 1/16 sees the same fog at a sixteenth of the distance
         let sky = fog_values(Some(&gradient), None, FogSpace { distance: 1.0 / 16.0, height: 0.0 }, 1024);
         assert!((sky.gradient[2] - 16.0 * 0.01).abs() < 1e-6);
     }

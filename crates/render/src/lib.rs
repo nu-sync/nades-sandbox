@@ -8,11 +8,14 @@ pub mod viewmodel;
 pub mod map;
 pub mod memory;
 pub mod post;
+pub mod quality;
 pub mod smoke;
 pub mod throw;
+pub mod upload;
 pub mod view;
 pub mod yuv;
 
+pub use quality::{AoMode, Quality, QualityConfig};
 pub use view::View;
 
 use thiserror::Error;

@@ -18,6 +18,9 @@ pub struct Remembered {
     /// Each map's scene, when it has throws.
     #[serde(default)]
     pub scenes: Vec<nades_control::scene::Scene>,
+    /// Last chosen rendering quality preset (`low`, `medium`, `high`, `ultra`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<nades_control::Quality>,
 }
 
 /// A CS2 camera: eye (Hammer units), pitch, yaw, vertical field of view (degrees).
@@ -65,7 +68,7 @@ mod tests {
         let cameras = BTreeMap::from([("de_cache".to_string(), ([9.0, 8.0, 7.0], 1.0, 2.0, 73.7))]);
         let mut scene = nades_control::scene::Scene::new("de_inferno");
         scene.throws.push(nades_control::scene::SceneThrow::new(nades_control::scene::Grenade::Molotov, [1.0, 2.0, 3.0], 10.0, 20.0));
-        let state = Remembered { map: "de_inferno".into(), camera: Some(([1.0, 2.0, 3.0], 4.0, 5.0, 73.7)), cameras, scenes: vec![scene] };
+        let state = Remembered { map: "de_inferno".into(), camera: Some(([1.0, 2.0, 3.0], 4.0, 5.0, 73.7)), cameras, scenes: vec![scene], quality: Some(nades_control::Quality::High) };
         let json = serde_json::to_string(&state).unwrap();
         assert_eq!(serde_json::from_str::<Remembered>(&json).unwrap(), state);
         // each map opens where it was left

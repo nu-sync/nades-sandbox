@@ -39,3 +39,18 @@ fn resolve_msaa4(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_depth, id.xy, vec4<f32>(max(best_d, 0.0), 0.0, 0.0, 1.0));
     textureStore(out_normal, id.xy, vec4<f32>(vn, valid));
 }
+
+// Depth-only 4x MSAA resolve used after forward draws that write depth (grenades, viewmodels, flash stars).
+@compute @workgroup_size(8, 8)
+fn resolve_depth_msaa4(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(out_depth);
+    if id.x >= size.x || id.y >= size.y {
+        return;
+    }
+    let p = vec2<i32>(id.xy);
+    var best_d = 0.0;
+    for (var s = 0; s < 4; s++) {
+        best_d = max(best_d, textureLoad(msaa_depth, p, s));
+    }
+    textureStore(out_depth, id.xy, vec4<f32>(best_d, 0.0, 0.0, 1.0));
+}
