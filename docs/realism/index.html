@@ -1,0 +1,745 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nades-twin · Phase 1 Contact Sheet &amp; Quality Comparison</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --panel: #f8fafc;
+    --ink: #0f172a;
+    --muted: #475569;
+    --faint: #64748b;
+    --line: #e2e8f0;
+    --line-strong: #cbd5e1;
+    --accent: #1d4ed8;
+    --accent-soft: #eff6ff;
+    --accent-ring: rgba(29, 78, 216, 0.22);
+    --baseline: #94a3b8;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.5 "Avenir Next", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1560px; margin: 0 auto; padding: 28px 28px 64px; }
+  header.hero { border-bottom: 1px solid var(--line); padding-bottom: 22px; margin-bottom: 22px; }
+  .eyebrow {
+    font-size: 11.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--accent); margin-bottom: 6px;
+  }
+  h1 { margin: 0 0 8px; font-size: clamp(22px, 2.5vw, 31px); line-height: 1.18; font-weight: 700; letter-spacing: -0.02em; }
+  .lead { margin: 0; max-width: 960px; color: var(--muted); font-size: 15px; }
+  .kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px; margin-top: 18px;
+  }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi .label { font-size: 11.5px; color: var(--faint); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi .val { font-size: 21px; font-weight: 700; color: var(--ink); margin-top: 2px; }
+  .kpi .val.blue { color: var(--accent); }
+  .kpi .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  /* Sticky comparison toolbar */
+  .toolbar {
+    position: sticky; top: 0; z-index: 40;
+    background: rgba(255, 255, 255, 0.94); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+    padding: 10px 28px;
+    margin: 0 -28px 24px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  }
+  .seg {
+    display: inline-flex; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 2px; gap: 2px;
+  }
+  .seg button {
+    appearance: none; border: 0; background: transparent; color: var(--muted);
+    font: 600 12.5px/1 inherit; padding: 7px 11px; border-radius: 6px; cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .seg button:hover { color: var(--ink); }
+  .seg button.active { background: var(--accent); color: #fff; }
+  .picker-group { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+  .picker-group select {
+    font: 600 12.5px/1.2 inherit; color: var(--ink); background: var(--bg);
+    border: 1px solid var(--line-strong); border-radius: 6px; padding: 5px 8px;
+  }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+  .pill {
+    text-decoration: none; font-size: 12px; font-weight: 600; color: var(--muted);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 999px;
+    padding: 4px 10px; white-space: nowrap;
+  }
+  .pill:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .hint { width: 100%; font-size: 12px; color: var(--faint); margin-top: -2px; }
+  kbd {
+    font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: var(--panel); border: 1px solid var(--line-strong); border-radius: 4px;
+    padding: 1px 5px; color: var(--ink);
+  }
+
+  /* Scene contact-sheet cards */
+  .scenes { display: flex; flex-direction: column; gap: 28px; }
+  .scene-card {
+    border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px 18px;
+    background: var(--bg); scroll-margin-top: 96px;
+  }
+  .scene-head {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+    gap: 8px 16px; margin-bottom: 12px;
+  }
+  .scene-title { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+  .scene-meta { font-size: 12.5px; color: var(--faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .scene-focus { margin: 4px 0 0; font-size: 13.5px; color: var(--muted); max-width: 980px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .badge {
+    font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--line); color: var(--muted);
+  }
+  .badge.accent { background: var(--accent-soft); border-color: #bfdbfe; color: var(--accent); }
+
+  /* Grids */
+  .sheet-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .sheet-6 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 1180px) { .sheet-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 820px) { .sheet-4, .sheet-6 { grid-template-columns: 1fr; } }
+
+  .tile {
+    position: relative; border: 1px solid var(--line); border-radius: 8px;
+    overflow: hidden; background: #0f172a; cursor: zoom-in;
+    transition: border-color 0.12s, box-shadow 0.12s;
+  }
+  .tile:hover { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+  .tile-frame { position: relative; aspect-ratio: 16 / 9; overflow: hidden; background: #0f172a; }
+  .tile img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+    transition: transform 0.18s ease;
+  }
+  .tile-cap {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+    padding: 7px 10px; background: var(--panel); border-top: 1px solid var(--line);
+  }
+  .tile-cap strong { font-size: 12.5px; font-weight: 700; color: var(--ink); }
+  .tile-cap strong.blue { color: var(--accent); }
+  .tile-cap span { font-size: 11.5px; color: var(--faint); }
+
+  /* Interactive A/B wipe slider */
+  .wipe-wrap {
+    position: relative; aspect-ratio: 16 / 9; max-width: 1160px; margin: 0 auto;
+    border-radius: 10px; overflow: hidden; border: 1px solid var(--line-strong);
+    background: #0f172a; user-select: none; touch-action: none; cursor: ew-resize;
+  }
+  .wipe-layer { position: absolute; inset: 0; overflow: hidden; }
+  .wipe-layer img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+  .wipe-divider {
+    position: absolute; top: 0; bottom: 0; width: 2px; background: #fff;
+    box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.45); pointer-events: none;
+  }
+  .wipe-knob {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: 34px; height: 34px; border-radius: 999px; background: #fff;
+    border: 2px solid var(--accent); color: var(--accent);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 700; box-shadow: 0 3px 10px rgba(15, 23, 42, 0.28);
+  }
+  .wipe-tag {
+    position: absolute; top: 12px; padding: 4px 10px; border-radius: 6px;
+    background: rgba(15, 23, 42, 0.78); color: #fff; font-size: 12px; font-weight: 600;
+    pointer-events: none;
+  }
+  .wipe-tag.left { left: 12px; }
+  .wipe-tag.right { right: 12px; background: rgba(29, 78, 216, 0.88); }
+  .wipe-foot {
+    display: flex; justify-content: space-between; align-items: center;
+    max-width: 1160px; margin: 8px auto 0; font-size: 12px; color: var(--faint);
+  }
+  .phase2-note {
+    margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--line);
+    font-size: 12.5px; color: var(--faint);
+  }
+  .phase2-note b { color: var(--muted); }
+
+  /* Charts section */
+  section.metrics {
+    margin-top: 40px; padding-top: 28px; border-top: 1px solid var(--line);
+  }
+  section.metrics h2 { margin: 0 0 4px; font-size: 20px; letter-spacing: -0.01em; }
+  .metrics-sub { margin: 0 0 18px; font-size: 13.5px; color: var(--muted); }
+  .charts-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+    gap: 18px;
+  }
+  .chart-card {
+    border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px;
+    background: var(--bg);
+  }
+  .chart-card h3 { margin: 0 0 4px; font-size: 15px; font-weight: 700; }
+  .chart-card p { margin: 0 0 12px; font-size: 12.5px; color: var(--faint); }
+  .chart-svg { width: 100%; height: auto; display: block; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted); margin-bottom: 10px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+
+  /* Lightbox modal */
+  .lightbox {
+    position: fixed; inset: 0; z-index: 100;
+    background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(6px);
+    display: none; flex-direction: column; padding: 16px 24px 20px; color: #f8fafc;
+  }
+  .lightbox.open { display: flex; }
+  .lb-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 12px;
+  }
+  .lb-title { font-size: 16px; font-weight: 700; }
+  .lb-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .lb-tabs button {
+    appearance: none; border: 1px solid rgba(255, 255, 255, 0.2); background: rgba(255, 255, 255, 0.06);
+    color: #e2e8f0; font: 600 12.5px/1 inherit; padding: 7px 11px; border-radius: 7px; cursor: pointer;
+  }
+  .lb-tabs button:hover { background: rgba(255, 255, 255, 0.14); }
+  .lb-tabs button.active { background: var(--accent); border-color: #60a5fa; color: #fff; }
+  .lb-stage {
+    flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; position: relative; border-radius: 10px; background: #020617;
+  }
+  .lb-stage img {
+    max-width: 100%; max-height: 100%; object-fit: contain; display: block;
+    transition: transform 0.12s ease;
+  }
+  .lb-pill {
+    position: absolute; top: 14px; left: 14px; padding: 5px 11px; border-radius: 7px;
+    background: rgba(15, 23, 42, 0.82); border: 1px solid rgba(255, 255, 255, 0.18);
+    font-size: 13px; font-weight: 700;
+  }
+  .lb-foot {
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
+    margin-top: 10px; font-size: 12.5px; color: #cbd5e1;
+  }
+  footer {
+    margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
+    font-size: 12.5px; color: var(--faint); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <div class="eyebrow">nades-sandbox · Digital Twin Phase 1 (S74)</div>
+    <h1>4× MSAA, XeGTAO &amp; refractive water hold 3.0–4.4 ms at 720p and 10.6–12.7 ms at 1800p</h1>
+    <p class="lead">Side-by-side contact sheet comparing legacy <code>nades-sandbox</code> (v1) against the clean-room <code>nades-twin</code> renderer across <b>Low</b>, <b>Medium</b>, <b>High</b>, and <b>Ultra</b> presets on Pack v4. Every tier runs from the same pack; <b>Low</b> cuts GPU memory 13–29% via mip slicing while eliminating the white-milk water bug.</p>
+    <div class="kpis">
+      <div class="kpi">
+        <div class="label">Ultra @ 1280×720</div>
+        <div class="val blue">2.97–4.37 ms</div>
+        <div class="sub">230–335 fps · 4× MSAA + 4×4 XeGTAO</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Ultra @ 2880×1800</div>
+        <div class="val blue">10.58–12.69 ms</div>
+        <div class="sub">79–95 fps at 5.18 MP Retina (&lt; 16.7 ms)</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Low Preset VRAM Saved</div>
+        <div class="val">−13% to −29%</div>
+        <div class="sub">512 px material cap · full-res lightmaps</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Methodology</div>
+        <div class="val">5×90 frames</div>
+        <div class="sub">Alternated rounds · warm-up excluded</div>
+      </div>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <div class="seg" role="tablist" aria-label="Comparison layout">
+      <button type="button" data-mode="sheet4" class="active">Contact Sheet (4-up)</button>
+      <button type="button" data-mode="sheet6">All 6 Tiers</button>
+      <button type="button" data-mode="wipe">A/B Wipe Slider</button>
+    </div>
+
+    <div class="seg" role="group" aria-label="Zoom scale">
+      <button type="button" data-zoom="1" class="active">1× Full Frame</button>
+      <button type="button" data-zoom="2">2× Detail Crop</button>
+    </div>
+
+    <div class="picker-group" id="wipePickers">
+      <span>A:</span>
+      <select id="tierA" aria-label="Left comparison tier"></select>
+      <span>B:</span>
+      <select id="tierB" aria-label="Right comparison tier"></select>
+    </div>
+
+    <nav class="pills" aria-label="Jump to scene"><a class="pill" href="#scene-inferno_water">Inferno · B Fountain</a><a class="pill" href="#scene-nuke_indoor">Nuke · A Site Indoor</a><a class="pill" href="#scene-cache_courtyard">Cache · Warehouse &amp; Rainy Courtyard</a><a class="pill" href="#scene-ancient_foliage">Ancient · Temple Foliage</a><a class="pill" href="#scene-mirage_fence">Mirage · T-Spawn Fence &amp; Balcony</a><a class="pill" href="#scene-anubis_gate">Anubis · Courtyard &amp; Jail Gate</a></nav>
+    <div class="hint">Click any tile for full-res inspection · <kbd>1</kbd>–<kbd>6</kbd> switch tier · hold <kbd>Space</kbd> to blink against v1 · <kbd>Z</kbd> toggle 2× zoom · <kbd>←</kbd>/<kbd>→</kbd> change scene</div>
+  </div>
+
+  <main id="scenes" class="scenes"></main>
+
+  <section class="metrics" id="benchmarks">
+    <h2>Measured Frame Time &amp; GPU Memory by Preset</h2>
+    <p class="metrics-sub">Alternated offscreen benchmark (<code>5</code> rounds × <code>90</code> frames, reversed order on odd rounds). macOS <code>vm.loadavg</code>: <code>{ 7.54 8.19 8.47 } → { 8.36 8.33 8.51 }; { 8.00 8.27 8.49 } → { 8.68 8.37 8.52 }; { 8.18 8.27 8.48 } → { 8.69 8.38 8.51 }</code>.</p>
+    <div class="charts-grid">
+      <div class="chart-card">
+        <h3>Offscreen Frame Time · 1280×720</h3>
+        <p>Median ms/frame (lower is faster). Delta vs legacy v1 shown in parentheses.</p>
+        <div class="legend">
+          <span><i style="background:#94a3b8"></i>v1 baseline</span>
+          <span><i style="background:#93c5fd"></i>Low</span>
+          <span><i style="background:#60a5fa"></i>Medium</span>
+          <span><i style="background:#2563eb"></i>High</span>
+          <span><i style="background:#1d4ed8"></i>Ultra</span>
+        </div>
+        <svg viewBox="0 0 640 401" class="chart-svg" role="img" aria-label="Median frame times at 1280x720">
+<line x1="86.0" y1="26" x2="86.0" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="86.0" y="393" text-anchor="middle" font-size="11" fill="#64748b">0 ms</text>
+<line x1="153.8" y1="26" x2="153.8" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="153.8" y="393" text-anchor="middle" font-size="11" fill="#64748b">1 ms</text>
+<line x1="221.6" y1="26" x2="221.6" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="221.6" y="393" text-anchor="middle" font-size="11" fill="#64748b">2 ms</text>
+<line x1="289.4" y1="26" x2="289.4" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="289.4" y="393" text-anchor="middle" font-size="11" fill="#64748b">3 ms</text>
+<line x1="357.2" y1="26" x2="357.2" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="357.2" y="393" text-anchor="middle" font-size="11" fill="#64748b">4 ms</text>
+<line x1="425.1" y1="26" x2="425.1" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="425.1" y="393" text-anchor="middle" font-size="11" fill="#64748b">5 ms</text>
+<line x1="492.9" y1="26" x2="492.9" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="492.9" y="393" text-anchor="middle" font-size="11" fill="#64748b">6 ms</text>
+<text x="86" y="46" font-size="12" font-weight="700" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">Inferno · B Fountain <tspan font-weight="500" font-size="11" fill="#64748b">(de_inferno)</tspan></text>
+<text x="78" y="64.5" text-anchor="end" font-size="10.5" fill="#64748b">v1 baseline</text>
+<rect x="86" y="54" width="322.0" height="13" rx="2.5" fill="#94a3b8"/>
+<text x="414.0" y="64.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">4.75 ms</text>
+<text x="78" y="81.5" text-anchor="end" font-size="10.5" fill="#64748b">Low</text>
+<rect x="86" y="71" width="151.2" height="13" rx="2.5" fill="#93c5fd"/>
+<text x="243.2" y="81.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2.23 ms (-2.52)</text>
+<text x="78" y="98.5" text-anchor="end" font-size="10.5" fill="#64748b">Medium</text>
+<rect x="86" y="88" width="212.9" height="13" rx="2.5" fill="#60a5fa"/>
+<text x="304.9" y="98.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3.14 ms (-1.61)</text>
+<text x="78" y="115.5" text-anchor="end" font-size="10.5" fill="#64748b">High</text>
+<rect x="86" y="105" width="229.2" height="13" rx="2.5" fill="#2563eb"/>
+<text x="321.2" y="115.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3.38 ms (-1.37)</text>
+<text x="78" y="132.5" text-anchor="end" font-size="10.5" fill="#64748b">Ultra</text>
+<rect x="86" y="122" width="296.3" height="13" rx="2.5" fill="#1d4ed8"/>
+<text x="388.3" y="132.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">4.37 ms (-0.38)</text>
+<text x="86" y="165" font-size="12" font-weight="700" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">Nuke · A Site Indoor <tspan font-weight="500" font-size="11" fill="#64748b">(de_nuke)</tspan></text>
+<text x="78" y="183.5" text-anchor="end" font-size="10.5" fill="#64748b">v1 baseline</text>
+<rect x="86" y="173" width="105.8" height="13" rx="2.5" fill="#94a3b8"/>
+<text x="197.8" y="183.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">1.56 ms</text>
+<text x="78" y="200.5" text-anchor="end" font-size="10.5" fill="#64748b">Low</text>
+<rect x="86" y="190" width="166.8" height="13" rx="2.5" fill="#93c5fd"/>
+<text x="258.8" y="200.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2.46 ms (+0.90)</text>
+<text x="78" y="217.5" text-anchor="end" font-size="10.5" fill="#64748b">Medium</text>
+<rect x="86" y="207" width="200.7" height="13" rx="2.5" fill="#60a5fa"/>
+<text x="292.7" y="217.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2.96 ms (+1.40)</text>
+<text x="78" y="234.5" text-anchor="end" font-size="10.5" fill="#64748b">High</text>
+<rect x="86" y="224" width="203.4" height="13" rx="2.5" fill="#2563eb"/>
+<text x="295.4" y="234.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3.00 ms (+1.44)</text>
+<text x="78" y="251.5" text-anchor="end" font-size="10.5" fill="#64748b">Ultra</text>
+<rect x="86" y="241" width="207.5" height="13" rx="2.5" fill="#1d4ed8"/>
+<text x="299.5" y="251.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3.06 ms (+1.50)</text>
+<text x="86" y="284" font-size="12" font-weight="700" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">Cache · Warehouse &amp; Rainy Courtyard <tspan font-weight="500" font-size="11" fill="#64748b">(de_cache)</tspan></text>
+<text x="78" y="302.5" text-anchor="end" font-size="10.5" fill="#64748b">v1 baseline</text>
+<rect x="86" y="292" width="168.1" height="13" rx="2.5" fill="#94a3b8"/>
+<text x="260.1" y="302.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2.48 ms</text>
+<text x="78" y="319.5" text-anchor="end" font-size="10.5" fill="#64748b">Low</text>
+<rect x="86" y="309" width="121.4" height="13" rx="2.5" fill="#93c5fd"/>
+<text x="213.4" y="319.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">1.79 ms (-0.69)</text>
+<text x="78" y="336.5" text-anchor="end" font-size="10.5" fill="#64748b">Medium</text>
+<rect x="86" y="326" width="143.8" height="13" rx="2.5" fill="#60a5fa"/>
+<text x="235.8" y="336.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2.12 ms (-0.36)</text>
+<text x="78" y="353.5" text-anchor="end" font-size="10.5" fill="#64748b">High</text>
+<rect x="86" y="343" width="181.1" height="13" rx="2.5" fill="#2563eb"/>
+<text x="273.1" y="353.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2.67 ms (+0.19)</text>
+<text x="78" y="370.5" text-anchor="end" font-size="10.5" fill="#64748b">Ultra</text>
+<rect x="86" y="360" width="201.4" height="13" rx="2.5" fill="#1d4ed8"/>
+<text x="293.4" y="370.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2.97 ms (+0.49)</text>
+</svg>
+      </div>
+      <div class="chart-card">
+        <h3>Offscreen Frame Time · 2880×1800 (Retina)</h3>
+        <p>Median ms/frame at 5.18 MP. All presets hold under the 16.7 ms (60 fps) budget.</p>
+        <div class="legend">
+          <span><i style="background:#94a3b8"></i>v1 baseline</span>
+          <span><i style="background:#93c5fd"></i>Low</span>
+          <span><i style="background:#60a5fa"></i>Medium</span>
+          <span><i style="background:#2563eb"></i>High</span>
+          <span><i style="background:#1d4ed8"></i>Ultra</span>
+        </div>
+        <svg viewBox="0 0 640 401" class="chart-svg" role="img" aria-label="Median frame times at 2880x1800">
+<line x1="86.0" y1="26" x2="86.0" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="86.0" y="393" text-anchor="middle" font-size="11" fill="#64748b">0 ms</text>
+<line x1="172.8" y1="26" x2="172.8" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="172.8" y="393" text-anchor="middle" font-size="11" fill="#64748b">4 ms</text>
+<line x1="259.6" y1="26" x2="259.6" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="259.6" y="393" text-anchor="middle" font-size="11" fill="#64748b">8 ms</text>
+<line x1="346.4" y1="26" x2="346.4" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="346.4" y="393" text-anchor="middle" font-size="11" fill="#64748b">12 ms</text>
+<line x1="433.2" y1="26" x2="433.2" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="433.2" y="393" text-anchor="middle" font-size="11" fill="#64748b">16 ms</text>
+<line x1="520.0" y1="26" x2="520.0" y2="373" stroke="#e2e8f0" stroke-width="1"/>
+<text x="520.0" y="393" text-anchor="middle" font-size="11" fill="#64748b">20 ms</text>
+<line x1="447.7" y1="24" x2="447.7" y2="373" stroke="#1d4ed8" stroke-width="1.2" stroke-dasharray="4 3" opacity="0.55"/>
+<text x="447.7" y="18" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">60 fps (16.7 ms)</text>
+<text x="86" y="46" font-size="12" font-weight="700" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">Inferno · B Fountain <tspan font-weight="500" font-size="11" fill="#64748b">(de_inferno)</tspan></text>
+<text x="78" y="64.5" text-anchor="end" font-size="10.5" fill="#64748b">v1 baseline</text>
+<rect x="86" y="54" width="123.1" height="13" rx="2.5" fill="#94a3b8"/>
+<text x="215.1" y="64.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">5.67 ms</text>
+<text x="78" y="81.5" text-anchor="end" font-size="10.5" fill="#64748b">Low</text>
+<rect x="86" y="71" width="75.5" height="13" rx="2.5" fill="#93c5fd"/>
+<text x="167.5" y="81.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3.48 ms (-2.19)</text>
+<text x="78" y="98.5" text-anchor="end" font-size="10.5" fill="#64748b">Medium</text>
+<rect x="86" y="88" width="122.6" height="13" rx="2.5" fill="#60a5fa"/>
+<text x="214.6" y="98.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">5.65 ms (-0.02)</text>
+<text x="78" y="115.5" text-anchor="end" font-size="10.5" fill="#64748b">High</text>
+<rect x="86" y="105" width="253.0" height="13" rx="2.5" fill="#2563eb"/>
+<text x="345.0" y="115.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">11.66 ms (+5.99)</text>
+<text x="78" y="132.5" text-anchor="end" font-size="10.5" fill="#64748b">Ultra</text>
+<rect x="86" y="122" width="275.4" height="13" rx="2.5" fill="#1d4ed8"/>
+<text x="367.4" y="132.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">12.69 ms (+7.02)</text>
+<text x="86" y="165" font-size="12" font-weight="700" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">Nuke · A Site Indoor <tspan font-weight="500" font-size="11" fill="#64748b">(de_nuke)</tspan></text>
+<text x="78" y="183.5" text-anchor="end" font-size="10.5" fill="#64748b">v1 baseline</text>
+<rect x="86" y="173" width="39.9" height="13" rx="2.5" fill="#94a3b8"/>
+<text x="131.9" y="183.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">1.84 ms</text>
+<text x="78" y="200.5" text-anchor="end" font-size="10.5" fill="#64748b">Low</text>
+<rect x="86" y="190" width="68.1" height="13" rx="2.5" fill="#93c5fd"/>
+<text x="160.1" y="200.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3.14 ms (+1.30)</text>
+<text x="78" y="217.5" text-anchor="end" font-size="10.5" fill="#64748b">Medium</text>
+<rect x="86" y="207" width="119.1" height="13" rx="2.5" fill="#60a5fa"/>
+<text x="211.1" y="217.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">5.49 ms (+3.65)</text>
+<text x="78" y="234.5" text-anchor="end" font-size="10.5" fill="#64748b">High</text>
+<rect x="86" y="224" width="180.3" height="13" rx="2.5" fill="#2563eb"/>
+<text x="272.3" y="234.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">8.31 ms (+6.47)</text>
+<text x="78" y="251.5" text-anchor="end" font-size="10.5" fill="#64748b">Ultra</text>
+<rect x="86" y="241" width="264.1" height="13" rx="2.5" fill="#1d4ed8"/>
+<text x="356.1" y="251.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">12.17 ms (+10.33)</text>
+<text x="86" y="284" font-size="12" font-weight="700" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">Cache · Warehouse &amp; Rainy Courtyard <tspan font-weight="500" font-size="11" fill="#64748b">(de_cache)</tspan></text>
+<text x="78" y="302.5" text-anchor="end" font-size="10.5" fill="#64748b">v1 baseline</text>
+<rect x="86" y="292" width="77.9" height="13" rx="2.5" fill="#94a3b8"/>
+<text x="169.9" y="302.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3.59 ms</text>
+<text x="78" y="319.5" text-anchor="end" font-size="10.5" fill="#64748b">Low</text>
+<rect x="86" y="309" width="62.7" height="13" rx="2.5" fill="#93c5fd"/>
+<text x="154.7" y="319.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2.89 ms (-0.70)</text>
+<text x="78" y="336.5" text-anchor="end" font-size="10.5" fill="#64748b">Medium</text>
+<rect x="86" y="326" width="90.7" height="13" rx="2.5" fill="#60a5fa"/>
+<text x="182.7" y="336.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">4.18 ms (+0.59)</text>
+<text x="78" y="353.5" text-anchor="end" font-size="10.5" fill="#64748b">High</text>
+<rect x="86" y="343" width="182.1" height="13" rx="2.5" fill="#2563eb"/>
+<text x="274.1" y="353.5" font-size="10.5" font-weight="500" fill="#475569" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">8.39 ms (+4.80)</text>
+<text x="78" y="370.5" text-anchor="end" font-size="10.5" fill="#64748b">Ultra</text>
+<rect x="86" y="360" width="229.6" height="13" rx="2.5" fill="#1d4ed8"/>
+<text x="321.6" y="370.5" font-size="10.5" font-weight="600" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">10.58 ms (+6.99)</text>
+</svg>
+      </div>
+      <div class="chart-card" style="grid-column: 1 / -1;">
+        <h3>Static Map GPU Memory (<code>gpu_mb</code>, Mip-Capped per Preset)</h3>
+        <p>Blue bar = <b>Low</b> (512 px cap); light gray extension = <b>Medium / High / Ultra</b> (1024 px cap on Pack v4; Pack v5 unlocks 2048 px on Ultra).</p>
+        <svg viewBox="0 0 640 254" class="chart-svg" role="img" aria-label="Static map GPU memory by preset">
+<line x1="108.0" y1="18" x2="108.0" y2="226" stroke="#e2e8f0" stroke-width="1"/>
+<text x="108.0" y="246" text-anchor="middle" font-size="11" fill="#64748b">0 MB</text>
+<line x1="164.6" y1="18" x2="164.6" y2="226" stroke="#e2e8f0" stroke-width="1"/>
+<text x="164.6" y="246" text-anchor="middle" font-size="11" fill="#64748b">200 MB</text>
+<line x1="221.1" y1="18" x2="221.1" y2="226" stroke="#e2e8f0" stroke-width="1"/>
+<text x="221.1" y="246" text-anchor="middle" font-size="11" fill="#64748b">400 MB</text>
+<line x1="277.7" y1="18" x2="277.7" y2="226" stroke="#e2e8f0" stroke-width="1"/>
+<text x="277.7" y="246" text-anchor="middle" font-size="11" fill="#64748b">600 MB</text>
+<line x1="334.3" y1="18" x2="334.3" y2="226" stroke="#e2e8f0" stroke-width="1"/>
+<text x="334.3" y="246" text-anchor="middle" font-size="11" fill="#64748b">800 MB</text>
+<line x1="390.9" y1="18" x2="390.9" y2="226" stroke="#e2e8f0" stroke-width="1"/>
+<text x="390.9" y="246" text-anchor="middle" font-size="11" fill="#64748b">1000 MB</text>
+<line x1="447.4" y1="18" x2="447.4" y2="226" stroke="#e2e8f0" stroke-width="1"/>
+<text x="447.4" y="246" text-anchor="middle" font-size="11" fill="#64748b">1200 MB</text>
+<line x1="504.0" y1="18" x2="504.0" y2="226" stroke="#e2e8f0" stroke-width="1"/>
+<text x="504.0" y="246" text-anchor="middle" font-size="11" fill="#64748b">1400 MB</text>
+<text x="98" y="34" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f172a">de_inferno</text>
+<rect x="108" y="24" width="320.3" height="12" rx="2.5" fill="#cbd5e1"/>
+<rect x="108" y="24" width="226.7" height="12" rx="2.5" fill="#1d4ed8"/>
+<text x="436.3" y="34" font-size="10.5" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"><tspan font-weight="600" fill="#1d4ed8">802</tspan><tspan fill="#64748b"> / 1132 MB </tspan><tspan font-weight="600" fill="#1d4ed8">(-29.2%)</tspan></text>
+<text x="98" y="68" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f172a">de_nuke</text>
+<rect x="108" y="58" width="167.6" height="12" rx="2.5" fill="#cbd5e1"/>
+<rect x="108" y="58" width="119.6" height="12" rx="2.5" fill="#1d4ed8"/>
+<text x="283.6" y="68" font-size="10.5" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"><tspan font-weight="600" fill="#1d4ed8">423</tspan><tspan fill="#64748b"> / 593 MB </tspan><tspan font-weight="600" fill="#1d4ed8">(-28.7%)</tspan></text>
+<text x="98" y="102" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f172a">de_cache</text>
+<rect x="108" y="92" width="271.7" height="12" rx="2.5" fill="#cbd5e1"/>
+<rect x="108" y="92" width="196.8" height="12" rx="2.5" fill="#1d4ed8"/>
+<text x="387.7" y="102" font-size="10.5" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"><tspan font-weight="600" fill="#1d4ed8">696</tspan><tspan fill="#64748b"> / 961 MB </tspan><tspan font-weight="600" fill="#1d4ed8">(-27.6%)</tspan></text>
+<text x="98" y="136" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f172a">de_ancient</text>
+<rect x="108" y="126" width="262.2" height="12" rx="2.5" fill="#cbd5e1"/>
+<rect x="108" y="126" width="214.6" height="12" rx="2.5" fill="#1d4ed8"/>
+<text x="378.2" y="136" font-size="10.5" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"><tspan font-weight="600" fill="#1d4ed8">759</tspan><tspan fill="#64748b"> / 927 MB </tspan><tspan font-weight="600" fill="#1d4ed8">(-18.1%)</tspan></text>
+<text x="98" y="170" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f172a">de_mirage</text>
+<rect x="108" y="160" width="91.8" height="12" rx="2.5" fill="#cbd5e1"/>
+<rect x="108" y="160" width="79.6" height="12" rx="2.5" fill="#1d4ed8"/>
+<text x="207.8" y="170" font-size="10.5" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"><tspan font-weight="600" fill="#1d4ed8">281</tspan><tspan fill="#64748b"> / 324 MB </tspan><tspan font-weight="600" fill="#1d4ed8">(-13.3%)</tspan></text>
+<text x="98" y="204" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f172a">de_anubis</text>
+<rect x="108" y="194" width="173.2" height="12" rx="2.5" fill="#cbd5e1"/>
+<rect x="108" y="194" width="129.8" height="12" rx="2.5" fill="#1d4ed8"/>
+<text x="289.2" y="204" font-size="10.5" fill="#0f172a" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"><tspan font-weight="600" fill="#1d4ed8">459</tspan><tspan fill="#64748b"> / 612 MB </tspan><tspan font-weight="600" fill="#1d4ed8">(-25.0%)</tspan></text>
+</svg>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>Run <code>twin-20261206-204541</code> · Generated by <code>bench/twin.py</code></span>
+    <span>Phase 2 (Pack v5) next: <code>csgo_complex</code> metal/emissives, Cache 3-layer parallax windows, indoor <code>EnvMapArray</code> cubemaps &amp; indoor direct lights.</span>
+  </footer>
+</div>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lb-bar">
+    <div class="lb-title" id="lbTitle"></div>
+    <div class="lb-tabs" id="lbTabs"></div>
+    <div class="lb-tabs">
+      <button type="button" id="lbZoomBtn">2× Zoom (Z)</button>
+      <button type="button" id="lbCloseBtn">Close (Esc)</button>
+    </div>
+  </div>
+  <div class="lb-stage" id="lbStage">
+    <img id="lbImg" alt="">
+    <div class="lb-pill" id="lbPill"></div>
+  </div>
+  <div class="lb-foot">
+    <span id="lbFocus"></span>
+    <span>Hold <kbd>Space</kbd> to blink vs <b>v1</b> · <kbd>1</kbd>–<kbd>6</kbd> switch tier · <kbd>←</kbd>/<kbd>→</kbd> prev/next scene</span>
+  </div>
+</div>
+
+<script>
+const VIEWS = [{"key": "v1", "label": "nades-sandbox (v1)", "sub": "1\u00d7 \u00b7 baseline"}, {"key": "low", "label": "twin \u00b7 Low", "sub": "1\u00d7 \u00b7 512 px \u00b7 fast water"}, {"key": "medium", "label": "twin \u00b7 Medium", "sub": "1\u00d7 \u00b7 half XeGTAO \u00b7 refract"}, {"key": "high", "label": "twin \u00b7 High", "sub": "4\u00d7 MSAA \u00b7 full XeGTAO"}, {"key": "ultra", "label": "twin \u00b7 Ultra", "sub": "4\u00d7 MSAA \u00b7 4\u00d74 XeGTAO \u00b7 16\u00d7 AF"}, {"key": "ao", "label": "twin \u00b7 XeGTAO", "sub": "Screen-space indirect AO"}];
+const SCENES = [{"name": "inferno_water", "title": "Inferno \u00b7 B Fountain", "map": "de_inferno", "setpos": "500,2600,160", "setang": "10,160", "focus": "Beer-Lambert refractive water (replaces solid white milk even on Low), courtyard XeGTAO, masonry & cobblestones", "phase2": "Pack v5 adds local courtyard cubemaps and raw .vmat_c F_ENABLE_WETNESS gating.", "crop": [0.72, 0.56, 0.22], "images": {"v1": "images/twin/inferno_water_v1.jpg", "low": "images/twin/inferno_water_low.jpg", "medium": "images/twin/inferno_water_medium.jpg", "high": "images/twin/inferno_water_high.jpg", "ultra": "images/twin/inferno_water_ultra.jpg", "ao": "images/twin/inferno_water_ao.jpg"}, "bench": {"1280x720": {"v1": {"median_ms": 4.749, "p95_ms": 6.626, "delta_vs_v1_ms": 0.0, "ratio_vs_v1": 1.0, "rounds": [{"median_ms": 4.749, "p95_ms": 6.626}, {"median_ms": 4.28, "p95_ms": 6.502}, {"median_ms": 4.363, "p95_ms": 6.303}, {"median_ms": 6.107, "p95_ms": 7.816}, {"median_ms": 5.876, "p95_ms": 7.617}]}, "low": {"median_ms": 2.23, "p95_ms": 3.85, "delta_vs_v1_ms": -2.519, "ratio_vs_v1": 0.47, "rounds": [{"median_ms": 2.23, "p95_ms": 3.39, "gpu_mb": 801.6, "upload_ms": 49.4}, {"median_ms": 2.16, "p95_ms": 3.76, "gpu_mb": 801.6, "upload_ms": 52.2}, {"median_ms": 2.07, "p95_ms": 3.85, "gpu_mb": 801.6, "upload_ms": 58.9}, {"median_ms": 3.43, "p95_ms": 5.38, "gpu_mb": 801.6, "upload_ms": 58.2}, {"median_ms": 2.88, "p95_ms": 4.76, "gpu_mb": 801.6, "upload_ms": 60.1}], "gpu_mb": 801.6}, "medium": {"median_ms": 3.14, "p95_ms": 4.7, "delta_vs_v1_ms": -1.609, "ratio_vs_v1": 0.661, "rounds": [{"median_ms": 3.14, "p95_ms": 4.7, "gpu_mb": 1132.5, "upload_ms": 57.1}, {"median_ms": 3.5, "p95_ms": 6.18, "gpu_mb": 1132.5, "upload_ms": 53.0}, {"median_ms": 2.39, "p95_ms": 4.12, "gpu_mb": 1132.5, "upload_ms": 59.5}, {"median_ms": 2.62, "p95_ms": 4.1, "gpu_mb": 1132.5, "upload_ms": 61.7}, {"median_ms": 3.39, "p95_ms": 5.36, "gpu_mb": 1132.5, "upload_ms": 61.2}], "gpu_mb": 1132.5}, "high": {"median_ms": 3.38, "p95_ms": 4.91, "delta_vs_v1_ms": -1.369, "ratio_vs_v1": 0.712, "rounds": [{"median_ms": 5.36, "p95_ms": 8.36, "gpu_mb": 1132.5, "upload_ms": 69.3}, {"median_ms": 3.2, "p95_ms": 4.91, "gpu_mb": 1132.5, "upload_ms": 57.0}, {"median_ms": 2.98, "p95_ms": 4.31, "gpu_mb": 1132.5, "upload_ms": 57.2}, {"median_ms": 3.38, "p95_ms": 4.75, "gpu_mb": 1132.5, "upload_ms": 51.9}, {"median_ms": 5.48, "p95_ms": 7.75, "gpu_mb": 1132.5, "upload_ms": 64.0}], "gpu_mb": 1132.5}, "ultra": {"median_ms": 4.37, "p95_ms": 6.48, "delta_vs_v1_ms": -0.379, "ratio_vs_v1": 0.92, "rounds": [{"median_ms": 4.37, "p95_ms": 6.9, "gpu_mb": 1132.5, "upload_ms": 64.0}, {"median_ms": 4.52, "p95_ms": 6.48, "gpu_mb": 1132.5, "upload_ms": 60.3}, {"median_ms": 3.57, "p95_ms": 5.17, "gpu_mb": 1132.5, "upload_ms": 57.5}, {"median_ms": 4.07, "p95_ms": 5.71, "gpu_mb": 1132.5, "upload_ms": 62.3}, {"median_ms": 5.11, "p95_ms": 7.66, "gpu_mb": 1132.5, "upload_ms": 71.8}], "gpu_mb": 1132.5}}, "2880x1800": {"v1": {"median_ms": 5.672, "p95_ms": 8.472, "delta_vs_v1_ms": 0.0, "ratio_vs_v1": 1.0, "rounds": [{"median_ms": 4.59, "p95_ms": 6.929}, {"median_ms": 5.714, "p95_ms": 8.86}, {"median_ms": 5.707, "p95_ms": 7.964}, {"median_ms": 5.259, "p95_ms": 8.507}, {"median_ms": 5.672, "p95_ms": 8.472}]}, "low": {"median_ms": 3.48, "p95_ms": 5.38, "delta_vs_v1_ms": -2.192, "ratio_vs_v1": 0.614, "rounds": [{"median_ms": 3.11, "p95_ms": 5.38, "gpu_mb": 801.6, "upload_ms": 42.2}, {"median_ms": 3.19, "p95_ms": 4.35, "gpu_mb": 801.6, "upload_ms": 60.5}, {"median_ms": 3.75, "p95_ms": 7.85, "gpu_mb": 801.6, "upload_ms": 70.6}, {"median_ms": 3.48, "p95_ms": 4.82, "gpu_mb": 801.6, "upload_ms": 55.4}, {"median_ms": 3.91, "p95_ms": 7.71, "gpu_mb": 801.6, "upload_ms": 58.4}], "gpu_mb": 801.6}, "medium": {"median_ms": 5.65, "p95_ms": 9.19, "delta_vs_v1_ms": -0.022, "ratio_vs_v1": 0.996, "rounds": [{"median_ms": 5.51, "p95_ms": 8.0, "gpu_mb": 1132.5, "upload_ms": 45.3}, {"median_ms": 5.53, "p95_ms": 8.77, "gpu_mb": 1132.5, "upload_ms": 61.2}, {"median_ms": 8.41, "p95_ms": 13.14, "gpu_mb": 1132.5, "upload_ms": 73.1}, {"median_ms": 5.65, "p95_ms": 9.19, "gpu_mb": 1132.5, "upload_ms": 62.7}, {"median_ms": 6.04, "p95_ms": 9.81, "gpu_mb": 1132.5, "upload_ms": 60.4}], "gpu_mb": 1132.5}, "high": {"median_ms": 11.66, "p95_ms": 16.75, "delta_vs_v1_ms": 5.988, "ratio_vs_v1": 2.056, "rounds": [{"median_ms": 10.67, "p95_ms": 15.42, "gpu_mb": 1132.5, "upload_ms": 48.6}, {"median_ms": 11.81, "p95_ms": 16.75, "gpu_mb": 1132.5, "upload_ms": 44.0}, {"median_ms": 10.32, "p95_ms": 15.9, "gpu_mb": 1132.5, "upload_ms": 80.9}, {"median_ms": 11.66, "p95_ms": 21.33, "gpu_mb": 1132.5, "upload_ms": 57.7}, {"median_ms": 12.11, "p95_ms": 19.74, "gpu_mb": 1132.5, "upload_ms": 64.0}], "gpu_mb": 1132.5}, "ultra": {"median_ms": 12.69, "p95_ms": 20.48, "delta_vs_v1_ms": 7.018, "ratio_vs_v1": 2.237, "rounds": [{"median_ms": 12.69, "p95_ms": 16.98, "gpu_mb": 1132.5, "upload_ms": 46.2}, {"median_ms": 12.03, "p95_ms": 17.07, "gpu_mb": 1132.5, "upload_ms": 49.8}, {"median_ms": 12.86, "p95_ms": 22.13, "gpu_mb": 1132.5, "upload_ms": 68.7}, {"median_ms": 12.55, "p95_ms": 20.48, "gpu_mb": 1132.5, "upload_ms": 62.2}, {"median_ms": 12.89, "p95_ms": 24.98, "gpu_mb": 1132.5, "upload_ms": 59.9}], "gpu_mb": 1132.5}}}, "vram": {"low": 801.6, "medium": 1132.5, "high": 1132.5, "ultra": 1132.5}}, {"name": "nuke_indoor", "title": "Nuke \u00b7 A Site Indoor", "map": "de_nuke", "setpos": "700,-950,-415", "setang": "0,180", "focus": "XeGTAO grounding along conduits, crane & platform edges; 4\u00d7 MSAA along ceiling window mullions and corrugated steel", "phase2": "Pack v5 unlocks csgo_complex.vfx metalness/emissive lamps (80.4% of Nuke), EnvMapArray indoor cubemaps, and indoor direct lights.", "crop": [0.72, 0.42, 0.22], "images": {"v1": "images/twin/nuke_indoor_v1.jpg", "low": "images/twin/nuke_indoor_low.jpg", "medium": "images/twin/nuke_indoor_medium.jpg", "high": "images/twin/nuke_indoor_high.jpg", "ultra": "images/twin/nuke_indoor_ultra.jpg", "ao": "images/twin/nuke_indoor_ao.jpg"}, "bench": {"1280x720": {"v1": {"median_ms": 1.56, "p95_ms": 2.535, "delta_vs_v1_ms": 0.0, "ratio_vs_v1": 1.0, "rounds": [{"median_ms": 1.631, "p95_ms": 2.877}, {"median_ms": 1.56, "p95_ms": 2.535}, {"median_ms": 1.556, "p95_ms": 2.653}, {"median_ms": 1.651, "p95_ms": 2.495}, {"median_ms": 1.153, "p95_ms": 2.27}]}, "low": {"median_ms": 2.46, "p95_ms": 4.08, "delta_vs_v1_ms": 0.9, "ratio_vs_v1": 1.577, "rounds": [{"median_ms": 2.48, "p95_ms": 4.08, "gpu_mb": 422.7, "upload_ms": 59.8}, {"median_ms": 2.46, "p95_ms": 4.27, "gpu_mb": 422.7, "upload_ms": 67.2}, {"median_ms": 2.49, "p95_ms": 4.09, "gpu_mb": 422.7, "upload_ms": 55.1}, {"median_ms": 1.92, "p95_ms": 2.91, "gpu_mb": 422.7, "upload_ms": 47.5}, {"median_ms": 1.96, "p95_ms": 3.5, "gpu_mb": 422.7, "upload_ms": 47.1}], "gpu_mb": 422.7}, "medium": {"median_ms": 2.96, "p95_ms": 4.44, "delta_vs_v1_ms": 1.4, "ratio_vs_v1": 1.897, "rounds": [{"median_ms": 3.61, "p95_ms": 6.63, "gpu_mb": 592.7, "upload_ms": 63.4}, {"median_ms": 3.66, "p95_ms": 5.6, "gpu_mb": 592.7, "upload_ms": 68.0}, {"median_ms": 2.96, "p95_ms": 4.44, "gpu_mb": 592.7, "upload_ms": 59.7}, {"median_ms": 2.59, "p95_ms": 3.51, "gpu_mb": 592.7, "upload_ms": 50.3}, {"median_ms": 2.27, "p95_ms": 3.47, "gpu_mb": 592.7, "upload_ms": 42.9}], "gpu_mb": 592.7}, "high": {"median_ms": 3.0, "p95_ms": 4.41, "delta_vs_v1_ms": 1.44, "ratio_vs_v1": 1.923, "rounds": [{"median_ms": 4.48, "p95_ms": 6.2, "gpu_mb": 592.7, "upload_ms": 58.2}, {"median_ms": 4.27, "p95_ms": 6.23, "gpu_mb": 592.7, "upload_ms": 72.2}, {"median_ms": 2.97, "p95_ms": 4.39, "gpu_mb": 592.7, "upload_ms": 57.5}, {"median_ms": 3.0, "p95_ms": 4.41, "gpu_mb": 592.7, "upload_ms": 50.9}, {"median_ms": 2.73, "p95_ms": 3.9, "gpu_mb": 592.7, "upload_ms": 49.2}], "gpu_mb": 592.7}, "ultra": {"median_ms": 3.06, "p95_ms": 4.03, "delta_vs_v1_ms": 1.5, "ratio_vs_v1": 1.962, "rounds": [{"median_ms": 4.04, "p95_ms": 7.55, "gpu_mb": 592.7, "upload_ms": 62.0}, {"median_ms": 4.33, "p95_ms": 5.36, "gpu_mb": 592.7, "upload_ms": 67.4}, {"median_ms": 2.95, "p95_ms": 3.82, "gpu_mb": 592.7, "upload_ms": 58.3}, {"median_ms": 3.06, "p95_ms": 4.03, "gpu_mb": 592.7, "upload_ms": 49.4}, {"median_ms": 2.75, "p95_ms": 3.21, "gpu_mb": 592.7, "upload_ms": 44.4}], "gpu_mb": 592.7}}, "2880x1800": {"v1": {"median_ms": 1.84, "p95_ms": 2.771, "delta_vs_v1_ms": 0.0, "ratio_vs_v1": 1.0, "rounds": [{"median_ms": 1.745, "p95_ms": 2.648}, {"median_ms": 1.84, "p95_ms": 3.071}, {"median_ms": 2.344, "p95_ms": 3.201}, {"median_ms": 1.575, "p95_ms": 2.59}, {"median_ms": 2.052, "p95_ms": 2.771}]}, "low": {"median_ms": 3.14, "p95_ms": 4.95, "delta_vs_v1_ms": 1.3, "ratio_vs_v1": 1.707, "rounds": [{"median_ms": 3.14, "p95_ms": 6.14, "gpu_mb": 422.7, "upload_ms": 50.9}, {"median_ms": 3.14, "p95_ms": 4.95, "gpu_mb": 422.7, "upload_ms": 50.4}, {"median_ms": 3.41, "p95_ms": 6.28, "gpu_mb": 422.7, "upload_ms": 53.0}, {"median_ms": 2.7, "p95_ms": 3.73, "gpu_mb": 422.7, "upload_ms": 46.8}, {"median_ms": 2.5, "p95_ms": 3.46, "gpu_mb": 422.7, "upload_ms": 46.8}], "gpu_mb": 422.7}, "medium": {"median_ms": 5.49, "p95_ms": 7.89, "delta_vs_v1_ms": 3.65, "ratio_vs_v1": 2.984, "rounds": [{"median_ms": 5.49, "p95_ms": 8.91, "gpu_mb": 592.7, "upload_ms": 54.2}, {"median_ms": 6.3, "p95_ms": 13.87, "gpu_mb": 592.7, "upload_ms": 53.9}, {"median_ms": 5.63, "p95_ms": 7.89, "gpu_mb": 592.7, "upload_ms": 53.5}, {"median_ms": 4.12, "p95_ms": 5.5, "gpu_mb": 592.7, "upload_ms": 47.4}, {"median_ms": 3.66, "p95_ms": 4.74, "gpu_mb": 592.7, "upload_ms": 37.5}], "gpu_mb": 592.7}, "high": {"median_ms": 8.31, "p95_ms": 11.41, "delta_vs_v1_ms": 6.47, "ratio_vs_v1": 4.516, "rounds": [{"median_ms": 8.36, "p95_ms": 13.69, "gpu_mb": 592.7, "upload_ms": 46.4}, {"median_ms": 12.02, "p95_ms": 20.88, "gpu_mb": 592.7, "upload_ms": 48.7}, {"median_ms": 8.31, "p95_ms": 9.04, "gpu_mb": 592.7, "upload_ms": 64.4}, {"median_ms": 7.56, "p95_ms": 8.34, "gpu_mb": 592.7, "upload_ms": 60.2}, {"median_ms": 6.87, "p95_ms": 11.41, "gpu_mb": 592.7, "upload_ms": 45.0}], "gpu_mb": 592.7}, "ultra": {"median_ms": 12.17, "p95_ms": 15.87, "delta_vs_v1_ms": 10.33, "ratio_vs_v1": 6.614, "rounds": [{"median_ms": 14.54, "p95_ms": 22.44, "gpu_mb": 592.7, "upload_ms": 55.9}, {"median_ms": 12.17, "p95_ms": 18.74, "gpu_mb": 592.7, "upload_ms": 50.4}, {"median_ms": 9.65, "p95_ms": 13.42, "gpu_mb": 592.7, "upload_ms": 57.1}, {"median_ms": 9.08, "p95_ms": 10.1, "gpu_mb": 592.7, "upload_ms": 70.8}, {"median_ms": 12.26, "p95_ms": 15.87, "gpu_mb": 592.7, "upload_ms": 48.8}], "gpu_mb": 592.7}}}, "vram": {"low": 422.7, "medium": 592.7, "high": 592.7, "ultra": 592.7}}, {"name": "cache_courtyard", "title": "Cache \u00b7 Warehouse & Rainy Courtyard", "map": "de_cache", "setpos": "-400,200,1750", "setang": "5,180", "focus": "Vertex-painted wet concrete puddles (in.paint.z) outside the open doors, crisp 4\u00d7 MSAA handrails, and deep doorway XeGTAO", "phase2": "Pack v5 replaces the 47 flat grey csgo_simple_3layer_parallax.vfx industrial windows above the doorway with 3-layer parallax interiors.", "crop": [0.5, 0.65, 0.22], "images": {"v1": "images/twin/cache_courtyard_v1.jpg", "low": "images/twin/cache_courtyard_low.jpg", "medium": "images/twin/cache_courtyard_medium.jpg", "high": "images/twin/cache_courtyard_high.jpg", "ultra": "images/twin/cache_courtyard_ultra.jpg", "ao": "images/twin/cache_courtyard_ao.jpg"}, "bench": {"1280x720": {"v1": {"median_ms": 2.479, "p95_ms": 3.59, "delta_vs_v1_ms": 0.0, "ratio_vs_v1": 1.0, "rounds": [{"median_ms": 2.479, "p95_ms": 3.424}, {"median_ms": 3.051, "p95_ms": 4.088}, {"median_ms": 2.632, "p95_ms": 4.774}, {"median_ms": 2.389, "p95_ms": 3.59}, {"median_ms": 2.377, "p95_ms": 3.531}]}, "low": {"median_ms": 1.79, "p95_ms": 2.77, "delta_vs_v1_ms": -0.689, "ratio_vs_v1": 0.722, "rounds": [{"median_ms": 1.99, "p95_ms": 3.3, "gpu_mb": 695.8, "upload_ms": 35.8}, {"median_ms": 1.93, "p95_ms": 2.92, "gpu_mb": 695.8, "upload_ms": 45.1}, {"median_ms": 1.76, "p95_ms": 2.75, "gpu_mb": 695.8, "upload_ms": 39.4}, {"median_ms": 1.79, "p95_ms": 2.77, "gpu_mb": 695.8, "upload_ms": 40.1}, {"median_ms": 1.64, "p95_ms": 2.43, "gpu_mb": 695.8, "upload_ms": 33.3}], "gpu_mb": 695.8}, "medium": {"median_ms": 2.12, "p95_ms": 3.22, "delta_vs_v1_ms": -0.359, "ratio_vs_v1": 0.855, "rounds": [{"median_ms": 2.03, "p95_ms": 2.94, "gpu_mb": 960.6, "upload_ms": 34.0}, {"median_ms": 2.52, "p95_ms": 3.94, "gpu_mb": 960.6, "upload_ms": 44.6}, {"median_ms": 2.48, "p95_ms": 3.69, "gpu_mb": 960.6, "upload_ms": 41.7}, {"median_ms": 2.12, "p95_ms": 3.05, "gpu_mb": 960.6, "upload_ms": 42.8}, {"median_ms": 1.91, "p95_ms": 3.22, "gpu_mb": 960.6, "upload_ms": 33.2}], "gpu_mb": 960.6}, "high": {"median_ms": 2.67, "p95_ms": 3.52, "delta_vs_v1_ms": 0.191, "ratio_vs_v1": 1.077, "rounds": [{"median_ms": 2.6, "p95_ms": 3.52, "gpu_mb": 960.6, "upload_ms": 39.9}, {"median_ms": 2.85, "p95_ms": 3.72, "gpu_mb": 960.6, "upload_ms": 44.7}, {"median_ms": 2.67, "p95_ms": 3.42, "gpu_mb": 960.6, "upload_ms": 46.7}, {"median_ms": 2.7, "p95_ms": 3.31, "gpu_mb": 960.6, "upload_ms": 46.8}, {"median_ms": 2.58, "p95_ms": 4.14, "gpu_mb": 960.6, "upload_ms": 33.3}], "gpu_mb": 960.6}, "ultra": {"median_ms": 2.97, "p95_ms": 4.33, "delta_vs_v1_ms": 0.491, "ratio_vs_v1": 1.198, "rounds": [{"median_ms": 2.97, "p95_ms": 3.86, "gpu_mb": 960.6, "upload_ms": 39.8}, {"median_ms": 3.21, "p95_ms": 4.33, "gpu_mb": 960.6, "upload_ms": 41.9}, {"median_ms": 2.94, "p95_ms": 3.96, "gpu_mb": 960.6, "upload_ms": 44.5}, {"median_ms": 3.89, "p95_ms": 5.09, "gpu_mb": 960.6, "upload_ms": 45.2}, {"median_ms": 2.71, "p95_ms": 4.54, "gpu_mb": 960.6, "upload_ms": 35.7}], "gpu_mb": 960.6}}, "2880x1800": {"v1": {"median_ms": 3.589, "p95_ms": 4.708, "delta_vs_v1_ms": 0.0, "ratio_vs_v1": 1.0, "rounds": [{"median_ms": 5.438, "p95_ms": 7.246}, {"median_ms": 3.589, "p95_ms": 4.541}, {"median_ms": 3.548, "p95_ms": 4.708}, {"median_ms": 3.546, "p95_ms": 4.506}, {"median_ms": 3.899, "p95_ms": 4.754}]}, "low": {"median_ms": 2.89, "p95_ms": 3.86, "delta_vs_v1_ms": -0.699, "ratio_vs_v1": 0.805, "rounds": [{"median_ms": 3.23, "p95_ms": 4.21, "gpu_mb": 695.8, "upload_ms": 55.2}, {"median_ms": 3.07, "p95_ms": 3.97, "gpu_mb": 695.8, "upload_ms": 50.4}, {"median_ms": 2.71, "p95_ms": 3.69, "gpu_mb": 695.8, "upload_ms": 44.1}, {"median_ms": 2.76, "p95_ms": 3.86, "gpu_mb": 695.8, "upload_ms": 41.1}, {"median_ms": 2.89, "p95_ms": 3.77, "gpu_mb": 695.8, "upload_ms": 47.5}], "gpu_mb": 695.8}, "medium": {"median_ms": 4.18, "p95_ms": 5.05, "delta_vs_v1_ms": 0.591, "ratio_vs_v1": 1.165, "rounds": [{"median_ms": 4.42, "p95_ms": 5.4, "gpu_mb": 960.6, "upload_ms": 57.3}, {"median_ms": 5.02, "p95_ms": 6.42, "gpu_mb": 960.6, "upload_ms": 50.9}, {"median_ms": 4.12, "p95_ms": 4.86, "gpu_mb": 960.6, "upload_ms": 44.1}, {"median_ms": 4.1, "p95_ms": 4.91, "gpu_mb": 960.6, "upload_ms": 38.6}, {"median_ms": 4.18, "p95_ms": 5.05, "gpu_mb": 960.6, "upload_ms": 47.3}], "gpu_mb": 960.6}, "high": {"median_ms": 8.39, "p95_ms": 9.05, "delta_vs_v1_ms": 4.801, "ratio_vs_v1": 2.338, "rounds": [{"median_ms": 8.47, "p95_ms": 9.05, "gpu_mb": 960.6, "upload_ms": 51.4}, {"median_ms": 8.72, "p95_ms": 10.18, "gpu_mb": 960.6, "upload_ms": 51.6}, {"median_ms": 8.21, "p95_ms": 8.8, "gpu_mb": 960.6, "upload_ms": 40.9}, {"median_ms": 8.32, "p95_ms": 8.85, "gpu_mb": 960.6, "upload_ms": 38.4}, {"median_ms": 8.39, "p95_ms": 9.14, "gpu_mb": 960.6, "upload_ms": 50.3}], "gpu_mb": 960.6}, "ultra": {"median_ms": 10.58, "p95_ms": 12.48, "delta_vs_v1_ms": 6.991, "ratio_vs_v1": 2.948, "rounds": [{"median_ms": 11.66, "p95_ms": 15.66, "gpu_mb": 960.6, "upload_ms": 50.5}, {"median_ms": 10.58, "p95_ms": 13.46, "gpu_mb": 960.6, "upload_ms": 56.3}, {"median_ms": 9.71, "p95_ms": 10.43, "gpu_mb": 960.6, "upload_ms": 43.0}, {"median_ms": 9.64, "p95_ms": 10.28, "gpu_mb": 960.6, "upload_ms": 40.5}, {"median_ms": 10.85, "p95_ms": 12.48, "gpu_mb": 960.6, "upload_ms": 49.1}], "gpu_mb": 960.6}}}, "vram": {"low": 695.8, "medium": 960.6, "high": 960.6, "ultra": 960.6}}, {"name": "ancient_foliage", "title": "Ancient \u00b7 Temple Foliage", "map": "de_ancient", "setpos": "-400,-1800,100", "setang": "10,90", "focus": "4\u00d7 MSAA + sharpened Alpha-to-Coverage foliage canopies, backlit leaf translucency, damp mossy stone path, and stair XeGTAO", "phase2": "Pack v5 adds csgo_complex.vfx metallic door hardware and 2048 px Ultra surface textures.", "crop": [0.45, 0.68, 0.22], "images": {"v1": "images/twin/ancient_foliage_v1.jpg", "low": "images/twin/ancient_foliage_low.jpg", "medium": "images/twin/ancient_foliage_medium.jpg", "high": "images/twin/ancient_foliage_high.jpg", "ultra": "images/twin/ancient_foliage_ultra.jpg", "ao": "images/twin/ancient_foliage_ao.jpg"}, "bench": {}, "vram": {"low": 758.8, "medium": 927.0, "high": 927.0, "ultra": 927.0}}, {"name": "mirage_fence", "title": "Mirage \u00b7 T-Spawn Fence & Balcony", "map": "de_mirage", "setpos": "1296,32,-167.97", "setang": "-28.89,-166", "focus": "Sub-pixel chain-link wire mesh, wrought-iron balcony railing, and roof antennas smoothed by 4\u00d7 MSAA + sharpened A2C", "phase2": "Pack v5 upgrades csgo_vertexlitgeneric.vfx (49.4% of Mirage) metalness and tint masks.", "crop": [0.64, 0.78, 0.22], "images": {"v1": "images/twin/mirage_fence_v1.jpg", "low": "images/twin/mirage_fence_low.jpg", "medium": "images/twin/mirage_fence_medium.jpg", "high": "images/twin/mirage_fence_high.jpg", "ultra": "images/twin/mirage_fence_ultra.jpg", "ao": "images/twin/mirage_fence_ao.jpg"}, "bench": {}, "vram": {"low": 281.4, "medium": 324.4, "high": 324.4, "ultra": 324.4}}, {"name": "anubis_gate", "title": "Anubis \u00b7 Courtyard & Jail Gate", "map": "de_anubis", "setpos": "-400,-200,40", "setang": "20,180", "focus": "Wrought-iron gate bars antialiased via 4\u00d7 MSAA, woven baskets and steps anchored by noise-free XeGTAO contact shadows", "phase2": "Pack v5 upgrades csgo_vertexlitgeneric.vfx (59.0% of Anubis) and canal cubemap reflections.", "crop": [0.58, 0.62, 0.22], "images": {"v1": "images/twin/anubis_gate_v1.jpg", "low": "images/twin/anubis_gate_low.jpg", "medium": "images/twin/anubis_gate_medium.jpg", "high": "images/twin/anubis_gate_high.jpg", "ultra": "images/twin/anubis_gate_ultra.jpg", "ao": "images/twin/anubis_gate_ao.jpg"}, "bench": {}, "vram": {"low": 459.0, "medium": 612.3, "high": 612.3, "ultra": 612.3}}];
+const SHEET4_KEYS = ['v1', 'low', 'ultra', 'ao'];
+
+const state = {
+  mode: 'sheet4',
+  zoom: 1,
+  tierA: 'v1',
+  tierB: 'ultra',
+  wipePct: 50,
+  lbOpen: false,
+  lbScene: 0,
+  lbView: 'ultra',
+  lbZoom: false,
+  lbBlink: false,
+};
+
+const viewByKey = Object.fromEntries(VIEWS.map(v => [v.key, v]));
+const scenesEl = document.getElementById('scenes');
+const tierASel = document.getElementById('tierA');
+const tierBSel = document.getElementById('tierB');
+const wipePickers = document.getElementById('wipePickers');
+
+for (const v of VIEWS) {
+  tierASel.add(new Option(v.label, v.key, false, v.key === state.tierA));
+  tierBSel.add(new Option(v.label, v.key, false, v.key === state.tierB));
+}
+tierASel.addEventListener('change', () => { state.tierA = tierASel.value; renderScenes(); });
+tierBSel.addEventListener('change', () => { state.tierB = tierBSel.value; renderScenes(); });
+
+document.querySelectorAll('[data-mode]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.mode = btn.dataset.mode;
+    document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('active', b === btn));
+    renderScenes();
+  });
+});
+
+document.querySelectorAll('[data-zoom]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.zoom = Number(btn.dataset.zoom);
+    document.querySelectorAll('[data-zoom]').forEach(b => b.classList.toggle('active', b === btn));
+    renderScenes();
+  });
+});
+
+function cropStyle(scene, zoom) {
+  if (zoom <= 1) return '';
+  const [cx, cy] = scene.crop;
+  return `transform-origin: ${(cx * 100).toFixed(1)}% ${(cy * 100).toFixed(1)}%; transform: scale(2.2);`;
+}
+
+function formatBadges(scene) {
+  const out = [];
+  const b720 = scene.bench && scene.bench['1280x720'];
+  const b1800 = scene.bench && scene.bench['2880x1800'];
+  if (b720) {
+    out.push(`<span class="badge accent">720p: v1 ${b720.v1.median_ms.toFixed(2)} → Ultra ${b720.ultra.median_ms.toFixed(2)} ms</span>`);
+  }
+  if (b1800) {
+    out.push(`<span class="badge">1800p: Ultra ${b1800.ultra.median_ms.toFixed(2)} ms</span>`);
+  }
+  if (scene.vram && scene.vram.low && scene.vram.ultra) {
+    out.push(`<span class="badge">VRAM: Low ${scene.vram.low.toFixed(0)} / Ultra ${scene.vram.ultra.toFixed(0)} MB</span>`);
+  }
+  return out.join('');
+}
+
+function renderTile(scene, si, key) {
+  const v = viewByKey[key];
+  const isTwin = key !== 'v1';
+  return `
+    <div class="tile" data-scene="${si}" data-view="${key}" title="Click to inspect full resolution">
+      <div class="tile-frame">
+        <img src="${scene.images[key]}" alt="${scene.title} — ${v.label}" loading="lazy" style="${cropStyle(scene, state.zoom)}">
+      </div>
+      <div class="tile-cap">
+        <strong class="${isTwin ? 'blue' : ''}">${v.label}</strong>
+        <span>${v.sub}</span>
+      </div>
+    </div>`;
+}
+
+function renderWipe(scene, si) {
+  const va = viewByKey[state.tierA];
+  const vb = viewByKey[state.tierB];
+  const style = cropStyle(scene, state.zoom);
+  const pct = state.wipePct;
+  return `
+    <div class="wipe-wrap" data-wipe="${si}">
+      <div class="wipe-layer">
+        <img src="${scene.images[state.tierB]}" alt="${scene.title} — ${vb.label}" style="${style}">
+      </div>
+      <div class="wipe-layer wipe-top" style="clip-path: inset(0 ${(100 - pct).toFixed(2)}% 0 0);">
+        <img src="${scene.images[state.tierA]}" alt="${scene.title} — ${va.label}" style="${style}">
+      </div>
+      <div class="wipe-divider" style="left: ${pct.toFixed(2)}%;"><div class="wipe-knob">↔</div></div>
+      <div class="wipe-tag left">A · ${va.label}</div>
+      <div class="wipe-tag right">B · ${vb.label}</div>
+    </div>
+    <div class="wipe-foot">
+      <span>Drag across the frame to wipe A vs B</span>
+      <button type="button" class="pill" data-open-lb="${si}">Open full-res inspector</button>
+    </div>`;
+}
+
+function renderScenes() {
+  wipePickers.style.opacity = state.mode === 'wipe' ? '1' : '0.62';
+  scenesEl.innerHTML = SCENES.map((scene, si) => {
+    let body = '';
+    if (state.mode === 'sheet4') {
+      body = `<div class="sheet-4">${SHEET4_KEYS.map(k => renderTile(scene, si, k)).join('')}</div>`;
+    } else if (state.mode === 'sheet6') {
+      body = `<div class="sheet-6">${VIEWS.map(v => renderTile(scene, si, v.key)).join('')}</div>`;
+    } else {
+      body = renderWipe(scene, si);
+    }
+    return `
+      <article class="scene-card" id="scene-${scene.name}">
+        <div class="scene-head">
+          <div>
+            <h2 class="scene-title">${scene.title}</h2>
+            <div class="scene-meta">${scene.map} · setpos ${scene.setpos} · setang ${scene.setang}</div>
+            <p class="scene-focus">${scene.focus}</p>
+          </div>
+          <div class="badges">${formatBadges(scene)}</div>
+        </div>
+        ${body}
+        <div class="phase2-note"><b>Next (Pack v5):</b> ${scene.phase2}</div>
+      </article>`;
+  }).join('');
+
+  scenesEl.querySelectorAll('.tile').forEach(el => {
+    el.addEventListener('click', () => openLightbox(Number(el.dataset.scene), el.dataset.view));
+  });
+  scenesEl.querySelectorAll('[data-open-lb]').forEach(el => {
+    el.addEventListener('click', () => openLightbox(Number(el.dataset.openLb), state.tierB));
+  });
+  scenesEl.querySelectorAll('.wipe-wrap').forEach(bindWipe);
+}
+
+function bindWipe(el) {
+  let dragging = false;
+  const setFromEvent = e => {
+    const rect = el.getBoundingClientRect();
+    const pct = Math.max(2, Math.min(98, ((e.clientX - rect.left) / rect.width) * 100));
+    state.wipePct = pct;
+    el.querySelector('.wipe-top').style.clipPath = `inset(0 ${(100 - pct).toFixed(2)}% 0 0)`;
+    el.querySelector('.wipe-divider').style.left = `${pct.toFixed(2)}%`;
+  };
+  el.addEventListener('pointerdown', e => { dragging = true; el.setPointerCapture(e.pointerId); setFromEvent(e); });
+  el.addEventListener('pointermove', e => { if (dragging) setFromEvent(e); });
+  el.addEventListener('pointerup', () => { dragging = false; });
+  el.addEventListener('pointercancel', () => { dragging = false; });
+}
+
+/* Full-resolution lightbox */
+const lb = document.getElementById('lightbox');
+const lbTitle = document.getElementById('lbTitle');
+const lbTabs = document.getElementById('lbTabs');
+const lbImg = document.getElementById('lbImg');
+const lbPill = document.getElementById('lbPill');
+const lbFocus = document.getElementById('lbFocus');
+const lbZoomBtn = document.getElementById('lbZoomBtn');
+
+lbTabs.innerHTML = VIEWS.map((v, idx) =>
+  `<button type="button" data-lb-view="${v.key}">${idx + 1} · ${v.label}</button>`
+).join('');
+lbTabs.querySelectorAll('button').forEach(btn => {
+  btn.addEventListener('click', () => { state.lbView = btn.dataset.lbView; updateLightbox(); });
+});
+lbZoomBtn.addEventListener('click', () => { state.lbZoom = !state.lbZoom; updateLightbox(); });
+document.getElementById('lbCloseBtn').addEventListener('click', closeLightbox);
+lb.addEventListener('click', e => { if (e.target === lb) closeLightbox(); });
+
+function openLightbox(sceneIdx, viewKey) {
+  state.lbOpen = true;
+  state.lbScene = sceneIdx;
+  state.lbView = viewKey;
+  state.lbZoom = state.zoom > 1;
+  state.lbBlink = false;
+  lb.classList.add('open');
+  lb.setAttribute('aria-hidden', 'false');
+  updateLightbox();
+}
+
+function closeLightbox() {
+  state.lbOpen = false;
+  state.lbBlink = false;
+  lb.classList.remove('open');
+  lb.setAttribute('aria-hidden', 'true');
+}
+
+function updateLightbox() {
+  const scene = SCENES[state.lbScene];
+  const activeKey = state.lbBlink ? 'v1' : state.lbView;
+  const v = viewByKey[activeKey];
+  lbTitle.textContent = `${scene.title} (${state.lbScene + 1} / ${SCENES.length})`;
+  lbImg.src = scene.images[activeKey];
+  lbImg.alt = `${scene.title} — ${v.label}`;
+  lbImg.style = state.lbZoom ? cropStyle(scene, 2) : '';
+  lbPill.textContent = state.lbBlink ? `BLINK → ${v.label}` : `${v.label} · ${v.sub}`;
+  lbFocus.textContent = scene.focus;
+  lbZoomBtn.classList.toggle('active', state.lbZoom);
+  lbTabs.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.lbView === activeKey));
+}
+
+window.addEventListener('keydown', e => {
+  if (!state.lbOpen) return;
+  if (e.key === 'Escape') { closeLightbox(); return; }
+  if (e.key === 'ArrowRight') { state.lbScene = (state.lbScene + 1) % SCENES.length; updateLightbox(); return; }
+  if (e.key === 'ArrowLeft') { state.lbScene = (state.lbScene - 1 + SCENES.length) % SCENES.length; updateLightbox(); return; }
+  if (e.key === 'z' || e.key === 'Z') { state.lbZoom = !state.lbZoom; updateLightbox(); return; }
+  if (e.code === 'Space') { e.preventDefault(); if (!state.lbBlink) { state.lbBlink = true; updateLightbox(); } return; }
+  const idx = Number(e.key) - 1;
+  if (idx >= 0 && idx < VIEWS.length) { state.lbView = VIEWS[idx].key; updateLightbox(); }
+});
+window.addEventListener('keyup', e => {
+  if (state.lbOpen && e.code === 'Space' && state.lbBlink) {
+    state.lbBlink = false;
+    updateLightbox();
+  }
+});
+
+renderScenes();
+</script>
+</body>
+</html>

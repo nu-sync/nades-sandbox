@@ -2402,3 +2402,48 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
   `cargo test --release --workspace` (excluding pre-existing untracked `.claude/worktrees/w-jumpthrow/` check),
   `cargo test --release -p nades-pack -- --ignored`, `cargo test --release -p nades-sandbox --bin nades-sandbox -- --ignored --skip lineup_probe`,
   `nv12_vs_ffmpeg`, and `nades-mcp --example verify` (all 65 live-window checks) passing.
+
+## S74 · Scoped Clean-Room Digital Twin Renderer (`crates/twin`, Phase 1 on Pack v4)
+
+- **Decision:** build the next-generation map renderer side-by-side inside the workspace as a clean-room crate
+  `crates/twin` (`nades-twin` binary + library) with modular WGSL shaders (`common`, `prepass`, `resolve_msaa4`,
+  `resolve_1x`, `gtao`, `map`, `transparent`), configurable quality presets (`low`, `medium`, `high`, `ultra`), and
+  a dedicated A/B benchmark harness (`bench/twin.py`), rather than rewriting the ~29k LOC simulator/MCP/physics/effects
+  platform or patching the legacy monolithic `crates/render/src/map.wgsl`. Full architecture and cutover rules live in
+  [docs/realism/architecture.md](realism/architecture.md).
+- **Why:** ~75% of the workspace has zero realism debt (`sandbox`, `mcp`, `control`, `scene`, `effects`, `physics`,
+  `demo`, `model`, `config`, `source2`), while 95% of the visual gap vs CS2 lives in map surface shading, reflections,
+  anti-aliasing, AO, and pack data (`crates/packer` + `crates/render/src/{map,post}`). A side-by-side digital twin lets
+  every preset and visual pass be measured pixel-for-pixel and millisecond-for-millisecond against `nades-sandbox` (v1)
+  without breaking any existing feature or startup budget.
+- **Design choices (Phase 1):**
+  - **6-pass Forward+ frame graph:** Sky + 3D Skybox → Depth + Octahedral View-Normal Prepass (sharpened
+    Alpha-to-Coverage on `Stage::Mask`) → Compute MSAA Resolve (`resolve_msaa4` / `resolve_1x`) + Jimenez 2016 / Intel
+    **XeGTAO** + 5×5 cross-bilateral edge-aware denoiser → Equal-Z Forward PBR with 4× MSAA hardware resolve →
+    Opaque-copy Refractive Water (`csgo_water_fancy.vfx`), Fresnel Glass (`csgo_glass.vfx`), and Depth-Feathered Effects
+    → CS2 Post (`nades_render::post`).
+  - **WebGPU-portable sample counts:** `1×` (`Low`, `Medium`) and `4×` (`High`, `Ultra`), guaranteed valid on Metal,
+    Vulkan, and DX12 without extensions; `Low` routes water/glass to a non-refractive alpha-blended Fresnel path so even
+    `Low` eliminates the white-milk water bug while skipping the full-frame HDR opaque copy.
+  - **Indirect-only XeGTAO + foliage attenuation:** XeGTAO modulates indirect diffuse (with Jimenez multi-bounce
+    color recovery on `High`/`Ultra`) and specular AO (Lagarde/de Rousiers), never direct sunlight, and attenuates AO on
+    alpha-masked/foliage cards (`mix(1.0, ssao, 0.30)`) so shadowed grass tufts never black out.
+  - **One pack serves all presets:** `crates/twin/src/upload.rs` slices off top mips at GPU upload for material
+    textures exceeding `max_texture_size` (`Low` ≤ 512 px, `Medium`/`High` ≤ 1024 px, `Ultra` ≤ 2048 px) while keeping
+    lightmaps, light probes, and sky cubes full resolution.
+- **Measured (`uv run bench/twin.py`, `.runs/twin-20261206-204541/`, `n = 5` alternated rounds × 90 frames, load
+  7.54–8.69):**
+  - **Static map GPU allocation (`Low` 512 px vs `Medium`/`High`/`Ultra` 1024 px Pack v4):** `de_inferno` 801.6 vs
+    1,132.5 MB (−29.2%), `de_nuke` 422.7 vs 592.7 MB (−28.7%), `de_cache` 695.8 vs 960.6 MB (−27.6%), `de_ancient` 758.8
+    vs 927.0 MB (−18.1%), `de_anubis` 459.0 vs 612.3 MB (−25.0%), `de_mirage` 281.4 vs 324.4 MB (−13.3%).
+  - **Offscreen frame time (`1280×720`, median):**
+    - `de_inferno`: v1 4.749 ms | Low 2.230 | Medium 3.140 | High 3.380 | Ultra 4.370 ms
+    - `de_nuke`: v1 1.560 ms | Low 2.460 | Medium 2.960 | High 3.000 | Ultra 3.060 ms
+    - `de_cache`: v1 2.479 ms | Low 1.790 | Medium 2.120 | High 2.670 | Ultra 2.970 ms
+  - **Offscreen frame time (`2880×1800` Retina, median):**
+    - `de_inferno`: v1 5.672 ms | Low 3.480 | Medium 5.650 | High 11.660 | Ultra 12.690 ms
+    - `de_nuke`: v1 1.840 ms | Low 3.140 | Medium 5.490 | High 8.310 | Ultra 12.170 ms
+    - `de_cache`: v1 3.589 ms | Low 2.890 | Medium 4.180 | High 8.390 | Ultra 10.580 ms
+- **Next:** Phase 2 introduces Pack v5 (raw `.vmat_c` metalness/emissive/parallax/wetness flags, `EnvMapArray` indoor
+  parallax cubemaps, non-sun indoor lights, 2048 px material mips for `Ultra`, and real `csgo_effects.vfx` masks) in
+  `crates/twin` while leaving v1 untouched until cutover criteria in `docs/realism/architecture.md` are satisfied.

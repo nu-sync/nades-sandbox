@@ -1984,6 +1984,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nades-twin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "nades-config",
+ "nades-pack",
+ "nades-render",
+ "objc2-metal 0.3.2",
+ "png",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "naga"
 version = "30.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
