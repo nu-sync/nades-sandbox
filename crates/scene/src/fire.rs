@@ -823,6 +823,118 @@ pub fn instances(kind: FireKind, sprites: &[Sprite], sequences: Option<&[Vec<(u3
         .collect()
 }
 
+/// How long an HE detonation's fireball, blast puff, and sparks stay visible (seconds after detonation).
+pub const HE_BURST_SECONDS: f64 = 0.85;
+
+/// Deterministic HE detonation sprites `t` seconds after detonation at `at`: a fiery blast core (0–0.38 s),
+/// brief expanding blast dust that clears cleanly before the smoke-break peek window peaks (0.02–0.72 s),
+/// and flying sparks (0–0.85 s).
+pub fn he_burst_sprites(at: V3, t: f64) -> Vec<Sprite> {
+    let mut out = Vec::new();
+    if !(0.0..HE_BURST_SECONDS).contains(&t) {
+        return out;
+    }
+    const HE_ID: i64 = 90_000;
+    // 1. Expanding fiery core puffs (0 .. 0.38 s)
+    for k in 0..8i64 {
+        let r = |c: i64| hash(HE_ID, k, 0, c);
+        let life = lerp(0.24, 0.38, r(1));
+        if t >= life {
+            continue;
+        }
+        let n = t / life;
+        let az = 2.0 * PI * (k as f64 / 8.0 + 0.12 * (r(2) - 0.5));
+        let elev = lerp(-0.1, 0.85, r(3));
+        let dir = normalize([az.cos() * elev.cos(), az.sin() * elev.cos(), elev.sin()]);
+        let dist = 10.0 + lerp(55.0, 105.0, r(4)) * (1.0 - (1.0 - n).powi(2));
+        let radius = lerp(18.0, 32.0, r(5)) * (0.5 + 1.3 * (1.0 - (1.0 - n).powi(3)));
+        out.push(Sprite {
+            layer: Layer::Fireball,
+            pos: add(at, scale(dir, dist)),
+            radius,
+            rotation: 2.0 * PI * r(6),
+            alpha: (1.0 - smoothstep(0.45, 1.0, n)) * 0.95,
+            age: n,
+            seed: r(7),
+            tint: mix(CREAM, [1.0, 178.0 / 255.0, 96.0 / 255.0], r(8)),
+        });
+    }
+    // 2. Fiery detonation flash billows (0 .. 0.20 s)
+    for k in 0..4i64 {
+        let r = |c: i64| hash(HE_ID + 10, k, 0, c);
+        let life = lerp(0.12, 0.20, r(1));
+        if t >= life {
+            continue;
+        }
+        let n = t / life;
+        let radius = lerp(24.0, 42.0, r(4)) * (0.6 + 1.2 * (1.0 - (1.0 - n).powi(2)));
+        out.push(Sprite {
+            layer: Layer::Flash,
+            pos: [at[0] + lerp(-12.0, 12.0, r(2)), at[1] + lerp(-12.0, 12.0, r(3)), at[2] + 8.0 + 30.0 * t],
+            radius,
+            rotation: lerp(-45.0, 45.0, r(5)) * (PI / 180.0),
+            alpha: 0.55 * (1.0 - smoothstep(0.25, 1.0, n)),
+            age: n,
+            seed: r(6),
+            tint: mix([1.0, 224.0 / 255.0, 165.0 / 255.0], [235.0 / 255.0, 140.0 / 255.0, 52.0 / 255.0], r(7)),
+        });
+    }
+    // 3. Rapid outward blast dust puffs (0.02 .. 0.72 s — clears quickly so it never obstructs the peek window)
+    if t >= 0.02 {
+        let dt = t - 0.02;
+        for k in 0..8i64 {
+            let r = |c: i64| hash(HE_ID + 20, k, 0, c);
+            let life = lerp(0.45, 0.70, r(1));
+            if dt >= life {
+                continue;
+            }
+            let n = dt / life;
+            let az = 2.0 * PI * (k as f64 / 8.0 + 0.08 * (r(2) - 0.5));
+            let elev = lerp(0.05, 0.65, r(3));
+            let dir = normalize([az.cos() * elev.cos(), az.sin() * elev.cos(), elev.sin()]);
+            let dist = 24.0 + lerp(80.0, 135.0, r(4)) * (1.0 - (1.0 - n).powi(2));
+            let radius = lerp(24.0, 40.0, r(5)) * (0.65 + 1.15 * n);
+            out.push(Sprite {
+                layer: Layer::Steam,
+                pos: add(at, scale(dir, dist)),
+                radius,
+                rotation: 2.0 * PI * r(6),
+                alpha: 0.36 * smoothstep(0.0, 0.12, n) * (1.0 - smoothstep(0.35, 1.0, n)),
+                age: n,
+                seed: r(7),
+                tint: mix([0.42, 0.40, 0.37], [0.58, 0.55, 0.50], r(8)),
+            });
+        }
+    }
+    // 4. Flying hot sparks (0 .. 0.85 s)
+    for k in 0..10i64 {
+        let r = |c: i64| hash(HE_ID + 30, k, 0, c);
+        let life = lerp(0.4, HE_BURST_SECONDS, r(1));
+        if t >= life {
+            continue;
+        }
+        let n = t / life;
+        let az = 2.0 * PI * r(2);
+        let elev = lerp(0.05, 1.1, r(3));
+        let speed = lerp(120.0, 260.0, r(4));
+        let vx = az.cos() * elev.cos() * speed;
+        let vy = az.sin() * elev.cos() * speed;
+        let vz = elev.sin() * speed;
+        let pos = [at[0] + vx * t * 0.75, at[1] + vy * t * 0.75, at[2] + 6.0 + vz * t * 0.75 - 180.0 * t * t];
+        out.push(Sprite {
+            layer: Layer::Ember,
+            pos,
+            radius: lerp(2.2, 4.2, r(5)) * (1.0 - 0.5 * n),
+            rotation: 0.0,
+            alpha: (1.0 - n).powf(1.4),
+            age: n,
+            seed: r(6),
+            tint: mix([1.0, 210.0 / 255.0, 110.0 / 255.0], [1.0, 115.0 / 255.0, 25.0 / 255.0], r(7)),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,5 +992,17 @@ mod tests {
         assert_eq!(noise.len(), 128 * 128 * 4);
         let mean = noise.iter().map(|&v| f64::from(v)).sum::<f64>() / noise.len() as f64;
         assert!((mean - 127.0).abs() < 30.0, "{mean}");
+    }
+
+    #[test]
+    fn he_burst_sprites_fire_deterministically_and_clear_by_end() {
+        assert!(he_burst_sprites([0.0; 3], -0.01).is_empty());
+        let early = he_burst_sprites([10.0, 20.0, 30.0], 0.05);
+        assert!(early.iter().any(|s| s.layer == Layer::Fireball));
+        assert!(early.iter().any(|s| s.layer == Layer::Flash));
+        assert!(early.iter().any(|s| s.layer == Layer::Steam));
+        assert!(early.iter().any(|s| s.layer == Layer::Ember));
+        assert_eq!(early, he_burst_sprites([10.0, 20.0, 30.0], 0.05));
+        assert!(he_burst_sprites([10.0, 20.0, 30.0], HE_BURST_SECONDS).is_empty());
     }
 }

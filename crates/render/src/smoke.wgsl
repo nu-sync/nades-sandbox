@@ -27,6 +27,12 @@ struct Smoke {
     sky_color: vec4<f32>,
     // the target's width and height in pixels
     screen: vec4<f32>,
+    // x: active HE blast slot count (0..=4), y: 1 when 32³ blast_mask is uploaded
+    blast_meta: vec4<f32>,
+    // xyz: HE detonation position (Hammer units), w: seconds elapsed since detonation (< 0 inactive)
+    blast_pos: array<vec4<f32>, 4>,
+    // x: core clear radius, y: edge feather width, z: total break duration (s), w: unused
+    blast_params: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0) var<uniform> smoke: Smoke;
@@ -34,6 +40,7 @@ struct Smoke {
 @group(0) @binding(2) var noise: texture_3d<f32>;
 @group(0) @binding(3) var clamped: sampler;
 @group(0) @binding(4) var repeated: sampler;
+@group(0) @binding(5) var blast_mask: texture_3d<f32>;
 @group(1) @binding(0) var scene_color: texture_2d<f32>;
 @group(1) @binding(1) var scene_depth: texture_2d<f32>;
 
@@ -83,11 +90,100 @@ fn box_hit(ro: vec3<f32>, rd: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
 }
 
-// the cloud's density at a grid coordinate (0..1 across the voxels), grown in behind its front
-fn cloud_at(uvw: vec3<f32>) -> f32 {
+fn mask_channel(m: vec4<f32>, i: i32) -> f32 {
+    if i == 0 {
+        return m.x;
+    }
+    if i == 1 {
+        return m.y;
+    }
+    if i == 2 {
+        return m.z;
+    }
+    return m.w;
+}
+
+// HE smoke-break carving at world point `p` (and its grid coordinate `uvw`):
+// returns (density_mult, rim_compression, blast_flash_scatter).
+// When no HE blasts are active on this cloud, early-outs immediately to (1, 0, 0).
+fn blast_at(p: vec3<f32>, uvw: vec3<f32>) -> vec3<f32> {
+    let count = i32(smoke.blast_meta.x + 0.5);
+    if count <= 0 {
+        return vec3<f32>(1.0, 0.0, 0.0);
+    }
+    var mask4 = vec4<f32>(1.0);
+    if smoke.blast_meta.y > 0.5 {
+        mask4 = textureSampleLevel(blast_mask, clamped, uvw, 0.0);
+    }
+    var mult = 1.0;
+    var rim = 0.0;
+    var flash = 0.0;
+    for (var i = 0; i < 4; i++) {
+        if i >= count {
+            break;
+        }
+        let bp = smoke.blast_pos[i];
+        let dt = bp.w;
+        let params = smoke.blast_params[i];
+        let duration = params.z;
+        if dt < 0.0 || dt >= duration {
+            continue;
+        }
+        let exposure = mask_channel(mask4, i);
+        if exposure <= 0.005 {
+            continue;
+        }
+        let r_max = params.x;
+        let feather = max(params.y, 1.0);
+        let delta = p - bp.xyz;
+        let dist = length(delta);
+        if dist > r_max + feather + 55.0 {
+            continue;
+        }
+        // Rapid shockwave opening (0..0.10 s), wide-open hold (~0.45 s), then edge-inward refill (smoothstep^1.8 to ~4.8 s)
+        let open = smoothstep(0.0, 0.10, dt);
+        let close_t = clamp((dt - 0.45) / max(duration - 0.45, 0.1), 0.0, 1.0);
+        let close_s = smoothstep(0.0, 1.0, close_t);
+        let close = select(0.0, pow(close_s, 1.8), close_s > 0.0);
+        let r_now = r_max * open * (1.0 - close);
+
+        // Turbulent 3D noise warp so the cavity wall billows organically instead of reading like a geometric sphere
+        let flow_dir = delta / max(dist, 1.0);
+        let n_coord = p * 0.032 - flow_dir * min(dt, 0.35) * 1.8 + vec3<f32>(0.0, 0.0, -dt * 0.50);
+        let n_val = clamp(noise_at(n_coord), 0.0, 1.0);
+        let warp = (n_val - 0.5) * mix(46.0, 76.0, close);
+        let eff_dist = dist + warp;
+
+        let hole = 1.0 - smoothstep(r_now - feather * 0.35, r_now + feather * 0.65, eff_dist);
+        let floor_d = mix(0.02, 1.0, smoothstep(0.75, 1.0, close));
+        let carved = mix(1.0, floor_d, hole * exposure);
+        mult = min(mult, carved);
+
+        // Brief outward displacement compression along the expanding rim (0..0.80 s)
+        let rim_x = (eff_dist - (r_now + 24.0)) / 28.0;
+        let rim_band = exp(-rim_x * rim_x);
+        let shock_fade = open * (1.0 - smoothstep(0.12, 0.80, dt));
+        rim += rim_band * shock_fade * exposure;
+
+        // Fiery internal blast scatter illuminating the freshly torn cavity wall (0..0.45 s)
+        if dt < 0.45 {
+            let ft = 1.0 - smoothstep(0.0, 0.45, dt);
+            flash += ft * ft * exp(-dist / 175.0) * exposure;
+        }
+    }
+    return vec3<f32>(mult, rim, flash);
+}
+
+// the cloud's density at world point `p` / grid coordinate `uvw`, grown in behind its front and carved by HE blasts
+fn cloud_at(p: vec3<f32>, uvw: vec3<f32>) -> f32 {
     let v = textureSampleLevel(volume, clamped, uvw, 0.0);
     let arrival = v.g * (255.0 / 40.0);
-    return v.r * smoothstep(arrival, arrival + 0.5, smoke.box_min.w);
+    let base = v.r * smoothstep(arrival, arrival + 0.5, smoke.box_min.w);
+    if base <= 0.001 || smoke.blast_meta.x < 0.5 {
+        return base;
+    }
+    let b = blast_at(p, uvw);
+    return clamp(base * b.x + base * b.y * 0.18, 0.0, 1.0);
 }
 
 // the game's noise as smoke_volume reads it: R + 0.95 G, times NoiseMax, times 4.6
@@ -165,10 +261,23 @@ fn composite(in: Out) -> @location(0) vec4<f32> {
         }
         let p = ro + rd * t;
         let uvw = (p - smoke.origin.xyz) / size;
-        let w = cloud_at(uvw);
+        let base_v = textureSampleLevel(volume, clamped, uvw, 0.0);
+        let base_w = base_v.r * smoothstep(base_v.g * (255.0 / 40.0), base_v.g * (255.0 / 40.0) + 0.5, smoke.box_min.w);
+        var w = base_w;
+        var blast_flash = 0.0;
+        if base_w > 0.001 && smoke.blast_meta.x > 0.5 {
+            let b = blast_at(p, uvw);
+            w = clamp(base_w * b.x + base_w * b.y * 0.18, 0.0, 1.0);
+            blast_flash = b.z;
+        }
         if w > 0.01 {
             // the density's gradient across the screen, pointing out of the cloud
-            let volume_normal = normalize(vec3<f32>(w - cloud_at(uvw + right * 0.03), cloud_at(uvw - up * 0.03) - w, 0.06));
+            let step_w = 0.03 * size;
+            let volume_normal = normalize(vec3<f32>(
+                w - cloud_at(p + right * step_w, uvw + right * 0.03),
+                cloud_at(p - up * step_w, uvw - up * 0.03) - w,
+                0.06,
+            ));
 
             // the noise's coordinates: the cloud's own, swirling slowly about z and wobbling
             let c = uvw - 0.5;
@@ -219,8 +328,12 @@ fn composite(in: Out) -> @location(0) vec4<f32> {
             let lit = (pow(clamp(mu * 0.8 + 0.2, 0.0, 1.0), 1.5) + pow(clamp(mu * 1.4 - 0.5, 0.0, 1.0), 3.0)) * probe.a;
             var ambient = saturate1(mix(0.3, 1.0, probe.b) * (smoke.sky_color.rgb + smoke.sun_color.rgb * 0.15), 1.1);
             ambient = normalize(ambient + 0.001) * min(length(ambient), 4.0);
-            let col = ambient * clamp(1.0 - min(0.25, eaten), 0.0, 1.0) * clamp(1.0 - (d0 * 2.4 - eaten) * INTERIOR_DARKENING, 0.0, 1.0) * noise_value * (0.75 + lit * 0.25) * (1.0 + n.z * 0.5) * AMBIENT
+            var col = ambient * clamp(1.0 - min(0.25, eaten), 0.0, 1.0) * clamp(1.0 - (d0 * 2.4 - eaten) * INTERIOR_DARKENING, 0.0, 1.0) * noise_value * (0.75 + lit * 0.25) * (1.0 + n.z * 0.5) * AMBIENT
                 + smoke.sun_color.rgb * (0.5 * lit) * DIRECT;
+            if blast_flash > 0.001 {
+                // Warm orange-amber light scattering through the freshly torn edges of the HE blast cavity
+                col += vec3<f32>(3.6, 1.35, 0.30) * blast_flash * (0.45 + 0.55 * clamp(1.0 - d0, 0.0, 1.0));
+            }
             // smoke within AO_DISTANCE of the surface behind it darkens it
             let ao = smoothstep(0.0, 0.2, eaten + 0.3) * clamp((AO_DISTANCE - max(0.0, t_scene - t)) / AO_DISTANCE, 0.0, 1.0) * d0 * 6.0 * AO_STRENGTH;
             let a = smoothstep(0.0, 0.2 / (DENSITY * mix(0.5, 2.0, acc.a)), eaten);

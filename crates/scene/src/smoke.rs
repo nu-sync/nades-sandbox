@@ -25,6 +25,18 @@ pub const FRAME_SECONDS: f64 = 7.0 / 64.0;
 pub const NEVER: u8 = 255;
 /// The whole cloud fades over its last seconds.
 const FADE_OUT: f64 = 2.5;
+/// Maximum simultaneous HE blasts tracked per smoke cloud (one RGBA channel each in [`blast_mask`]).
+pub const MAX_BLASTS: usize = 4;
+/// Core HE clearing radius in Hammer units (matches CS2's ~200 u core cavity, opening a full sightline through a 288 u smoke).
+pub const BLAST_RADIUS: f64 = 195.0;
+/// Soft transition width around the carved cavity edge in Hammer units (~200–245 u feather).
+pub const BLAST_FEATHER: f64 = 48.0;
+/// Bounding cutoff distance (Hammer units) within which an HE can disturb a smoke cloud's padded box.
+pub const BLAST_INFLUENCE: f64 = 260.0;
+/// Seconds from HE detonation until the carved hole fully refills from the edges inward (~2–3 s clear sightline, sealed by ~4.8 s).
+pub const BLAST_DURATION: f64 = 4.8;
+/// An HE that went off earlier than this before a smoke popped does not retroactively carve the new cloud.
+pub const BLAST_PRE_WINDOW: f64 = 0.15;
 
 /// Row-major voxel index, x fastest: the layout of the 32³ volume texture.
 pub fn cell(x: usize, y: usize, z: usize) -> usize {
@@ -585,6 +597,157 @@ pub fn smoke_volume(cloud: &Cloud, light: Option<&VoxelLight>) -> Vec<u8> {
     out
 }
 
+/// One HE detonation placed near a smoke cloud, for building its wall-occlusion mask ([`blast_mask`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlastSource {
+    /// Detonation position in Hammer units.
+    pub pos: DVec3,
+    /// Optional surface normal where it detonated, to lift visibility rays clear of the surface.
+    pub normal: Option<DVec3>,
+    /// Core clearing radius in Hammer units (default [`BLAST_RADIUS`]).
+    pub radius: f64,
+}
+
+/// Whether a blast at `pos` lies close enough to `cloud`'s bounding box to affect any voxel in it.
+pub fn blast_hits_cloud(cloud: &Cloud, pos: DVec3, influence: f64) -> bool {
+    let (lo, hi) = cloud.bounding_box();
+    let clamped = DVec3::new(pos.x.clamp(lo.x, hi.x), pos.y.clamp(lo.y, hi.y), pos.z.clamp(lo.z, hi.z));
+    clamped.distance_squared(pos) <= influence * influence
+}
+
+/// Lifts a blast origin slightly off a floor or wall so visibility rays don't self-hit the resting surface.
+fn blast_ray_origin(b: &BlastSource, collider: &Collider) -> DVec3 {
+    let lifted = match b.normal {
+        Some(n) if n.length_squared() > 1e-6 => b.pos + n.normalize() * 4.0,
+        _ if collider.blocked(b.pos, DVec3::NEG_Z, 3.0) => b.pos + DVec3::Z * 4.0,
+        _ => b.pos,
+    };
+    let delta = lifted - b.pos;
+    let dist = delta.length();
+    if dist > 1e-3 && collider.blocked(b.pos, delta / dist, dist) { b.pos } else { lifted }
+}
+
+/// Builds a 32³ RGBA8 wall-occlusion mask for up to [`MAX_BLASTS`] HE blasts touching `cloud` (one channel per blast:
+/// 255 = clear line of sight from the detonation, 0 = blocked by map geometry).
+///
+/// Solid wall voxels separating an exposed room from an occluded room stay 0 so trilinear sampling never leaks a
+/// smoke break through a wall; floor/wall voxels whose every open neighbour is exposed carry the exposure so the
+/// cloud clears cleanly down to the floor.
+pub fn blast_mask(cloud: &Cloud, blasts: &[BlastSource], collider: Option<&Collider>) -> Vec<u8> {
+    let mut out = vec![0u8; CELLS * 4];
+    let (lo, hi) = cloud.bounds;
+    let (x0, x1) = (lo[0].saturating_sub(1), (hi[0] + 1).min(GRID - 1));
+    let (y0, y1) = (lo[1].saturating_sub(1), (hi[1] + 1).min(GRID - 1));
+    let (z0, z1) = (lo[2].saturating_sub(1), (hi[2] + 1).min(GRID - 1));
+
+    for (slot, blast) in blasts.iter().take(MAX_BLASTS).enumerate() {
+        let reach = blast.radius + BLAST_FEATHER + 60.0;
+        let reach2 = reach * reach;
+        let origin = collider.map_or(blast.pos, |c| blast_ray_origin(blast, c));
+
+        // 1. Evaluate direct LOS on every open voxel within blast reach (in parallel across cores).
+        let mut open_cells = Vec::new();
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let c = cell(x, y, z);
+                    if cloud.solid[c] != 0 {
+                        continue;
+                    }
+                    let p = cloud.voxel_center(x, y, z);
+                    if p.distance_squared(blast.pos) <= reach2 {
+                        open_cells.push((c, p));
+                    }
+                }
+            }
+        }
+
+        let exposed_open: Vec<(usize, f32)> = open_cells
+            .par_iter()
+            .map(|&(c, p)| {
+                let clear = match collider {
+                    Some(col) => {
+                        let d = p - origin;
+                        let dist = d.length();
+                        dist < 1.0 || !col.blocked(origin, d / dist, (dist - 1.0).max(0.0))
+                    }
+                    None => true,
+                };
+                (c, if clear { 1.0 } else { 0.0 })
+            })
+            .collect();
+
+        let mut field = vec![0.0f32; CELLS];
+        let mut evaluated = vec![false; CELLS];
+        for (c, v) in exposed_open {
+            field[c] = v;
+            evaluated[c] = true;
+        }
+
+        // 2. Smooth 1 pass across open neighbours without crossing any wall (even a thin wall between two open voxels).
+        let mut smooth = field.clone();
+        for &(c, p) in &open_cells {
+            let mut sum = field[c] * 2.0;
+            let mut weight = 2.0f32;
+            for d in SIX {
+                if let Some(n) = step(c, d)
+                    && cloud.solid[n] == 0
+                    && evaluated[n]
+                {
+                    let across_wall = if (field[c] - field[n]).abs() > 0.5 {
+                        collider.is_some_and(|col| {
+                            let step_dir = DVec3::new(f64::from(d.0), f64::from(d.1), f64::from(d.2));
+                            col.blocked(p, step_dir, VOXEL)
+                        })
+                    } else {
+                        false
+                    };
+                    if !across_wall {
+                        sum += field[n];
+                        weight += 1.0;
+                    }
+                }
+            }
+            smooth[c] = sum / weight;
+        }
+
+        // 3. Carry exposure into solid voxels (floors/ledges) ONLY if no adjacent open voxel is occluded,
+        // so thin walls between an exposed side and a blocked side stay strictly 0 (no leak across walls).
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let c = cell(x, y, z);
+                    if cloud.solid[c] == 0 {
+                        continue;
+                    }
+                    let mut max_open = 0.0f32;
+                    let mut any_blocked = false;
+                    for d in SIX {
+                        if let Some(n) = step(c, d)
+                            && cloud.solid[n] == 0
+                            && evaluated[n]
+                        {
+                            if field[n] < 0.5 {
+                                any_blocked = true;
+                            } else {
+                                max_open = max_open.max(smooth[n]);
+                            }
+                        }
+                    }
+                    if !any_blocked {
+                        smooth[c] = max_open;
+                    }
+                }
+            }
+        }
+
+        for c in 0..CELLS {
+            out[c * 4 + slot] = round(f64::from(smooth[c]).clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,5 +880,33 @@ mod tests {
         assert!(light.sky[under] < light.sky[open]);
         // far from the cloud nothing is cast
         assert_eq!((light.sun[cell(0, 0, 0)], light.sky[cell(0, 0, 0)]), (1.0, 1.0));
+    }
+
+    #[test]
+    fn blast_mask_clears_open_voxels_and_is_blocked_by_a_solid_wall() {
+        let cloud = smoke_cloud(&log(), DVec3::ZERO).unwrap();
+        // a vertical wall at x = 0 splitting the cloud into x < 0 (HE side) and x > 0 (blocked side)
+        let wall = Collider::new(vec![
+            [[0.0, -400.0, -400.0], [0.0, 400.0, -400.0], [0.0, 400.0, 400.0]],
+            [[0.0, -400.0, -400.0], [0.0, 400.0, 400.0], [0.0, -400.0, 400.0]],
+        ]);
+        let he_west = BlastSource { pos: DVec3::new(-40.0, 10.0, 10.0), normal: None, radius: BLAST_RADIUS };
+        let he_east = BlastSource { pos: DVec3::new(40.0, 10.0, 10.0), normal: None, radius: BLAST_RADIUS };
+        assert!(blast_hits_cloud(&cloud, he_west.pos, BLAST_INFLUENCE));
+        assert!(!blast_hits_cloud(&cloud, DVec3::new(2000.0, 0.0, 0.0), BLAST_INFLUENCE));
+
+        let mask = blast_mask(&cloud, &[he_west, he_east], Some(&wall));
+        // voxel 15 is at x = -10 (immediately west of wall), voxel 16 is at x = +10 (immediately east of wall)
+        let west_adj = cell(15, 16, 16);
+        let east_adj = cell(16, 16, 16);
+        let west = cell(14, 16, 16);
+        let east = cell(17, 16, 16);
+        assert!(cloud.voxel_center(15, 16, 16).x < 0.0 && cloud.voxel_center(16, 16, 16).x > 0.0);
+        // slot 0 (west HE): west exposed, east blocked even directly adjacent to the thin wall
+        assert!(mask[west * 4] > 200 && mask[west_adj * 4] > 200, "west side should be exposed: {}, {}", mask[west * 4], mask[west_adj * 4]);
+        assert_eq!((mask[east_adj * 4], mask[east * 4]), (0, 0), "east side behind wall must stay blocked");
+        // slot 1 (east HE): east exposed, west blocked even directly adjacent to the thin wall
+        assert_eq!((mask[west_adj * 4 + 1], mask[west * 4 + 1]), (0, 0), "west side behind wall must stay blocked");
+        assert!(mask[east * 4 + 1] > 200 && mask[east_adj * 4 + 1] > 200, "east side should be exposed: {}, {}", mask[east * 4 + 1], mask[east_adj * 4 + 1]);
     }
 }
