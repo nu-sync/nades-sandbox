@@ -1,12 +1,12 @@
 # Realism Gap Analysis & Ecosystem Survey
 
-This document records the exact code, shader, lighting, and asset-pipeline differences between `nades-sandbox` and Counter-Strike 2 (Source 2), along with how other open-source projects on GitHub solve these problems.
+This document records the original **v1 (Pack v4)** code, shader, lighting, and asset-pipeline audit against Counter-Strike 2 (Source 2), along with how other open-source projects on GitHub solve these problems. Most map/indoor gaps identified here are now shipped in production `nades-sandbox` on Pack v5—see [architecture.md](architecture.md), [projects.md](projects.md), and [index.html](index.html).
 
 ---
 
 ## 1. Material Shader Audit Across All 7 Pool Maps
 
-In [`crates/packer/src/materials.rs`](../../crates/packer/src/materials.rs), `describe()` explicitly handles only five shader families (`csgo_environment.vfx`, `csgo_environment_blend.vfx`, 2-layer `csgo_lightmappedgeneric.vfx`, `csgo_effects.vfx`, `csgo_unlitgeneric.vfx`, and `csgo_black_unlit.vfx`). Every other shader falls through to `Shading::Generic`, which in [`crates/render/src/map.wgsl`](../../crates/render/src/map.wgsl) (`fn generic`) evaluates only base color, normal/roughness from `g_tNormal`, and `g_tAmbientOcclusion`, while **hardcoding `s.metalness = 0.0`**.
+In [`crates/packer/src/materials.rs`](../../crates/packer/src/materials.rs), the v1 `describe()` explicitly handled only five shader families (`csgo_environment.vfx`, `csgo_environment_blend.vfx`, 2-layer `csgo_lightmappedgeneric.vfx`, `csgo_effects.vfx`, `csgo_unlitgeneric.vfx`, and `csgo_black_unlit.vfx`). Every other shader fell through to `Shading::Generic`, which in the retired v1 `map.wgsl` (now replaced by [`crates/render/src/shaders/map.wgsl`](../../crates/render/src/shaders/map.wgsl)) evaluated only base color, normal/roughness from `g_tNormal`, and `g_tAmbientOcclusion`, while **hardcoding `s.metalness = 0.0`**.
 
 Scanning all 7 local map packs (`de_ancient`, `de_anubis`, `de_cache`, `de_dust2`, `de_inferno`, `de_mirage`, `de_nuke`) yields **4,727 materials**:
 

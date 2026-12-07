@@ -6,11 +6,23 @@
 
 ---
 
-## High-Level Findings
+## Status: Phases 1, 2 (Pack v5), and 3 (Production Cutover) Shipped & Verified
 
-`nades-sandbox` already reproduces much of Source 2's static lighting foundation—BC6H irradiance and directional lightmaps, baked sun shadows, 3D light probe atlases, 3-layer `csgo_environment_blend`, CS2's tone curve, 3D LUT, bloom, gradient/cubemap fog, and volumetric smoke raymarching.
+All three phases of the realism roadmap are now **shipped in production `nades-sandbox` and `nades-mcp`** (see [S74–S75](../decisions.md) and [architecture.md](architecture.md)):
 
-An empirical audit of the renderer, all **7 packed pool maps (4,727 materials)**, live diagnostic renders, and open-source Source 2 renderers on GitHub traced the remaining look-and-feel gap to **five primary map/indoor causes**:
+- **Phase 1 — Clean-Room Forward+ Frame Graph (`S74`):** 6-pass Forward+ pipeline (Sky + 3D Skybox → Depth + Octahedral View-Normal Prepass with sharpened 4× MSAA Alpha-to-Coverage → Compute MSAA/1× Resolve + Intel **XeGTAO** + 5×5 cross-bilateral denoiser → Equal-Z Forward PBR → Opaque-copy Refractive Water / Fresnel Glass / Effects → CS2 Exposure + Bloom + LUT Post) and 4-tier quality presets (`Low`, `Medium`, `High`, `Ultra`).
+- **Phase 2 — Pack Format v5 across all 7 Pool Maps (`S75`):** `csgo_complex.vfx` & `csgo_vertexlitgeneric.vfx` PBR metalness, `F_SELF_ILLUM` HDR emissive lamps, `F_TINT_MASK`, detail textures, 3-layer tangent-space `csgo_simple_3layer_parallax.vfx` windows, explicit `F_WETNESS` puddles, real `csgo_effects.vfx` `g_tMask1..3` masks, per-map `EnvMapArray` parallax-corrected indoor cubemaps with SH normalization, indoor direct lights (`light_omni2`/`light_barn`/`light_rect`) with 4-channel baked shadows, and 2048 px material mip-0 textures (sliced on upload so `Low` caps at 512 px, `Medium`/`High` at 1024 px, and `Ultra` at 2048 px).
+- **Phase 3 — Production Cutover (`S75`, −1,485 net LOC):** Modular WGSL shaders (`crates/render/src/shaders/`), `Quality`/`QualityConfig` (`crates/render/src/quality.rs`), and mip-offset texture upload (`crates/render/src/upload.rs`) are now the single source of truth in `crates/render/`. Legacy `crates/render/src/map.wgsl` is retired, `crates/twin` delegates directly to `nades_render`, and `nades-sandbox` / `nades-mcp` default to **`--quality high`** (configurable via `--quality low|medium|high|ultra`, `NADES_SANDBOX_QUALITY`, the `--ui` selector, and the optional MCP `quality` parameter) with full simulator parity across dynamic throw `PointLight`s, arcs, flying grenades, fire flipbooks, volumetric smoke, player POV viewmodels, HUD/crosshair, NV12 GPU video encoding, and 7-map GPU residency within the 8 GiB budget.
+
+Open **[index.html](index.html)** in any browser for the interactive Phase 2 Pack v5 comparison sheet across all 8 benchmark cameras (4-up sheet, all 6 tiers `v1`/`Low`/`Medium`/`High`/`Ultra`/`XeGTAO`, draggable A/B wipe slider, 2× detail crops, Spacebar blink lightbox, and inline SVG frame-time/VRAM charts).
+
+---
+
+## Original Baseline Audit (Historical v1 Findings — Resolved by Pack v5 + Forward+)
+
+Before the Pack v5 & Forward+ cutover, `nades-sandbox` (v1) reproduced Source 2's static lighting foundation—BC6H irradiance and directional lightmaps, baked sun shadows, 3D light probe atlases, 3-layer `csgo_environment_blend`, CS2's tone curve, 3D LUT, bloom, gradient/cubemap fog, and volumetric smoke raymarching.
+
+An empirical audit of the v1 renderer, all **7 packed pool maps (4,727 materials)**, live diagnostic renders, and open-source Source 2 renderers on GitHub traced the look-and-feel gap to **five primary map/indoor causes** (items 1–3 and the core of 4–5 are now shipped in `nades-sandbox` on Pack v5):
 
 1. **48.4% of map materials (2,287 / 4,727) fall back to `Shading::Generic` with `metalness = 0.0` hardcoded.**
    - `csgo_complex.vfx` (**80.4% of Nuke**, 15.4% overall) and `csgo_vertexlitgeneric.vfx` (**75.8% of Dust2**, **59.0% of Anubis**, **49.4% of Mirage**, 24.4% overall) lose metalness, emissive/self-illumination (leaving indoor lamps dead), roughness scaling, tint masks, and detail maps.
@@ -32,7 +44,9 @@ An empirical audit of the renderer, all **7 packed pool maps (4,727 materials)**
 
 ---
 
-## Diagnostic Renders (Current Baseline)
+## Diagnostic Renders (Historical v1 Baseline vs. Shipped Pack v5)
+
+The renders below captured the original **v1 baseline** defects prior to Pack v5 & Forward+; open **[index.html](index.html)** to compare every camera side-by-side against the shipped `Low` / `Medium` / `High` / `Ultra` renders:
 
 | Map & Area | What the Render Shows | Root Cause |
 |---|---|---|
@@ -53,12 +67,13 @@ An empirical audit of the renderer, all **7 packed pool maps (4,727 materials)**
 
 ---
 
-## Phase 1 Digital Twin (`crates/twin`) — Live & Measured
+## Interactive Comparison & Verified Results
 
-Phase 1 of the side-by-side clean-room renderer (**[`crates/twin`](../../crates/twin)**, CLI binary `nades-twin`, benchmarked by [`bench/twin.py`](../../bench/twin.py)) is implemented on top of existing Pack v4 files without touching `nades-sandbox` (v1). Open **[index.html](index.html)** in any browser for the interactive contact-sheet comparison (4-up sheet, all 6 tiers, draggable A/B wipe slider, 2× detail crops, full-res Spacebar blink lightbox, and inline SVG frame-time/VRAM charts):
+Open **[index.html](index.html)** for the full interactive contact-sheet comparison across Inferno, Nuke (A & B sites), Cache (parallax windows & rainy courtyard), Ancient, Mirage, and Anubis. Key verified Phase 2 & Phase 3 highlights (full tables in [architecture.md](architecture.md#phase-2-measured-results-pack-v5-across-all-7-maps) and [S75](../decisions.md)):
 
-- **6-pass frame graph:** Sky + 3D Skybox → Depth + Octahedral View-Normal Prepass (with sharpened Alpha-to-Coverage on `Stage::Mask`) → Compute MSAA Resolve + **XeGTAO** + 5×5 cross-bilateral edge-aware denoiser → Equal-Z Forward PBR with 4× MSAA hardware resolve → Opaque-copy Refractive Water / Fresnel Glass / Depth-feathered Effects → CS2 Exposure + Bloom + LUT Post.
-- **Zero-asset-rebuild quality tiers (`--quality low|medium|high|ultra`):** `Low` saves **13–29% VRAM** via mip-offset texture slicing and eliminates the white-milk water bug; `High` and `Ultra` deliver razor-sharp 4× MSAA wire/foliage antialiasing, full-res XeGTAO contact shadows, Beer-Lambert refractive water, vertex-painted wetness/puddles, and backlit foliage translucency while staying at **2.97–4.37 ms @ 1280×720** and **10.58–12.69 ms @ 2880×1800** (`Ultra`, alternated `n = 5`). See [architecture.md](architecture.md#phase-1-measured-results-cratestwin-on-pack-v4) for full tables and 2× detail crops.
+- **Frame time (`bench/twin.py`, alternated `n = 5`):** **1.93–3.21 ms** at `1280×720` across all presets (`Low` through `Ultra`), and **3.80–12.22 ms** at full `2880×1800` Retina (all presets < 16.7 ms 60 fps).
+- **Single-pack 3-tier VRAM:** `Low` (512 px) cuts VRAM **23–59%** below `Ultra` (2048 px), while default `High` (1024 px) keeps all **7 Pack v5 maps resident simultaneously** in **6,985 MB** GPU ledger / **7,619 MB** physical footprint (within the 8 GiB SPEC §9 budget).
+- **Production simulator & MCP:** Full parity verified on smoke depth clipping (`High` 4× & `Low` 1×), molotov/incendiary flames + dynamic point lights, flash/HE bursts + arcs, v2 player POV viewmodels inside smoke, byte-exact `nv12_vs_ffmpeg`, and MCP `view_render` / `lineup_render` quality presets.
 
 ![Phase 1 side-by-side contact sheet](images/twin-phase1-sheet.jpg)
 
@@ -68,6 +83,7 @@ Phase 1 of the side-by-side clean-room renderer (**[`crates/twin`](../../crates/
 
 | Document | Contents |
 |---|---|
-| **[architecture.md](architecture.md)** | Locked-in architectural decisions for the **Scoped Clean-Room Digital Twin (`crates/twin`)**, Depth-Normal Prepass → XeGTAO → Forward MSAA+A2C frame graph, two-stage Pack v5 / direct VPK plan, and cutover criteria. |
-| **[gap-analysis.md](gap-analysis.md)** | Full 7-map shader distribution audit (4,727 materials), exact file/line references in `crates/packer` and `crates/render`, current-vs-target pipeline architecture diagram, and GitHub ecosystem survey. |
-| **[projects.md](projects.md)** | Prioritized project backlog (**P1–P9** for map/indoor parity, **Pack v5** milestone plan, **deferred P10** for viewmodels) and the **`Low` / `Medium` / `High` / `Ultra` quality preset & benchmarking matrix**. |
+| **[index.html](index.html)** | Interactive Pack v5 visual & performance contact sheet (8 scenes × 6 views, draggable A/B wipe slider, 2× crops, inline SVG charts). |
+| **[architecture.md](architecture.md)** | Forward+ frame graph, modular WGSL shaders, 4-tier quality presets, Pack v5 schema, cutover gate verification, and Phase 1 / Phase 2 / Phase 3 measured benchmark tables. |
+| **[gap-analysis.md](gap-analysis.md)** | Original 7-map v1 shader distribution audit (4,727 materials), pipeline architecture comparison, and GitHub ecosystem survey. |
+| **[projects.md](projects.md)** | Project tracker (**P1–P7** core parity shipped, remaining follow-ups **P7b–P9**, deferred **P10** viewmodels) and the shipped **`Low` / `Medium` / `High` / `Ultra`** quality preset matrix. |

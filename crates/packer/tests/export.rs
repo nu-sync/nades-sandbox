@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use nades_pack::Pack;
-use nades_pack::scene::{AlphaMode, Scene, Semantic, TextureFormat, TextureSource};
+use nades_pack::scene::{AlphaMode, Scene, Semantic, TextureFormat, TextureSource, TextureStorage};
 use nades_packer::{Inputs, gltf, textures};
 use rayon::prelude::*;
 
@@ -239,6 +239,14 @@ fn lightmap_coordinates_agree_across_uv_seams() {
 fn base_colour_blocks_match_the_exports_images() {
     let (pack, scene) = open();
     let i = inputs();
+    let shared = scene.has_shared_textures().then(|| {
+        let packs_dir = i.out.parent().expect("pack parent dir");
+        let shared_path = nades_config::shared_textures_pack(packs_dir);
+        let shared_pack = Pack::open(&shared_path).unwrap_or_else(|e| panic!("{}: {e}", shared_path.display()));
+        let table = shared_pack.shared_textures().unwrap();
+        let index = table.index();
+        (shared_pack, table, index)
+    });
     let glb = std::fs::read(i.glb()).unwrap();
     let parts = gltf::split(&glb).unwrap();
     let doc = gltf::parse(parts.json).unwrap();
@@ -270,8 +278,19 @@ fn base_colour_blocks_match_the_exports_images() {
             let webp = &buffers[view.buffer][view.byte_offset..view.byte_offset + view.byte_length];
             let (ww, wh, export) = textures::decode_webp(webp).unwrap();
             let level = t.mips.iter().position(|m| (m.width, m.height) == (ww, wh)).unwrap_or_else(|| panic!("{}: no mip matches export {ww}x{wh} (pack is {}x{})", t.name, t.width, t.height));
-            let (w, h, bpr) = (ww as usize, wh as usize, t.mips[level].bytes_per_row as usize);
-            let bytes = scene.mip_bytes(pack.textures(), k as u32, level);
+            let (w, h) = (ww as usize, wh as usize);
+            let (bpr, bytes): (usize, &[u8]) = match t.storage {
+                TextureStorage::Local { .. } => (t.mips[level].bytes_per_row as usize, scene.mip_bytes(pack.textures(), k as u32, level)),
+                TextureStorage::Shared { key } => {
+                    let (shared_pack, table, index) = shared.as_ref().expect("shared/textures.pack opened");
+                    let entry = &table.entries[index[&key]];
+                    let chunk_idx = entry.texture.local_chunk().expect("shared entry uses local chunk");
+                    let chunk = table.chunks[chunk_idx as usize].offset;
+                    let mip = &entry.texture.mips[level];
+                    let start = (chunk + mip.offset) as usize;
+                    (mip.bytes_per_row as usize, &shared_pack.textures()[start..start + mip.len() as usize])
+                }
+            };
             let mut game = vec![0u8; w * h * 4];
             let size = t.format.block_bytes() as usize;
             for by in 0..h / 4 {

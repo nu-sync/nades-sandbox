@@ -2447,3 +2447,88 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
 - **Next:** Phase 2 introduces Pack v5 (raw `.vmat_c` metalness/emissive/parallax/wetness flags, `EnvMapArray` indoor
   parallax cubemaps, non-sun indoor lights, 2048 px material mips for `Ultra`, and real `csgo_effects.vfx` masks) in
   `crates/twin` while leaving v1 untouched until cutover criteria in `docs/realism/architecture.md` are satisfied.
+
+## S75 · Pack Format v5 & Production Forward+ Renderer Cutover
+
+- **Decision:** bump `nades_pack::VERSION` from 4 to 5 (Phase 2) and cut over the verified 6-pass Forward+ renderer,
+  modular WGSL shader stack, mip-offset texture upload, and 4-tier quality presets (`low`, `medium`, `high`, `ultra`,
+  default `high`) into production `crates/render/`, `crates/sandbox/`, `crates/control/`, and `crates/mcp/` (Phase 3),
+  retiring legacy `crates/render/src/map.wgsl` and delegating `crates/twin` directly to `nades_render` (**−1,485 net
+  LOC**, single source of truth, zero duplicate shaders). Full visual contact sheets and architecture notes live in
+  [docs/realism/README.md](realism/README.md), [docs/realism/architecture.md](realism/architecture.md), and
+  [docs/realism/index.html](realism/index.html).
+- **Phase 2 — Pack Format v5 (`crates/pack`, `crates/packer`, `crates/source2`):**
+  - Expanded material metadata directly from `.vmat_c`: `Shading::Complex` (`csgo_complex.vfx`,
+    `csgo_vertexlitgeneric.vfx`: metalness from `BaseColorAlpha` / `TextureGreen` / constant, `F_SELF_ILLUM` emissive
+    masks/tint/scale, `F_TINT_MASK`, detail albedo/normal), `Shading::Parallax` (`csgo_simple_3layer_parallax.vfx`
+    3-layer interior ray-offset + outer glass cubemap), explicit `F_WETNESS` gating on `csgo_environment_blend.vfx`,
+    and real `g_tMask1..3` texture slots on `csgo_effects.vfx`.
+  - Added per-map `EnvMapArray` BC6H indoor parallax-corrected cubemaps with SH normalization, indoor direct lights
+    (`light_omni2`, `light_barn`, `light_rect`) with 4-channel baked shadow masks, and 2048 px material mip-0 storage
+    (sliced down on GPU upload for `Low` ≤ 512 px and `Medium`/`High` ≤ 1024 px, keeping Pack v4-class resident VRAM
+    while unlocking full 2048 px detail on `Ultra`).
+  - Shared packs rebuilt to Pack v5 (with graceful stale-version rebuild in `shared_textures.rs`):
+    - `shared/textures.pack`: **235.4 MiB** (285 textures, 8 chunks; saved **390.1 MB** across 7 maps)
+    - `shared/effects.pack`: **34.7 MiB** (`the_effects_pack_reads_as_it_did_byte_by_byte` ok)
+    - `shared/viewmodel.pack`: **259.5 MiB** (64 items, 10 gloves)
+  - 7-map Pack v5 pool stats (`nades-pack --shared-textures`, `just doctor` clean, 0 missing textures):
+
+    | Map | Size (MiB) | Complex (illum) | Parallax (cube) | Wet | FxMasks | EnvMaps (SH) | Lights (o/b/r, shd) | 2048 px | Shared | Missing |
+    |---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+    | `de_nuke` | 752.6 | 496 (23) | 0 (0) | 0 | 11 | 93 (93) | 15 (0/15/0, 14) | 67 | 52/701 | 0 |
+    | `de_cache` | 1,733.4 | 187 (15) | 47 (17) | 76 | 2 | 65 (65) | 0 (0/0/0, 0) | 236 | 52/583 | 0 |
+    | `de_inferno` | 1,855.7 | 104 (29) | 9 (0) | 0 | 6 | 116 (116) | 6 (1/5/0, 6) | 165 | 56/823 | 0 |
+    | `de_ancient` | 1,511.8 | 13 (6) | 0 (0) | 259 | 2 | 82 (82) | 6 (0/6/0, 6) | 138 | 10/297 | 0 |
+    | `de_anubis` | 624.9 | 269 (5) | 0 (0) | 0 | 80 | 59 (59) | 1 (0/1/0, 1) | 59 | 213/491 | 0 |
+    | `de_mirage` | 387.9 | 215 (4) | 0 (0) | 0 | 8 | 58 (58) | 0 (0/0/0, 0) | 17 | 31/477 | 0 |
+    | `de_dust2` | 751.2 | 597 (1) | 0 (0) | 0 | 59 | 43 (43) | 2 (0/2/0, 2) | 130 | 198/501 | 0 |
+
+- **Phase 2 Measured (`uv run bench/twin.py --runs 5 --frames 90 --sizes 1280x720,2880x1800`, `.runs/twin-20261206-223801/`, `vm.loadavg` 10.88–12.69):**
+  - **Offscreen frame time (`1280×720`, `median_ms`, v1 / Low / Medium / High / Ultra):**
+    - `inferno_water`: 3.661 / **1.970** / 2.890 / 2.810 / **3.140** ms
+    - `nuke_indoor`: 1.528 / 2.390 / 2.880 / 3.070 / **3.210** ms
+    - `cache_windows`: 2.541 / **1.930** / **2.270** / 2.760 / **2.840** ms
+    - `cache_courtyard`: 2.710 / **2.080** / **2.500** / 2.970 / **3.110** ms
+  - **Offscreen frame time (`2880×1800` Retina, `median_ms`, v1 / Low / Medium / High / Ultra — all < 16.7 ms 60 fps):**
+    - `inferno_water`: 5.453 / **3.800** / 6.070 / 9.970 / **11.360** ms
+    - `nuke_indoor`: 1.985 / 3.130 / 5.660 / 9.710 / **10.740** ms
+    - `cache_windows`: 4.046 / **3.550** / 5.260 / 11.040 / **12.220** ms
+    - `cache_courtyard`: 4.195 / **4.110** / 5.140 / 12.140 / **10.980** ms
+  - **3-tier single-pack VRAM (`Low 512 px` / `Medium+High 1024 px` / `Ultra 2048 px` MB):**
+    `de_inferno` 945.1 / 1,282.5 / 1,895.7 (−50%) · `de_cache` 756.8 / 1,032.8 / 1,846.9 (−59%) · `de_ancient` 886.1 /
+    1,054.9 / 1,534.9 (−42%) · `de_dust2` 502.8 / 667.9 / 941.7 (−47%) · `de_anubis` 528.9 / 695.3 / 820.1 (−36%) ·
+    `de_nuke` 508.3 / 704.1 / 798.1 (−36%) · `de_mirage` 326.0 / 371.1 / 422.1 (−23%).
+- **Phase 3 — Production Cutover (`crates/render`, `crates/sandbox`, `crates/control`, `crates/mcp`):**
+  - **Unified shaders & upload:** promoted `quality.rs`, `upload.rs` (mip-offset slicing + Metal zero-copy `buffer_over`,
+    paced uploads, cross-map shared GPU texture cache, chunked Windows/Linux fallback), and `shaders/*.wgsl` into
+    `crates/render/`. Retired legacy `crates/render/src/map.wgsl` and duplicate `crates/twin/src/{quality,upload,renderer,shaders/*}`
+    (**−1,485 net LOC**); `nades-twin` delegates to `nades_render::map::Map` with identical CLI/JSON output.
+  - **Full simulator parity:** wired dynamic throw `PointLight` (Lambert/π) into `lighting.wgsl`; ran `ThrowLayer`
+    scene draws (arcs, bounce/landing marks, flying grenade models, flash stars, GPU-skinned POV viewmodels) in Pass 4
+    matching active MSAA (`1×`/`4×`) with depth-only re-resolve (`resolve_depth_msaa4` / `resolve_depth_1x`) whenever
+    forward depth writers run (`writes_depth()`) or on `Low`; unified Pass 5 fire flipbooks/ground patches (`throw.wgsl`)
+    and Pass 6 volumetric smoke (`smoke.wgsl`) onto single-sample `R32Float` `resolved_depth`; scoped `SharedPipelines`
+    per `QualityConfig` with `Resident::set_quality` for live preset switching; kept simulation, collider, and effects off
+    the first frame and skipped MSAA/normal/AO/refract-copy allocations on `Low`.
+  - **CLI, UI & MCP wiring:** added `--quality low|medium|high|ultra` (default `high`), `NADES_SANDBOX_QUALITY` env
+    override, persisted quality in `state.json`, and a live Quality selector in `--ui`; added `nades_control::Quality`,
+    `AppState.quality`, `RenderResponse.quality`, and optional backward-compatible `quality` on `app_start`,
+    `view_render`, `video_render`, `lineup_render`, and `VideoRequest` without altering `scene.rs` v1/v2.
+- **Phase 3 Measured & Verified (default `High`, `NADES_SANDBOX_STATE` on scratch file):**
+  - **Startup & steady offscreen (`bench/startup.py`, `.runs/startup-20261206-230939/`, `de_cache`, heavy load 21.15–24.41):**
+    `frame:presented` median **205.51 ms** (`loaded` 175.99 ms, `window` 140.42 ms, `first_gpu` 27.09 ms), `window:visible`
+    median **251.27 ms** (best 203.89 ms); under lighter load during MCP verify: `loaded` **135.1 ms**, `frame:presented`
+    **172.2 ms** (≤ 200 ms SPEC §9 target), `window:visible` **229.3 ms**. Steady offscreen `2880×1800` median
+    **10.68 ms** (p95 17.96 ms, load 16.61–19.78; 9.04 ms at load 9.8–10.6). Peak footprint **2,311.1 MB**, visible
+    footprint **2,193.8 MB** (GPU 1,849.7 MB), max RSS **249.4 MB** (matching SPEC §9 M4 baseline despite 1.7 GB Pack v5
+    on disk thanks to the `High` 1024 px mip cap).
+  - **7-map resident session at `High`:** all 7 Pack v5 maps resident simultaneously within the 8,589.9 MB SPEC §9
+    budget — GPU ledger **6,985 MB**, physical footprint **7,619 MB**, peak **8,172 MB** (colliders 0.8–10.5 ms each).
+  - **MCP & visual checks:** `nades-mcp --example verify` **23/23 checks passed** (stopping at macOS display-occluded
+    `frame_capture`), plus headless stdio JSON-RPC `view_render` (`quality: "low"` vs `"ultra"` on `de_cache`) and
+    `lineup_render` (`quality: "ultra"` MP4 7.95 MB + 5 stills on `de_mirage`). Visual pixel audit confirmed smoke depth
+    clipping (`High` 4× & `Low` 1×), molotov/incendiary flames + dynamic fire light, HE/flash bursts + arcs, and v2
+    player POV viewmodels remaining un-fogged inside thick smoke; `nv12_vs_ffmpeg` 0 byte diffs across 24 cases;
+    `cargo test --release --workspace`, ignored GPU/pack/packer tests, `clippy -D warnings`, `just check-windows`, and
+    `just format-check` all passed.
+
