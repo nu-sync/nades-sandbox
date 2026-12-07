@@ -419,3 +419,103 @@ fn pack_v5_features_are_populated_on_nuke_and_cache() {
         }
     }
 }
+
+#[test]
+#[ignore = "inspects all 7 Pack v5 pool maps and shared packs in ~/.cache/nades/packs"]
+fn pack_v5_pool_and_shared_packs_are_valid() {
+    use nades_pack::scene::{LightKind, Metalness, Shading};
+    let maps = ["de_nuke", "de_cache", "de_inferno", "de_ancient", "de_anubis", "de_mirage", "de_dust2"];
+    let packs_dir = Inputs::for_map("de_cache").unwrap().out.parent().unwrap().to_path_buf();
+
+    let st_path = nades_config::shared_textures_pack(&packs_dir);
+    let st_pack = Pack::open(&st_path).unwrap_or_else(|e| panic!("{}: {e}", st_path.display()));
+    let st = st_pack.shared_textures().unwrap();
+    let st_idx = st.index();
+    let st_mb = std::fs::metadata(&st_path).unwrap().len() as f64 / (1024.0 * 1024.0);
+
+    let ef_path = packs_dir.join("shared/effects.pack");
+    let ef_pack = Pack::open(&ef_path).unwrap_or_else(|e| panic!("{}: {e}", ef_path.display()));
+    let _ef = ef_pack.effects().unwrap();
+    let ef_mb = std::fs::metadata(&ef_path).unwrap().len() as f64 / (1024.0 * 1024.0);
+
+    let vm_path = packs_dir.join("shared/viewmodel.pack");
+    let vm_pack = Pack::open(&vm_path).unwrap_or_else(|e| panic!("{}: {e}", vm_path.display()));
+    let vm = vm_pack.view_models().unwrap();
+    let vm_mb = std::fs::metadata(&vm_path).unwrap().len() as f64 / (1024.0 * 1024.0);
+    println!("shared/textures.pack: {st_mb:.1} MB ({} entries, {} chunks)", st.entries.len(), st.chunks.len());
+    println!("shared/effects.pack: {ef_mb:.1} MB");
+    println!("shared/viewmodel.pack: {vm_mb:.1} MB ({} items, {} gloves)", vm.items.len(), vm.gloves.len());
+
+    for map in maps {
+        let path = Inputs::for_map(map).unwrap().out;
+        let size_mb = std::fs::metadata(&path).unwrap().len() as f64 / (1024.0 * 1024.0);
+        let pack = Pack::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let scene = pack.scene().unwrap();
+        let (mut complex, mut metal_alpha, mut metal_tex, mut metal_const_nz, mut self_illum, mut self_illum_mono, mut tint_mask, mut detail) = (0, 0, 0, 0, 0, 0, 0, 0);
+        let (mut parallax, mut parallax_cube, mut env_wet, mut effects_real_masks) = (0, 0, 0, 0);
+        for m in &scene.materials {
+            match &m.shading {
+                Shading::Complex(c) => {
+                    complex += 1;
+                    match c.metalness {
+                        Metalness::BaseColorAlpha => metal_alpha += 1,
+                        Metalness::TextureGreen(_) => metal_tex += 1,
+                        Metalness::Constant(v) if v > 0.0 => metal_const_nz += 1,
+                        Metalness::Constant(_) => {}
+                    }
+                    if let Some(si) = c.self_illum {
+                        self_illum += 1;
+                        if si.mono {
+                            self_illum_mono += 1;
+                        }
+                    }
+                    if c.tint_mask.is_some() {
+                        tint_mask += 1;
+                    }
+                    if c.detail.is_some() {
+                        detail += 1;
+                    }
+                }
+                Shading::Parallax(p) => {
+                    parallax += 1;
+                    if p.layer2_cubemap.is_some() {
+                        parallax_cube += 1;
+                    }
+                }
+                Shading::Environment(e) if e.wetness => env_wet += 1,
+                Shading::Effects(e) => {
+                    effects_real_masks += e.mask_textures.iter().flatten().count();
+                }
+                _ => {}
+            }
+        }
+        let mut shared_count = 0usize;
+        for t in &scene.textures {
+            if let Some(k) = t.shared_key() {
+                assert!(st_idx.contains_key(&k), "{map}: shared texture {} missing from shared/textures.pack", t.name);
+                shared_count += 1;
+            }
+        }
+        let tex_2k = scene
+            .textures
+            .iter()
+            .filter(|t| matches!(t.semantic, Semantic::Color | Semantic::NormalHemiOct | Semantic::Data) && t.width.max(t.height) > 1024)
+            .count();
+        let env_vols = scene.env_maps.as_ref().map_or(0, |e| e.volumes.len());
+        let env_sh = scene.env_maps.as_ref().map_or(0, |e| e.volumes.iter().filter(|v| v.normalization_sh.is_some()).count());
+        let omni = scene.lights.iter().filter(|l| matches!(l.kind, LightKind::Omni { .. })).count();
+        let barn = scene.lights.iter().filter(|l| matches!(l.kind, LightKind::Barn { .. })).count();
+        let rect = scene.lights.iter().filter(|l| matches!(l.kind, LightKind::Rect { .. })).count();
+        let shadowed = scene.lights.iter().filter(|l| l.shadow_channel.is_some()).count();
+        println!(
+            "{map}: {size_mb:.1} MB | complex={complex} (m_a={metal_alpha}, m_t={metal_tex}, m_c={metal_const_nz}, illum={self_illum} [bc4={self_illum_mono}], tint={tint_mask}, det={detail}) | \
+             parallax={parallax} (cube={parallax_cube}) | wet={env_wet} | fx_masks={effects_real_masks} | env={env_vols} (sh={env_sh}) | \
+             lights={} (o={omni}, b={barn}, r={rect}, shd={shadowed}) | 2048px={tex_2k} | shared_tex={shared_count}/{} | missing={}",
+            scene.lights.len(),
+            scene.textures.len(),
+            scene.stats.material_textures_missing,
+        );
+        assert_eq!(scene.stats.material_textures_missing, 0, "{map} had missing material textures");
+        assert!(env_vols > 0 && env_vols == env_sh, "{map} expected env maps with SH");
+    }
+}

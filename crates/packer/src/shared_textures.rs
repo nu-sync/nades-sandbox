@@ -1,4 +1,4 @@
-//! Cross-map texture deduplication: scans all v4 `<packs>/*.pack` files, moves textures shared by
+//! Cross-map texture deduplication: scans all `<packs>/*.pack` files, moves textures shared by
 //! two or more maps into `<packs>/shared/textures.pack`, and rewrites each affected map pack to
 //! reference them via `TextureStorage::Shared { key }`.
 
@@ -36,10 +36,16 @@ pub fn build(packs_dir: &Path, game_build: &str) -> Result<SharedReport> {
 
     let shared_path = nades_config::shared_textures_pack(packs_dir);
     let existing_shared: Option<(Pack, SharedTextures, HashMap<[u64; 2], usize>)> = if shared_path.is_file() {
-        let pack = Pack::open(&shared_path).with_context(|| format!("opening {}", shared_path.display()))?;
-        let st = pack.shared_textures().with_context(|| format!("reading {}", shared_path.display()))?;
-        let idx = st.index();
-        Some((pack, st, idx))
+        match Pack::open(&shared_path) {
+            Ok(pack) => {
+                let st = pack.shared_textures().with_context(|| format!("reading {}", shared_path.display()))?;
+                let idx = st.index();
+                Some((pack, st, idx))
+            }
+            // A stale older-format shared/textures.pack is ignored so a full repack can rebuild it from scratch.
+            Err(nades_pack::PackError::Version { .. }) => None,
+            Err(e) => return Err(e).with_context(|| format!("opening {}", shared_path.display())),
+        }
     } else {
         None
     };
