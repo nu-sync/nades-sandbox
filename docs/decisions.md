@@ -2239,8 +2239,33 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
   the floor on both open sides), and the fall at Nuke's hut, Inferno and Dust II's B boxes.
 - **Checks:** `fire.rs`'s tests (a ledge the fire sees over, a floor too wide to see past, a 240-unit drop, stairs);
   `tests/fixture.rs` unchanged and passing.
+## S71 · A demo's throw says the speed it left at, so a W jump-throw is one in its scene
 
-## S71 · Architecture and computation-cost refactor (GPU pipeline, BVH v2, video/MCP, Linux/Vulkan)
+- **Asked:** torzsi's molotov on Mirage (throw 116 of a local demo) is a W jump-throw: forward and jump pressed
+  together, which adds the air's forward speed (30 units a second, `sv_air_max_wishspeed`, S35) to the grenade.
+  `nades-demo` wrote it as a plain `jumpthrow`, and the W key never lit in the player's view.
+- **The scene already says it:** a throw's `speed` (S35) with `movement: jumpthrow`. No new movement and no new scene
+  version. What was missing is that `nades-demo` never wrote `speed`.
+- **Now:** `nades-demo` writes the player's speed along the view at the release as `speed` when it is more than 5
+  from the movement's own (0 standing or jump-throwing, 127.4 walking, 245 running), and puts "W jump-throw" in the
+  label of a jump-throw that left at 15–40. In the air a direction key lights from 15 units a second, not 40.
+- **The demo has no key presses** (the pawn's button fields do not resolve in these demos), so the keys stay read
+  from the velocity.
+- **Measured** (three local demos; each jump-throw simulated without its recorded flight, with and without the
+  written speed; the miss is the distance on the map from where the recording goes off):
+
+  | demo | jump-throws | with a speed (labelled W) | their median miss, with / without | plain ones' median miss |
+  | --- | --- | --- | --- | --- |
+  | Mirage | 37 | 26 (19) | 7.6 / 173.4 | 10.2 |
+  | Dust II | 83 | 18 (10) | 0.6 / 94.8 | 0.9 |
+  | Ancient | 113 | 54 (32) | 37.4 / 345.1 | 1.9 |
+
+  torzsi's molotov goes off 1.6 from the recording with the speed, 80 short and with no fire without it. The ones
+  with a speed that are not labelled left at 118–144: a step, then the jump.
+- **Seen:** the frame 0.05 s before that release from the eye, W and JUMP lit.
+- **Checks:** `said_speed`'s test in `crates/demo`; the workspace's tests, clippy, `just check-windows`.
+
+## S72 · Architecture and computation-cost refactor (GPU pipeline, BVH v2, video/MCP, Linux/Vulkan)
 
 - **Why:** an end-to-end architecture and cost audit found the main running costs in six places: (1) 1080p60 video
   encoding and NV12 readback (`libx264` CPU saturation, padded readback row-stride copies, redundant render passes, and
@@ -2311,4 +2336,3 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
 - **Checks:** `cargo clippy --release --workspace --all-targets -- -D warnings`, `just check-windows`, `just format-check`,
   `nv12_vs_ffmpeg`, workspace unit/integration tests + ignored local pack/BVH/GPU tests, and `nades-mcp --example verify`
   (all 60+ live-window checks) passing.
-
