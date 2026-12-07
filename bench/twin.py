@@ -34,10 +34,10 @@ RUNS = ROOT / ".runs"
 PRESETS = ("low", "medium", "high", "ultra")
 ALL_VIEWS = (
     ("v1", "nades-sandbox (v1)", "1× · baseline"),
-    ("low", "twin · Low", "1× · 512 px · fast water"),
-    ("medium", "twin · Medium", "1× · half XeGTAO · refract"),
-    ("high", "twin · High", "4× MSAA · full XeGTAO"),
-    ("ultra", "twin · Ultra", "4× MSAA · 4×4 XeGTAO · 16× AF"),
+    ("low", "twin · Low", "1× · 512 px · sky IBL · fast water"),
+    ("medium", "twin · Medium", "1× · 1024 px · half AO · cubemaps · parallax"),
+    ("high", "twin · High", "4× MSAA · 1024 px · full AO · indoor lights"),
+    ("ultra", "twin · Ultra", "4× MSAA · 2048 px · 4×4 AO · 16× AF · full PBR"),
     ("ao", "twin · XeGTAO", "Screen-space indirect AO"),
 )
 
@@ -51,7 +51,7 @@ class SceneCam:
     setang: str
     eye: float
     focus: str
-    phase2_note: str
+    pack_note: str
     # Normalized crop box (cx, cy, half_w) for 2x detail inspection
     crop: tuple[float, float, float]
 
@@ -64,8 +64,8 @@ SCENES: tuple[SceneCam, ...] = (
         setpos="500,2600,160",
         setang="10,160",
         eye=64.0,
-        focus="Beer-Lambert refractive water (replaces solid white milk even on Low), courtyard XeGTAO, masonry & cobblestones",
-        phase2_note="Pack v5 adds local courtyard cubemaps and raw .vmat_c F_ENABLE_WETNESS gating.",
+        focus="Beer-Lambert refractive water (replaces solid white milk even on Low), local courtyard cubemap reflection, XeGTAO, masonry & cobblestones",
+        pack_note="Pack v5: local EnvMapArray reflections, explicit F_ENABLE_WETNESS gating, csgo_complex metalness/emissive, and 2048 px Ultra textures.",
         crop=(0.72, 0.56, 0.22),
     ),
     SceneCam(
@@ -75,9 +75,31 @@ SCENES: tuple[SceneCam, ...] = (
         setpos="700,-950,-415",
         setang="0,180",
         eye=64.0,
-        focus="XeGTAO grounding along conduits, crane & platform edges; 4× MSAA along ceiling window mullions and corrugated steel",
-        phase2_note="Pack v5 unlocks csgo_complex.vfx metalness/emissive lamps (80.4% of Nuke), EnvMapArray indoor cubemaps, and indoor direct lights.",
+        focus="csgo_complex PBR metalness on containers & diamond-plate ramp, room-accurate EnvMapArray floor reflections (replacing blue sky bleed), real csgo_effects masks & XeGTAO",
+        pack_note="Pack v5: csgo_complex.vfx (80.4% of Nuke) metalness/emissive, 93 parallax-corrected EnvMapArray cubemaps with SH normalization, and 2048 px Ultra textures.",
         crop=(0.72, 0.42, 0.22),
+    ),
+    SceneCam(
+        name="nuke_bsite",
+        title="Nuke · B Site Reactor & Indoor Lights",
+        map_name="de_nuke",
+        setpos="640,-1280,-750",
+        setang="-5,90",
+        eye=64.0,
+        focus="4-channel baked-shadow light_barn reactor lighting & catwalk shadows, blazing F_SELF_ILLUM HDR fluorescent lamps & control panels, brushed steel reactor pipes, indoor cubemaps & cooling-pool water",
+        pack_note="Pack v5: showcases High/Ultra indoor direct lights (light_barn + baked shadow masks), BC4 self-illum lamps, EnvMapArray metal reflections, and 4× MSAA catwalk grates.",
+        crop=(0.82, 0.50, 0.22),
+    ),
+    SceneCam(
+        name="cache_windows",
+        title="Cache · Parallax Industrial Windows",
+        map_name="de_cache",
+        setpos="-540,120,1810",
+        setang="-12,158",
+        eye=64.0,
+        focus="csgo_simple_3layer_parallax.vfx 3-layer tangent-space interior windows with outer glass Fresnel reflection (replacing flat grey pillows), fluorescent fixtures, weathered steel & 4× MSAA railings",
+        pack_note="Pack v5: authentic 3-layer ray-offset interior parallax across all 47 Cache windows, paired with EnvMapArray reflections and complex metal/emissive.",
+        crop=(0.50, 0.50, 0.24),
     ),
     SceneCam(
         name="cache_courtyard",
@@ -86,8 +108,8 @@ SCENES: tuple[SceneCam, ...] = (
         setpos="-400,200,1750",
         setang="5,180",
         eye=64.0,
-        focus="Vertex-painted wet concrete puddles (in.paint.z) outside the open doors, crisp 4× MSAA handrails, and deep doorway XeGTAO",
-        phase2_note="Pack v5 replaces the 47 flat grey csgo_simple_3layer_parallax.vfx industrial windows above the doorway with 3-layer parallax interiors.",
+        focus="F_ENABLE_WETNESS vertex-painted puddles (in.paint.z) with local cubemap reflection, parallax windows above doorway, crisp 4× MSAA handrails, and deep doorway XeGTAO",
+        pack_note="Pack v5: exact F_ENABLE_WETNESS gating, 3-layer parallax windows above the bay, and 2048 px Ultra surface detail.",
         crop=(0.50, 0.65, 0.22),
     ),
     SceneCam(
@@ -97,8 +119,8 @@ SCENES: tuple[SceneCam, ...] = (
         setpos="-400,-1800,100",
         setang="10,90",
         eye=64.0,
-        focus="4× MSAA + sharpened Alpha-to-Coverage foliage canopies, backlit leaf translucency, damp mossy stone path, and stair XeGTAO",
-        phase2_note="Pack v5 adds csgo_complex.vfx metallic door hardware and 2048 px Ultra surface textures.",
+        focus="4× MSAA + sharpened Alpha-to-Coverage foliage canopies, backlit leaf translucency, damp mossy stone path, metallic door hardware & stair XeGTAO",
+        pack_note="Pack v5: csgo_complex.vfx metalness/roughness, exact F_ENABLE_WETNESS gating, and 2048 px Ultra stone/foliage detail.",
         crop=(0.45, 0.68, 0.22),
     ),
     SceneCam(
@@ -108,8 +130,8 @@ SCENES: tuple[SceneCam, ...] = (
         setpos="1296,32,-167.97",
         setang="-28.89,-166",
         eye=64.0,
-        focus="Sub-pixel chain-link wire mesh, wrought-iron balcony railing, and roof antennas smoothed by 4× MSAA + sharpened A2C",
-        phase2_note="Pack v5 upgrades csgo_vertexlitgeneric.vfx (49.4% of Mirage) metalness and tint masks.",
+        focus="Sub-pixel chain-link wire mesh, wrought-iron balcony railing, and roof antennas smoothed by 4× MSAA + sharpened A2C, plus csgo_vertexlitgeneric PBR metalness",
+        pack_note="Pack v5: csgo_vertexlitgeneric.vfx (49.4% of Mirage) PBR metalness, tint masks, detail textures, and local cubemaps.",
         crop=(0.64, 0.78, 0.22),
     ),
     SceneCam(
@@ -119,8 +141,8 @@ SCENES: tuple[SceneCam, ...] = (
         setpos="-400,-200,40",
         setang="20,180",
         eye=64.0,
-        focus="Wrought-iron gate bars antialiased via 4× MSAA, woven baskets and steps anchored by noise-free XeGTAO contact shadows",
-        phase2_note="Pack v5 upgrades csgo_vertexlitgeneric.vfx (59.0% of Anubis) and canal cubemap reflections.",
+        focus="Wrought-iron gate bars antialiased via 4× MSAA, csgo_vertexlitgeneric PBR metalness & tint masks, woven baskets and steps anchored by noise-free XeGTAO",
+        pack_note="Pack v5: csgo_vertexlitgeneric.vfx (59.0% of Anubis) metalness/roughness/tint masks, real csgo_effects masks, and canal cubemaps.",
         crop=(0.58, 0.62, 0.22),
     ),
 )
@@ -315,9 +337,10 @@ def svg_vram_chart(vram_mb: dict[str, dict[str, float]]) -> str:
         return ""
     maps = list(vram_mb.items())
     max_mb = max(v["ultra"] for _, v in maps)
-    axis_max = max(1200.0, ((int(max_mb) // 200) + 2) * 200.0)
-    left, right, top, bottom = 108, 136, 22, 28
-    width = 640
+    step = 400 if max_mb > 1600 else 200
+    axis_max = max(1200.0, ((int(max_mb) // step) + 2) * float(step))
+    left, right, top, bottom = 108, 178, 22, 28
+    width = 680
     bar_h = 12
     row_h = 34
     height = top + len(maps) * row_h + bottom
@@ -327,29 +350,34 @@ def svg_vram_chart(vram_mb: dict[str, dict[str, float]]) -> str:
         return left + (v / axis_max) * plot_w
 
     parts = [f'<svg viewBox="0 0 {width} {height}" class="chart-svg" role="img" aria-label="Static map GPU memory by preset">']
-    for tick in range(0, int(axis_max) + 1, 200):
+    for tick in range(0, int(axis_max) + 1, step):
         x = sx(float(tick))
         parts.append(f'<line x1="{x:.1f}" y1="{top - 4}" x2="{x:.1f}" y2="{height - bottom}" stroke="#e2e8f0" stroke-width="1"/>')
         parts.append(f'<text x="{x:.1f}" y="{height - 8}" text-anchor="middle" font-size="11" fill="#64748b">{tick} MB</text>')
 
     for idx, (map_name, d) in enumerate(maps):
         y = top + idx * row_h
-        lo, ul = d["low"], d["ultra"]
+        lo, hi, ul = d["low"], d.get("high", d["ultra"]), d["ultra"]
         saved = ul - lo
         pct = (saved / ul * 100.0) if ul > 0 else 0.0
         parts.append(f'<text x="{left - 10}" y="{y + 12}" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f172a">{html.escape(map_name)}</text>')
         w_ul = sx(ul) - left
+        w_hi = sx(hi) - left
         w_lo = sx(lo) - left
-        # Full pack bar (Medium/High/Ultra 1024 px on Pack v4)
+        # Ultra (2048 px cap)
         parts.append(f'<rect x="{left}" y="{y + 2}" width="{w_ul:.1f}" height="{bar_h}" rx="2.5" fill="#cbd5e1"/>')
-        # Low preset bar (512 px cap) overlaid cleanly to make savings shaded & obvious
+        # Medium / High (1024 px cap)
+        parts.append(f'<rect x="{left}" y="{y + 2}" width="{w_hi:.1f}" height="{bar_h}" rx="2.5" fill="#60a5fa"/>')
+        # Low (512 px cap)
         parts.append(f'<rect x="{left}" y="{y + 2}" width="{w_lo:.1f}" height="{bar_h}" rx="2.5" fill="#1d4ed8"/>')
         parts.append(
             f'<text x="{left + w_ul + 8:.1f}" y="{y + 12}" font-size="10.5" fill="#0f172a" '
             f'paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">'
             f'<tspan font-weight="600" fill="#1d4ed8">{lo:.0f}</tspan>'
+            f'<tspan fill="#64748b"> / </tspan>'
+            f'<tspan font-weight="600" fill="#2563eb">{hi:.0f}</tspan>'
             f'<tspan fill="#64748b"> / {ul:.0f} MB </tspan>'
-            f'<tspan font-weight="600" fill="#1d4ed8">(-{pct:.1f}%)</tspan></text>'
+            f'<tspan font-weight="600" fill="#1d4ed8">(-{pct:.0f}%)</tspan></text>'
         )
     parts.append("</svg>")
     return "\n".join(parts)
@@ -398,7 +426,7 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
                 "setpos": cam.setpos,
                 "setang": cam.setang,
                 "focus": cam.focus,
-                "phase2": cam.phase2_note,
+                "pack_note": cam.pack_note,
                 "crop": [cx, cy, hw],
                 "images": imgs,
                 "bench": b_scene,
@@ -425,7 +453,7 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>nades-twin · Phase 1 Contact Sheet &amp; Quality Comparison</title>
+<title>nades-twin · Phase 2 (Pack v5) Contact Sheet &amp; Quality Comparison</title>
 <style>
   :root {{
     --bg: #ffffff;
@@ -656,24 +684,24 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
 <body>
 <div class="wrap">
   <header class="hero">
-    <div class="eyebrow">nades-sandbox · Digital Twin Phase 1 (S74)</div>
-    <h1>4× MSAA, XeGTAO &amp; refractive water hold 3.0–4.4 ms at 720p and 10.6–12.7 ms at 1800p</h1>
-    <p class="lead">Side-by-side contact sheet comparing legacy <code>nades-sandbox</code> (v1) against the clean-room <code>nades-twin</code> renderer across <b>Low</b>, <b>Medium</b>, <b>High</b>, and <b>Ultra</b> presets on Pack v4. Every tier runs from the same pack; <b>Low</b> cuts GPU memory 13–29% via mip slicing while eliminating the white-milk water bug.</p>
+    <div class="eyebrow">nades-sandbox · Digital Twin Phase 2 (Pack v5)</div>
+    <h1>CS2 PBR shaders, parallax windows, indoor cubemaps &amp; direct lights across Low / Medium / High / Ultra</h1>
+    <p class="lead">Side-by-side contact sheet comparing legacy <code>nades-sandbox</code> (v1) against the clean-room <code>nades-twin</code> renderer across <b>Low</b> (512 px), <b>Medium</b> (1024 px + cubemaps + parallax), <b>High</b> (4× MSAA + full XeGTAO + indoor lights), and <b>Ultra</b> (2048 px + 4×4 XeGTAO + 16× AF) from one Pack v5 file per map.</p>
     <div class="kpis">
       <div class="kpi">
         <div class="label">Ultra @ 1280×720</div>
         <div class="val blue">{kpi_720}</div>
-        <div class="sub">230–335 fps · 4× MSAA + 4×4 XeGTAO</div>
+        <div class="sub">4× MSAA + 4×4 XeGTAO + cubemaps + lights</div>
       </div>
       <div class="kpi">
         <div class="label">Ultra @ 2880×1800</div>
         <div class="val blue">{kpi_1800}</div>
-        <div class="sub">79–95 fps at 5.18 MP Retina (&lt; 16.7 ms)</div>
+        <div class="sub">5.18 MP Retina · 2048 px textures</div>
       </div>
       <div class="kpi">
         <div class="label">Low Preset VRAM Saved</div>
         <div class="val">{kpi_vram}</div>
-        <div class="sub">512 px material cap · full-res lightmaps</div>
+        <div class="sub">512 px cap vs Ultra 2048 px · full-res lightmaps</div>
       </div>
       <div class="kpi">
         <div class="label">Methodology</div>
@@ -738,7 +766,7 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
       </div>
       <div class="chart-card" style="grid-column: 1 / -1;">
         <h3>Static Map GPU Memory (<code>gpu_mb</code>, Mip-Capped per Preset)</h3>
-        <p>Blue bar = <b>Low</b> (512 px cap); light gray extension = <b>Medium / High / Ultra</b> (1024 px cap on Pack v4; Pack v5 unlocks 2048 px on Ultra).</p>
+        <p>Deep blue = <b>Low</b> (512 px cap); medium blue = <b>Medium / High</b> (1024 px cap); light gray = <b>Ultra</b> (2048 px cap) — all streamed from a single Pack v5 file per map.</p>
         {chart_vram}
       </div>
     </div>
@@ -746,7 +774,7 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
 
   <footer>
     <span>Run <code>twin-{html.escape(stamp)}</code> · Generated by <code>bench/twin.py</code></span>
-    <span>Phase 2 (Pack v5) next: <code>csgo_complex</code> metal/emissives, Cache 3-layer parallax windows, indoor <code>EnvMapArray</code> cubemaps &amp; indoor direct lights.</span>
+    <span>Phase 2 (Pack v5): <code>csgo_complex</code> metal/emissives, 3-layer parallax windows, indoor <code>EnvMapArray</code> cubemaps, 4-channel shadowed indoor direct lights &amp; 2048 px Ultra tier.</span>
   </footer>
 </div>
 
@@ -898,7 +926,7 @@ function renderScenes() {{
           <div class="badges">${{formatBadges(scene)}}</div>
         </div>
         ${{body}}
-        <div class="phase2-note"><b>Next (Pack v5):</b> ${{scene.phase2}}</div>
+        <div class="phase2-note"><b>Pack v5:</b> ${{scene.pack_note}}</div>
       </article>`;
   }}).join('');
 
@@ -1023,7 +1051,7 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=5, help="Alternated rounds per (scene, size); >= 5 recommended")
     parser.add_argument("--frames", type=int, default=90, help="Offscreen frames per benchmark run (> 30)")
     parser.add_argument("--sizes", default="1280x720,2880x1800", help="Comma-separated WxH sizes to benchmark")
-    parser.add_argument("--bench-scenes", default="inferno_water,nuke_indoor,cache_courtyard", help="Scenes to time")
+    parser.add_argument("--bench-scenes", default="inferno_water,nuke_indoor,cache_courtyard,cache_windows", help="Scenes to time")
     parser.add_argument("--skip-visuals", action="store_true")
     parser.add_argument("--html-only", type=Path, help="Regenerate index.html from an existing .runs/twin-* directory")
     parser.add_argument("--export-html", type=Path, help="Also export a JPEG-backed standalone index.html into this folder (e.g. docs/realism)")

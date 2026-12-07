@@ -9,7 +9,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use nades_pack::Pack;
-use nades_pack::scene::{AlphaMode, Draw, IndexFormat, Lightmaps, Material, Scene, Semantic, Shading, UvEncoding};
+use nades_pack::scene::{
+    AlphaMode, Bounds, DetailMode, Draw, EnvMapVolume, IndexFormat, Light, LightKind, Lightmaps, Material, Metalness, Scene, Semantic, Shading, UvEncoding,
+};
 use nades_render::map::{DEPTH_FORMAT, FogSpace, FogValues, SharedTextureSource, WORLD_SPACE, buffer_over, fog_values};
 use nades_render::post::{self, HDR_FORMAT};
 use nades_render::view::{SkyPlacement, View};
@@ -31,6 +33,25 @@ const DOUBLE_SIDED: u32 = 16384;
 const MAT_FOLIAGE: u32 = 32768;
 const MAT_WATER: u32 = 65536;
 const MAT_GLASS: u32 = 131072;
+const ENV_WETNESS: u32 = 1 << 18;
+const COMPLEX_METAL_COLOR_A: u32 = 1 << 19;
+const COMPLEX_METAL_TEX_G: u32 = 1 << 20;
+const COMPLEX_SELF_ILLUM: u32 = 1 << 21;
+const COMPLEX_SELF_ILLUM_MONO: u32 = 1 << 22;
+const COMPLEX_TINT_MASK: u32 = 1 << 23;
+const COMPLEX_SPEC_DIRECT: u32 = 1 << 24;
+const COMPLEX_SPEC_INDIRECT: u32 = 1 << 25;
+const COMPLEX_DETAIL_MONO: u32 = 1 << 26;
+const COMPLEX_UV2_SELF_ILLUM: u32 = 1 << 27;
+const COMPLEX_UV2_TINT_MASK: u32 = 1 << 28;
+const COMPLEX_UV2_DETAIL: u32 = 1 << 29;
+const COMPLEX_UV2_DETAIL_MASK: u32 = 1 << 30;
+const COMPLEX_VLG_SRGB_OVERLAY: u32 = 1 << 31;
+
+const LIGHT_RENDER_DIFFUSE: u32 = 1 << 0;
+const LIGHT_RENDER_SPECULAR: u32 = 1 << 1;
+const LIGHT_SPOT_CONE: u32 = 1 << 2;
+const LIGHT_BARN_ORTHO: u32 = 1 << 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -51,6 +72,10 @@ struct Slot {
     _pad1: u32,
     uv0_xform: [f32; 4],
     uv1_xform: [f32; 4],
+    env_offset: u32,
+    env_count: u32,
+    light_offset: u32,
+    light_count: u32,
 }
 
 #[repr(C)]
@@ -75,6 +100,12 @@ struct GpuMaterial {
     masks: [[f32; 4]; 3],
     facing: [[f32; 4]; 2],
     facing_range: [f32; 4],
+    tex3: [u32; 4],
+    tex4: [u32; 4],
+    pbr: [f32; 4],
+    emissive: [f32; 4],
+    emissive2: [f32; 4],
+    parallax_blur: [f32; 4],
 }
 
 #[repr(C)]
@@ -111,6 +142,31 @@ struct GpuProbeVolume {
     border_max: [f32; 4],
     inverse_edge: [f32; 4],
     bounds_extend: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuEnvMapVolume {
+    to_local: [f32; 16],
+    box_mins: [f32; 4],
+    box_maxs: [f32; 4],
+    proj_mins: [f32; 4],
+    proj_maxs: [f32; 4],
+    inv_edge: [f32; 4],
+    normalization_sh: [f32; 4],
+    env_info: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuIndoorLight {
+    pos_range: [f32; 4],
+    color_skirt: [f32; 4],
+    dir_param: [f32; 4],
+    right_param: [f32; 4],
+    shape: [f32; 4],
+    extra: [f32; 4],
+    light_info: [u32; 4],
 }
 
 #[repr(C)]
@@ -155,6 +211,8 @@ pub enum DebugView {
     Normals,
     Depth,
     Albedo,
+    Ibl,
+    Lights,
 }
 
 impl DebugView {
@@ -165,6 +223,8 @@ impl DebugView {
             DebugView::Normals => 2,
             DebugView::Depth => 3,
             DebugView::Albedo => 4,
+            DebugView::Ibl => 5,
+            DebugView::Lights => 6,
         }
     }
 }
@@ -213,6 +273,8 @@ struct PassLight {
     shadow_width: f32,
     fog: FogValues,
     probes: usize,
+    env_maps: usize,
+    indoor_lights: usize,
 }
 
 fn classify_stage(m: &Material) -> Stage {
@@ -269,6 +331,8 @@ pub struct TwinMap {
     pub triangles: u64,
     pub water_draws: usize,
     pub glass_draws: usize,
+    pub env_map_count: usize,
+    pub indoor_light_count: usize,
     scene_group: wgpu::BindGroup,
     map_frame: (wgpu::Buffer, wgpu::BindGroup),
     sky_frame: (wgpu::Buffer, wgpu::BindGroup),
@@ -311,6 +375,20 @@ impl TwinMap {
         quality: QualityConfig,
     ) -> Self {
         let count = scene.textures.len().max(1) as u32;
+        // Collect unique 6-face layer2_cubemap textures for Shading::Parallax into a compact Cube binding array.
+        let mut parallax_cube_order: Vec<u32> = Vec::new();
+        let mut parallax_cube_map: HashMap<u32, u32> = HashMap::new();
+        for m in &scene.materials {
+            if let Shading::Parallax(p) = &m.shading
+                && let Some(ti) = p.layer2_cubemap
+                && !parallax_cube_map.contains_key(&ti)
+            {
+                let slot = parallax_cube_order.len() as u32;
+                parallax_cube_order.push(ti);
+                parallax_cube_map.insert(ti, slot);
+            }
+        }
+        let parallax_cube_count = parallax_cube_order.len().max(1) as u32;
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("twin scene"),
             entries: &[
@@ -351,6 +429,20 @@ impl TwinMap {
                 },
                 storage(10, wgpu::ShaderStages::FRAGMENT),
                 storage(11, wgpu::ShaderStages::FRAGMENT),
+                storage(12, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: texture_type(wgpu::TextureViewDimension::CubeArray, true),
+                    count: None,
+                },
+                storage(14, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: texture_type(wgpu::TextureViewDimension::Cube, true),
+                    count: NonZeroU32::new(parallax_cube_count),
+                },
             ],
         });
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -456,9 +548,10 @@ impl TwinMap {
         });
 
         let common_wgsl = include_str!("shaders/common.wgsl");
+        let lighting_wgsl = include_str!("shaders/lighting.wgsl");
         let prepass_src = format!("{common_wgsl}\n{}", include_str!("shaders/prepass.wgsl"));
-        let map_src = format!("{common_wgsl}\n{}", include_str!("shaders/map.wgsl"));
-        let transparent_src = format!("{common_wgsl}\n{}", include_str!("shaders/transparent.wgsl"));
+        let map_src = format!("{common_wgsl}\n{lighting_wgsl}\n{}", include_str!("shaders/map.wgsl"));
+        let transparent_src = format!("{common_wgsl}\n{lighting_wgsl}\n{}", include_str!("shaders/transparent.wgsl"));
         let resolve_src = if quality.msaa_samples > 1 { include_str!("shaders/resolve_msaa4.wgsl") } else { include_str!("shaders/resolve_1x.wgsl") };
         let gtao_src = include_str!("shaders/gtao.wgsl");
 
@@ -671,7 +764,7 @@ impl TwinMap {
             .textures
             .iter()
             .zip(&textures)
-            .map(|(t, tex)| if t.is_cube() || t.volume { white.clone() } else { tex.create_view(&Default::default()) })
+            .map(|(t, tex)| if t.layers > 1 || t.volume { white.clone() } else { tex.create_view(&Default::default()) })
             .collect();
         let volume_view = |t: Option<u32>| match t {
             Some(t) => textures[t as usize].create_view(&Default::default()),
@@ -742,23 +835,75 @@ impl TwinMap {
                 .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }),
         };
 
+        let env_cube_array = match &scene.env_maps {
+            Some(em) => textures[em.texture as usize].create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::CubeArray),
+                ..Default::default()
+            }),
+            None => device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("twin no env maps"),
+                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &[0; 24],
+                )
+                .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::CubeArray), ..Default::default() }),
+        };
+        let env_list: &[EnvMapVolume] = scene.env_maps.as_ref().map(|e| e.volumes.as_slice()).unwrap_or(&[]);
+        let env_last_mip = scene.env_maps.as_ref().map_or(0.0, |e| scene.textures[e.texture as usize].mips.len().saturating_sub(1) as f32);
+        let mut gpu_env_maps: Vec<GpuEnvMapVolume> = env_list.iter().map(|v| gpu_env_map(v, env_last_mip)).collect();
+        let env_map_count = gpu_env_maps.len();
+        let mut gpu_indoor_lights: Vec<GpuIndoorLight> = scene.lights.iter().map(gpu_indoor_light).collect();
+        let indoor_light_count = gpu_indoor_lights.len();
+
+        let parallax_cube_views: Vec<wgpu::TextureView> = parallax_cube_order
+            .iter()
+            .map(|&ti| textures[ti as usize].create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }))
+            .collect();
+        let parallax_cube_views_ref: Vec<&wgpu::TextureView> = if parallax_cube_views.is_empty() { vec![&sky_view] } else { parallax_cube_views.iter().collect() };
+
         let all: Vec<&Draw> = scene.all_draws().collect();
         let map_draw_count = scene.draws.len();
-        let (slots, mut slot_probes) = slots_with_probes(&all, map_draw_count, pack.geometry(), probe_list);
-        if slot_probes.is_empty() {
-            slot_probes.push(0);
+        let (slots, mut slot_lists) = slots_with_volumes(&all, map_draw_count, pack.geometry(), probe_list, env_list, &scene.lights);
+        if slot_lists.is_empty() {
+            slot_lists.push(0);
+        }
+        if gpu_env_maps.is_empty() {
+            gpu_env_maps.push(GpuEnvMapVolume::zeroed());
+        }
+        if gpu_indoor_lights.is_empty() {
+            gpu_indoor_lights.push(GpuIndoorLight::zeroed());
         }
         let slots_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("twin slots"),
             contents: bytemuck::cast_slice(&slots),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let slot_probes_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("twin slot probes"),
-            contents: bytemuck::cast_slice(&slot_probes),
+        let slot_lists_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("twin slot lists"),
+            contents: bytemuck::cast_slice(&slot_lists),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let materials_vec: Vec<GpuMaterial> = scene.materials.iter().map(|m| gpu_material(m, scene)).collect();
+        let env_maps_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("twin env maps"),
+            contents: bytemuck::cast_slice(&gpu_env_maps),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let indoor_lights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("twin indoor lights"),
+            contents: bytemuck::cast_slice(&gpu_indoor_lights),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let materials_vec: Vec<GpuMaterial> = scene.materials.iter().map(|m| gpu_material(m, scene, &parallax_cube_map)).collect();
         let materials_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("twin materials"),
             contents: bytemuck::cast_slice(&materials_vec),
@@ -779,7 +924,11 @@ impl TwinMap {
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&probe_irradiance) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&probe_shadows) },
                 wgpu::BindGroupEntry { binding: 10, resource: probe_volumes_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 11, resource: slot_probes_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: slot_lists_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: env_maps_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&env_cube_array) },
+                wgpu::BindGroupEntry { binding: 14, resource: indoor_lights_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureViewArray(&parallax_cube_views_ref) },
             ],
         });
 
@@ -861,6 +1010,8 @@ impl TwinMap {
             shadow_width: shadow_width(scene.lightmaps),
             fog: fog_values(scene.post.gradient_fog.as_ref(), scene.post.fog.as_ref(), WORLD_SPACE, sky_face),
             probes: probe_count,
+            env_maps: env_map_count,
+            indoor_lights: indoor_light_count,
         };
         let placement = scene.skybox.as_ref().map(|k| {
             let origin = Vec3::from_array(k.origin);
@@ -871,9 +1022,9 @@ impl TwinMap {
             (Some(k), Some(p)) => {
                 let space = FogSpace { distance: 1.0 / p.scale, height: p.origin.y - p.reference.y / p.scale };
                 let gradient = k.gradient_fog.as_ref().or(scene.post.gradient_fog.as_ref());
-                PassLight { lightmaps: k.lightmaps, shadow_width: shadow_width(k.lightmaps), fog: fog_values(gradient, scene.post.fog.as_ref(), space, sky_face), probes: 0 }
+                PassLight { lightmaps: k.lightmaps, shadow_width: shadow_width(k.lightmaps), fog: fog_values(gradient, scene.post.fog.as_ref(), space, sky_face), probes: 0, env_maps: 0, indoor_lights: 0 }
             }
-            _ => PassLight { lightmaps: None, shadow_width: 0.0, fog: map_light.fog, probes: 0 },
+            _ => PassLight { lightmaps: None, shadow_width: 0.0, fog: map_light.fog, probes: 0, env_maps: 0, indoor_lights: 0 },
         };
         let sky = scene.sky.map(|s| {
             let t = &scene.textures[s.texture as usize];
@@ -887,6 +1038,8 @@ impl TwinMap {
             triangles: all.iter().map(|d| d.triangles()).sum(),
             water_draws,
             glass_draws,
+            env_map_count,
+            indoor_light_count,
             scene_group,
             map_frame,
             sky_frame,
@@ -1063,8 +1216,8 @@ impl TwinMap {
             fog_cube_color: f.cube_color,
             screen: [size.0 as f32, size.1 as f32, view.near, view.far],
             shadow_mask: std::array::from_fn(|c| if light.lightmaps.and_then(|l| l.sun_channel) == Some(c as u8) { 1.0 } else { 0.0 }),
-            probe_info: [light.probes as f32, sky_yaw.cos(), sky_yaw.sin(), 0.0],
-            quality_flags: [self.quality.shader_flags(), debug.as_u32(), u32::from(prepass_active), 0],
+            probe_info: [light.probes as f32, sky_yaw.cos(), sky_yaw.sin(), light.env_maps as f32],
+            quality_flags: [self.quality.shader_flags(), debug.as_u32(), u32::from(prepass_active), light.indoor_lights as u32],
         }
     }
 
@@ -1363,39 +1516,175 @@ fn index_range(d: &Draw) -> (u32, wgpu::IndexFormat) {
     ((d.indices.offset / d.index_format.bytes()) as u32, format)
 }
 
-fn slots_with_probes(draws: &[&Draw], map_draws: usize, geometry: &[u8], probes: &[nades_pack::scene::ProbeVolume]) -> (Vec<Slot>, Vec<u32>) {
+fn aabb_overlaps_aabb(a: &Bounds, b: &Bounds) -> bool {
+    a.max[0] >= b.min[0] && a.min[0] <= b.max[0] && a.max[1] >= b.min[1] && a.min[1] <= b.max[1] && a.max[2] >= b.min[2] && a.min[2] <= b.max[2]
+}
+
+fn aabb_overlaps_local_box(corners: &[Vec3; 8], to_local: &Mat4, bmin: Vec3, bmax: Vec3) -> bool {
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for &c in corners {
+        let l = to_local.transform_point3(c);
+        lo = lo.min(l);
+        hi = hi.max(l);
+    }
+    const EPS: f32 = 1e-4;
+    hi.x > bmin.x - EPS && lo.x < bmax.x + EPS && hi.y > bmin.y - EPS && lo.y < bmax.y + EPS && hi.z > bmin.z - EPS && lo.z < bmax.z + EPS
+}
+
+fn aabb_overlaps_unit_obb(corners: &[Vec3; 8], to_local: &Mat4, ext: [f32; 3]) -> bool {
+    aabb_overlaps_local_box(corners, to_local, Vec3::new(-ext[0], -ext[1], -ext[2]), Vec3::new(1.0 + ext[0], 1.0 + ext[1], 1.0 + ext[2]))
+}
+
+#[cfg(test)]
+fn aabb_overlaps_sphere(mn: Vec3, mx: Vec3, center: Vec3, radius: f32) -> bool {
+    let closest = center.clamp(mn, mx);
+    closest.distance_squared(center) <= radius * radius
+}
+
+fn gpu_env_map(v: &EnvMapVolume, last_mip: f32) -> GpuEnvMapVolume {
+    // Clamp f32::MAX inverse fade to 1e6 so `0.0 * inv_edge` never overflows/NaNs at exact box edges.
+    let safe_inv = |x: f32| if x.is_finite() { x.clamp(0.0, 1e6) } else { 1e6 };
+    GpuEnvMapVolume {
+        to_local: v.to_local,
+        box_mins: [v.box_mins[0], v.box_mins[1], v.box_mins[2], if v.normalization_sh.is_some() { 1.0 } else { 0.0 }],
+        box_maxs: [v.box_maxs[0], v.box_maxs[1], v.box_maxs[2], last_mip],
+        proj_mins: [v.proj_mins[0], v.proj_mins[1], v.proj_mins[2], v.priority as f32],
+        proj_maxs: [v.proj_maxs[0], v.proj_maxs[1], v.proj_maxs[2], v.proj_maxs[0]],
+        inv_edge: [safe_inv(v.inv_edge[0]), safe_inv(v.inv_edge[1]), safe_inv(v.inv_edge[2]), 1.0],
+        normalization_sh: v.normalization_sh.unwrap_or([0.0; 4]),
+        env_info: [v.array_index, u32::from(v.projection), 0, 0],
+    }
+}
+
+fn gpu_indoor_light(l: &Light) -> GpuIndoorLight {
+    // Source 2 reference distance is 100 Hammer units = 2.54 m (2.54^2 = 6.4516 m^2).
+    const REF_DIST_M: f32 = 2.54;
+    const REF_DIST_SQ: f32 = REF_DIST_M * REF_DIST_M;
+    let mut flags = 0u32;
+    if l.render_diffuse {
+        flags |= LIGHT_RENDER_DIFFUSE;
+    }
+    if l.render_specular {
+        flags |= LIGHT_RENDER_SPECULAR;
+    }
+    let c = l.color;
+    let d = l.direction;
+    let r = l.right;
+    let (kind, color_skirt, dir_param, right_param, shape, extra) = match l.kind {
+        LightKind::Omni { inner_cos, outer_cos, luminaire_size, .. } => {
+            if outer_cos > -0.999 {
+                flags |= LIGHT_SPOT_CONE;
+            }
+            (
+                0u32,
+                [c[0] * REF_DIST_SQ, c[1] * REF_DIST_SQ, c[2] * REF_DIST_SQ, l.skirt],
+                [d[0], d[1], d[2], inner_cos],
+                [r[0], r[1], r[2], outer_cos],
+                [luminaire_size, l.min_roughness, 0.0, 0.0],
+                [l.min_roughness, 0.0, 0.0, 0.0],
+            )
+        }
+        LightKind::Barn { half_size, inv_near, softness, shape: barn_shape, shear, .. } => {
+            let (color_skirt, dir_param, right_param) = if inv_near > 1e-6 {
+                let near_m = 1.0 / inv_near;
+                let ref_dist = near_m + REF_DIST_M;
+                let falloff_sq = (near_m * near_m + half_size[0] * half_size[0] + half_size[1] * half_size[1]).max(1e-4);
+                let scale = (ref_dist * ref_dist) / falloff_sq;
+                ([c[0] * scale, c[1] * scale, c[2] * scale, l.skirt], [d[0], d[1], d[2], near_m], [r[0], r[1], r[2], falloff_sq])
+            } else {
+                flags |= LIGHT_BARN_ORTHO;
+                ([c[0], c[1], c[2], l.skirt], [d[0], d[1], d[2], 0.0], [r[0], r[1], r[2], 1.0])
+            };
+            (
+                1u32,
+                color_skirt,
+                dir_param,
+                right_param,
+                [half_size[0], half_size[1], softness[0], softness[1]],
+                [l.min_roughness, barn_shape, shear[0], shear[1]],
+            )
+        }
+        LightKind::Rect { half_size, shape: rect_shape } => (
+            2u32,
+            [c[0] * REF_DIST_SQ, c[1] * REF_DIST_SQ, c[2] * REF_DIST_SQ, l.skirt],
+            [d[0], d[1], d[2], 0.0],
+            [r[0], r[1], r[2], 0.0],
+            [half_size[0], half_size[1], l.min_roughness, f32::from(rect_shape)],
+            [l.min_roughness, 0.0, 0.0, 0.0],
+        ),
+    };
+    GpuIndoorLight {
+        pos_range: [l.position[0], l.position[1], l.position[2], l.range],
+        color_skirt,
+        dir_param,
+        right_param,
+        shape,
+        extra,
+        light_info: [kind, l.shadow_channel.map_or(NONE, u32::from), flags, 0],
+    }
+}
+
+fn slots_with_volumes(
+    draws: &[&Draw],
+    map_draws: usize,
+    geometry: &[u8],
+    probes: &[nades_pack::scene::ProbeVolume],
+    env_maps: &[EnvMapVolume],
+    lights: &[Light],
+) -> (Vec<Slot>, Vec<u32>) {
     let word = |offset: u64| (offset / 4) as u32;
-    let probe_mats: Vec<(Mat4, [f32; 3])> = probes.iter().map(|v| (Mat4::from_cols_array(&v.to_local), v.bounds_extend)).collect();
+    let probe_mats: Vec<(Mat4, [f32; 3], &Bounds)> = probes.iter().map(|v| (Mat4::from_cols_array(&v.to_local), v.bounds_extend, &v.bounds)).collect();
+    let env_mats: Vec<(Mat4, Vec3, Vec3, &Bounds)> = env_maps
+        .iter()
+        .map(|v| (Mat4::from_cols_array(&v.to_local), Vec3::from_array(v.box_mins), Vec3::from_array(v.box_maxs), &v.bounds))
+        .collect();
     let mut slots = Vec::new();
     let mut indices = Vec::new();
     for (draw_idx, d) in draws.iter().enumerate() {
+        let is_map = draw_idx < map_draws;
+        let mn = Vec3::from_array(d.bounds.min);
+        let mx = Vec3::from_array(d.bounds.max);
+        let corners = [
+            Vec3::new(mn.x, mn.y, mn.z),
+            Vec3::new(mx.x, mn.y, mn.z),
+            Vec3::new(mn.x, mx.y, mn.z),
+            Vec3::new(mx.x, mx.y, mn.z),
+            Vec3::new(mn.x, mn.y, mx.z),
+            Vec3::new(mx.x, mn.y, mx.z),
+            Vec3::new(mn.x, mx.y, mx.z),
+            Vec3::new(mx.x, mx.y, mx.z),
+        ];
+
         let probe_offset = indices.len() as u32;
-        if draw_idx < map_draws && d.lightmap.is_none() && !probe_mats.is_empty() {
-            let [mn, mx] = [d.bounds.min, d.bounds.max];
-            let corners = [
-                Vec3::new(mn[0], mn[1], mn[2]),
-                Vec3::new(mx[0], mn[1], mn[2]),
-                Vec3::new(mn[0], mx[1], mn[2]),
-                Vec3::new(mx[0], mx[1], mn[2]),
-                Vec3::new(mn[0], mn[1], mx[2]),
-                Vec3::new(mx[0], mn[1], mx[2]),
-                Vec3::new(mn[0], mx[1], mx[2]),
-                Vec3::new(mx[0], mx[1], mx[2]),
-            ];
-            for (pi, (to_local, ext)) in probe_mats.iter().enumerate() {
-                let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-                for c in corners {
-                    let l = to_local.transform_point3(c);
-                    lo = lo.min(l);
-                    hi = hi.max(l);
-                }
-                const EPS: f32 = 1e-4;
-                if hi.x > -ext[0] - EPS && lo.x < 1.0 + ext[0] + EPS && hi.y > -ext[1] - EPS && lo.y < 1.0 + ext[1] + EPS && hi.z > -ext[2] - EPS && lo.z < 1.0 + ext[2] + EPS {
+        if is_map && d.lightmap.is_none() && !probe_mats.is_empty() {
+            for (pi, (to_local, ext, bounds)) in probe_mats.iter().enumerate() {
+                if aabb_overlaps_aabb(&d.bounds, bounds) && aabb_overlaps_unit_obb(&corners, to_local, *ext) {
                     indices.push(pi as u32);
                 }
             }
         }
         let probe_count = indices.len() as u32 - probe_offset;
+
+        let env_offset = indices.len() as u32;
+        if is_map && !env_mats.is_empty() {
+            for (ei, (to_local, bmin, bmax, bounds)) in env_mats.iter().enumerate() {
+                if aabb_overlaps_aabb(&d.bounds, bounds) && aabb_overlaps_local_box(&corners, to_local, *bmin, *bmax) {
+                    indices.push(ei as u32);
+                }
+            }
+        }
+        let env_count = indices.len() as u32 - env_offset;
+
+        let light_offset = indices.len() as u32;
+        if is_map && !lights.is_empty() {
+            for (li, l) in lights.iter().enumerate() {
+                if l.range > 0.0 && aabb_overlaps_aabb(&d.bounds, &l.bounds) {
+                    indices.push(li as u32);
+                }
+            }
+        }
+        let light_count = indices.len() as u32 - light_offset;
+
         let (uv0_f32, uv0_xform) = match d.uv0.encoding {
             UvEncoding::Unorm16 { offset, scale } => (0u32, [offset[0], offset[1], scale[0], scale[1]]),
             UvEncoding::Float32 => (1u32, [0.0; 4]),
@@ -1427,13 +1716,17 @@ fn slots_with_probes(draws: &[&Draw], map_draws: usize, geometry: &[u8], probes:
                 _pad1: 0,
                 uv0_xform,
                 uv1_xform,
+                env_offset,
+                env_count,
+                light_offset,
+                light_count,
             });
         }
     }
     (slots, indices)
 }
 
-fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
+fn gpu_material(m: &Material, scene: &Scene, parallax_cube_map: &HashMap<u32, u32>) -> GpuMaterial {
     let tex = |t: Option<u32>| t.unwrap_or(NONE);
     let rgb_normal = |t: Option<u32>| t.is_some_and(|t| scene.textures[t as usize].semantic == Semantic::NormalRgb);
     let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
@@ -1457,6 +1750,12 @@ fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
         masks: [[1.0, 1.0, 0.0, 0.0]; 3],
         facing: [[0.0; 4]; 2],
         facing_range: [0.0, 1.0, 0.0, 1.0],
+        tex3: [NONE; 4],
+        tex4: [NONE, NONE, 0, 0],
+        pbr: [0.0, 0.0, 1.0, 0.0],
+        emissive: [0.0, 0.0, 0.0, 1.0],
+        emissive2: [0.0, 0.0, 1.0, 0.0],
+        parallax_blur: [0.0; 4],
     };
     let mut flags = 0u32;
     if rgb_normal(m.normal) {
@@ -1481,6 +1780,20 @@ fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
             g.tint = [e.tint[0], e.tint[1], e.tint[2], e.tint_amount];
             if e.new_blending {
                 flags |= NEW_BLENDING;
+            }
+            if e.wetness {
+                flags |= ENV_WETNESS;
+                if let Some(w) = e.wetness_params {
+                    g.pbr = [w.puddle_height, w.puddle_roughness, w.puddle_softness, w.puddle_strength];
+                    g.emissive = [w.wetness_strength, w.darkening[0], w.darkening[1], w.darkening[2]];
+                    g.emissive2 = [w.sediment_color[0], w.sediment_color[1], w.sediment_color[2], w.sediment_opacity];
+                    g.parallax_blur = [w.edge_strength, w.edge_spread, w.edge_softness, if w.vertical_puddles { 1.0 } else { 0.0 }];
+                } else {
+                    g.pbr = [0.5, 0.02, 0.08, 1.0];
+                    g.emissive = [1.0, 1.0, 1.0, 1.0];
+                    g.emissive2 = [0.34, 0.27, 0.21, 0.25];
+                    g.parallax_blur = [0.5, 0.2, 0.2, 0.0];
+                }
             }
             for (k, l) in e.layers.iter().enumerate() {
                 if l.model_tint {
@@ -1529,6 +1842,7 @@ fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
             if e.additive {
                 flags |= ADDITIVE;
             }
+            g.tex1 = [tex(e.mask_textures[0]), tex(e.mask_textures[1]), tex(e.mask_textures[2]), NONE];
             for (k, mask) in e.masks.iter().enumerate() {
                 if let Some(mask) = mask {
                     flags |= MASK_1 << k;
@@ -1546,6 +1860,116 @@ fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
             }
         }
         Shading::Black => g.info[0] = 5,
+        Shading::Complex(c) => {
+            g.info[0] = 6;
+            if c.specular_direct {
+                flags |= COMPLEX_SPEC_DIRECT;
+            }
+            if c.specular_indirect {
+                flags |= COMPLEX_SPEC_INDIRECT;
+            }
+            let metal_const = match c.metalness {
+                Metalness::Constant(v) => v,
+                Metalness::BaseColorAlpha => {
+                    flags |= COMPLEX_METAL_COLOR_A;
+                    0.0
+                }
+                Metalness::TextureGreen(t) => {
+                    flags |= COMPLEX_METAL_TEX_G;
+                    g.tex3[0] = t;
+                    0.0
+                }
+            };
+            let mut tint_const = 1.0;
+            let mut tint_use_const = 0u32;
+            if let Some(tm) = c.tint_mask {
+                flags |= COMPLEX_TINT_MASK;
+                if tm.uv2 {
+                    flags |= COMPLEX_UV2_TINT_MASK;
+                }
+                if let Some(t) = tm.texture {
+                    g.tex3[2] = t;
+                } else {
+                    tint_const = tm.constant;
+                    tint_use_const = 1;
+                }
+            }
+            let mut si_scroll = [0.0f32; 2];
+            if let Some(si) = c.self_illum {
+                flags |= COMPLEX_SELF_ILLUM;
+                if si.mono {
+                    flags |= COMPLEX_SELF_ILLUM_MONO;
+                }
+                if si.uv2 {
+                    flags |= COMPLEX_UV2_SELF_ILLUM;
+                }
+                g.tex3[1] = tex(si.mask);
+                g.emissive = [si.color[0], si.color[1], si.color[2], si.albedo_factor];
+                si_scroll = si.scroll_speed;
+            }
+            let (detail_mode, detail_blend, detail_to_full, detail_norm_str) = if let Some(d) = c.detail {
+                let mode = match d.mode {
+                    DetailMode::Mod2x => 1u32,
+                    DetailMode::Overlay => 2u32,
+                    DetailMode::Normal => 3u32,
+                    DetailMode::OverlayNormal => 4u32,
+                };
+                g.tex3[3] = tex(d.color);
+                g.tex4[0] = tex(d.mask);
+                g.tex4[1] = tex(d.normal);
+                if d.color_mono {
+                    flags |= COMPLEX_DETAIL_MONO;
+                }
+                if d.uv2_color {
+                    flags |= COMPLEX_UV2_DETAIL;
+                }
+                if d.uv2_mask {
+                    flags |= COMPLEX_UV2_DETAIL_MASK;
+                }
+                if d.srgb_overlay {
+                    flags |= COMPLEX_VLG_SRGB_OVERLAY;
+                }
+                g.uv[2] = [d.uv[0], d.uv[1], d.uv[2], 0.0];
+                g.uv[3] = [d.uv[3], d.uv[4], d.uv[5], 0.0];
+                (mode, d.blend_factor, d.blend_to_full, d.normal_strength)
+            } else {
+                (0u32, 0.0, 0.0, 1.0)
+            };
+            g.tex4[2] = detail_mode;
+            g.tex4[3] = tint_use_const;
+            g.pbr = [metal_const, c.ao_scale, detail_blend, detail_to_full];
+            g.emissive2 = [si_scroll[0], si_scroll[1], detail_norm_str, 0.0];
+            g.parallax_blur = [c.roughness_scale, c.roughness_bias, tint_const, 0.0];
+        }
+        Shading::Parallax(p) => {
+            g.info[0] = 7;
+            if p.metalness_from_color_alpha {
+                flags |= COMPLEX_METAL_COLOR_A;
+            }
+            let cube_slot = p.layer2_cubemap.and_then(|ti| parallax_cube_map.get(&ti).copied()).unwrap_or(NONE);
+            let mut tint_tex = NONE;
+            let mut tint_use_const = 0u32;
+            let mut tint_const = 1.0;
+            if let Some(tm) = p.tint_mask {
+                flags |= COMPLEX_TINT_MASK;
+                if tm.uv2 {
+                    flags |= COMPLEX_UV2_TINT_MASK;
+                }
+                if let Some(t) = tm.texture {
+                    tint_tex = t;
+                } else {
+                    tint_use_const = 1;
+                    tint_const = tm.constant;
+                }
+            }
+            g.tex3 = [tex(p.color0), tex(p.layer0_mask), tex(p.layer1_color), tex(p.layer2_color)];
+            g.tex4 = [tint_tex, cube_slot, tint_use_const, tex(p.transmissive_mask)];
+            g.pbr = [p.layer_offsets[0] / 1024.0, p.layer_offsets[1] / 1024.0, p.refraction[0], p.refraction[1]];
+            g.emissive = [p.layer1_emissive[0], p.layer1_emissive[1], p.layer1_emissive[2], p.metalness];
+            g.emissive2 = [p.layer2_emissive[0], p.layer2_emissive[1], p.layer2_emissive[2], p.layer2_emissive_fresnel];
+            g.parallax_blur = [p.layer1_blur[0], p.layer1_blur[1], p.layer2_blur[0], p.layer2_blur[1]];
+            g.tint2 = [tint_const, 0.0, 0.0, 0.0];
+        }
     }
     g.info[2] = flags;
     g.info[3] = cutoff.to_bits();
@@ -1613,10 +2037,13 @@ fn noise_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVie
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
+    use glam::{Mat4, Vec3};
     use nades_render::View;
 
-    use super::{DebugView, Frustum};
+    use super::{
+        DebugView, FrameUniform, Frustum, GpuEnvMapVolume, GpuIndoorLight, GpuMaterial, GpuProbeVolume, GtaoUniform, Slot,
+        aabb_overlaps_sphere, aabb_overlaps_unit_obb,
+    };
 
     #[test]
     fn frustum_culls_boxes_behind_and_outside_camera() {
@@ -1633,7 +2060,51 @@ mod tests {
 
     #[test]
     fn debug_view_shader_ids_are_distinct() {
-        let ids = [DebugView::Shaded, DebugView::Ao, DebugView::Normals, DebugView::Depth, DebugView::Albedo].map(DebugView::as_u32);
-        assert_eq!(ids, [0, 1, 2, 3, 4]);
+        let ids = [DebugView::Shaded, DebugView::Ao, DebugView::Normals, DebugView::Depth, DebugView::Albedo, DebugView::Ibl, DebugView::Lights].map(DebugView::as_u32);
+        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn gpu_struct_sizes_match_wgsl_16_byte_alignment() {
+        for (name, sz) in [
+            ("Slot", std::mem::size_of::<Slot>()),
+            ("GpuMaterial", std::mem::size_of::<GpuMaterial>()),
+            ("FrameUniform", std::mem::size_of::<FrameUniform>()),
+            ("GpuProbeVolume", std::mem::size_of::<GpuProbeVolume>()),
+            ("GpuEnvMapVolume", std::mem::size_of::<GpuEnvMapVolume>()),
+            ("GpuIndoorLight", std::mem::size_of::<GpuIndoorLight>()),
+            ("GtaoUniform", std::mem::size_of::<GtaoUniform>()),
+        ] {
+            assert_eq!(sz % 16, 0, "{name} size {sz} is not 16-byte aligned");
+        }
+        assert_eq!(std::mem::size_of::<Slot>(), 208);
+        assert_eq!(std::mem::size_of::<GpuEnvMapVolume>(), 176);
+        assert_eq!(std::mem::size_of::<GpuIndoorLight>(), 112);
+    }
+
+    #[test]
+    fn spatial_culling_matches_overlapping_env_maps_and_lights() {
+        let box_min = Vec3::new(0.0, 0.0, 0.0);
+        let box_max = Vec3::new(4.0, 4.0, 4.0);
+        // Volume covering [2..10]^3 in world space -> normalized [0, 1]^3 via scale(1/8) * translate(-2)
+        let to_local = Mat4::from_scale(Vec3::splat(1.0 / 8.0)) * Mat4::from_translation(Vec3::splat(-2.0));
+        let corners = [
+            Vec3::new(box_min.x, box_min.y, box_min.z),
+            Vec3::new(box_max.x, box_min.y, box_min.z),
+            Vec3::new(box_min.x, box_max.y, box_min.z),
+            Vec3::new(box_max.x, box_max.y, box_min.z),
+            Vec3::new(box_min.x, box_min.y, box_max.z),
+            Vec3::new(box_max.x, box_min.y, box_max.z),
+            Vec3::new(box_min.x, box_max.y, box_max.z),
+            Vec3::new(box_max.x, box_max.y, box_max.z),
+        ];
+        assert!(aabb_overlaps_unit_obb(&corners, &to_local, [0.0; 3]));
+        let far_local = Mat4::from_scale(Vec3::splat(1.0 / 4.0)) * Mat4::from_translation(Vec3::splat(-20.0));
+        assert!(!aabb_overlaps_unit_obb(&corners, &far_local, [0.0; 3]));
+
+        // Sphere light at (5, 2, 2) with radius 2 touches [0..4]^3 (distance = 1 <= 2).
+        assert!(aabb_overlaps_sphere(box_min, box_max, Vec3::new(5.0, 2.0, 2.0), 2.0));
+        // Sphere light at (10, 2, 2) with radius 2 is outside (distance = 6 > 2).
+        assert!(!aabb_overlaps_sphere(box_min, box_max, Vec3::new(10.0, 2.0, 2.0), 2.0));
     }
 }

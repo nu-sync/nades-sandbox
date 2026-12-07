@@ -58,8 +58,16 @@ pub struct QualityConfig {
     pub glass_fresnel: bool,
     /// Backlit sunlit subsurface scattering for `csgo_foliage.vfx`.
     pub foliage_subsurface: bool,
-    /// Vertex-painted puddle wetness (`paint.z`) on upward-facing `csgo_environment_blend` surfaces.
+    /// Vertex-painted puddle wetness (`paint.z`) on `F_ENABLE_WETNESS` `csgo_environment_blend` surfaces.
     pub wetness_puddles: bool,
+    /// 3-layer tangent-space interior parallax for `csgo_simple_3layer_parallax.vfx` windows.
+    pub parallax_windows: bool,
+    /// Parallax-corrected indoor cubemaps (`EnvMapArray` / box-projected IBL) with edge-fade blending.
+    pub indoor_cubemaps: bool,
+    /// Indoor direct lights (`light_omni2`, `light_barn`, `light_rect`) with 4-channel baked shadow masks.
+    pub indoor_lights: bool,
+    /// Detail texture blending on `csgo_complex.vfx` and `csgo_vertexlitgeneric.vfx`.
+    pub detail_textures: bool,
 }
 
 impl Quality {
@@ -93,6 +101,10 @@ impl Quality {
                 glass_fresnel: false,
                 foliage_subsurface: false,
                 wetness_puddles: false,
+                parallax_windows: false,
+                indoor_cubemaps: false,
+                indoor_lights: false,
+                detail_textures: false,
             },
             Quality::Medium => QualityConfig {
                 preset: self,
@@ -111,6 +123,10 @@ impl Quality {
                 glass_fresnel: true,
                 foliage_subsurface: true,
                 wetness_puddles: true,
+                parallax_windows: true,
+                indoor_cubemaps: true,
+                indoor_lights: false,
+                detail_textures: true,
             },
             Quality::High => QualityConfig {
                 preset: self,
@@ -129,6 +145,10 @@ impl Quality {
                 glass_fresnel: true,
                 foliage_subsurface: true,
                 wetness_puddles: true,
+                parallax_windows: true,
+                indoor_cubemaps: true,
+                indoor_lights: true,
+                detail_textures: true,
             },
             Quality::Ultra => QualityConfig {
                 preset: self,
@@ -147,6 +167,10 @@ impl Quality {
                 glass_fresnel: true,
                 foliage_subsurface: true,
                 wetness_puddles: true,
+                parallax_windows: true,
+                indoor_cubemaps: true,
+                indoor_lights: true,
+                detail_textures: true,
             },
         }
     }
@@ -193,6 +217,18 @@ impl QualityConfig {
         if self.alpha_to_coverage && self.msaa_samples > 1 {
             f |= 1 << 7;
         }
+        if self.parallax_windows {
+            f |= 1 << 8;
+        }
+        if self.indoor_cubemaps {
+            f |= 1 << 9;
+        }
+        if self.indoor_lights {
+            f |= 1 << 10;
+        }
+        if self.detail_textures {
+            f |= 1 << 11;
+        }
         f
     }
 }
@@ -230,8 +266,20 @@ mod tests {
             assert!(matches!(cfg.anisotropy, 4 | 8 | 16));
         }
         assert!(!Quality::Low.config().uses_ao());
+        assert!(!Quality::Low.config().indoor_cubemaps);
+        assert!(!Quality::Low.config().indoor_lights);
+        assert!(!Quality::Low.config().parallax_windows);
         assert_eq!(Quality::Medium.config().ao_size(1280, 720), (640, 360));
+        assert!(Quality::Medium.config().indoor_cubemaps);
+        assert!(Quality::Medium.config().parallax_windows);
+        assert!(!Quality::Medium.config().indoor_lights);
         assert_eq!(Quality::High.config().ao_size(1280, 720), (1280, 720));
+        assert!(Quality::High.config().indoor_cubemaps);
+        assert!(Quality::High.config().indoor_lights);
+        assert_eq!(Quality::High.config().max_texture_size, 1024);
         assert!(Quality::Ultra.config().ao_multi_bounce);
+        assert!(Quality::Ultra.config().indoor_cubemaps);
+        assert!(Quality::Ultra.config().indoor_lights);
+        assert_eq!(Quality::Ultra.config().max_texture_size, 2048);
     }
 }

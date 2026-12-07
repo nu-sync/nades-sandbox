@@ -73,14 +73,16 @@ fn parse_args() -> Result<Args> {
                     "normals" => DebugView::Normals,
                     "depth" => DebugView::Depth,
                     "albedo" => DebugView::Albedo,
-                    other => bail!("unknown --debug '{other}' (expected shaded, ao, normals, depth, albedo)"),
+                    "ibl" | "cubemaps" => DebugView::Ibl,
+                    "lights" => DebugView::Lights,
+                    other => bail!("unknown --debug '{other}' (expected shaded, ao, normals, depth, albedo, ibl, lights)"),
                 };
             }
             "--render" => args.render = Some(PathBuf::from(next(&mut it, "--render")?)),
             "--bench-offscreen" => args.bench_offscreen = Some(next(&mut it, "--bench-offscreen")?.parse().context("--bench-offscreen expects an integer")?),
             "--time" => args.time = next(&mut it, "--time")?.parse().context("--time expects seconds")?,
             "--help" | "-h" => {
-                eprintln!("usage: nades-twin --map <de_map> --setpos x,y,z --setang pitch,yaw [--eye 64] [--size 1280x720] [--quality low|medium|high|ultra] [--debug shaded|ao|normals|depth|albedo] [--render out.png] [--bench-offscreen N]");
+                eprintln!("usage: nades-twin --map <de_map> --setpos x,y,z --setang pitch,yaw [--eye 64] [--size 1280x720] [--quality low|medium|high|ultra] [--debug shaded|ao|normals|depth|albedo|ibl|lights] [--render out.png] [--bench-offscreen N]");
                 std::process::exit(0);
             }
             other => bail!("unknown argument '{other}'"),
@@ -116,16 +118,16 @@ fn main() -> Result<()> {
     let pack: &'static Pack = Box::leak(Box::new(Pack::open(&pack_path).with_context(|| format!("opening {}", pack_path.display()))?));
     let scene = pack.scene().context("reading pack scene")?;
 
-    let shared_path = nades_config::shared_textures_pack(&packs_dir);
-    let shared_source = if shared_path.is_file() {
+    let shared_source = if scene.has_shared_textures() {
+        let shared_path = nades_config::shared_textures_pack(&packs_dir);
+        if !shared_path.is_file() {
+            bail!("{} uses shared textures, but {} is missing", args.map, shared_path.display());
+        }
         let sp: &'static Pack = Box::leak(Box::new(Pack::open(&shared_path).with_context(|| format!("opening {}", shared_path.display()))?));
         Some(SharedTextureSource::open(sp)?)
     } else {
         None
     };
-    if scene.has_shared_textures() && shared_source.is_none() {
-        bail!("{} uses shared textures, but {} is missing", args.map, shared_path.display());
-    }
 
     let gpu = Gpu::new(nades_render::instance(), None)?;
     if !gpu.capabilities.bindless {
@@ -248,6 +250,8 @@ fn main() -> Result<()> {
         "gpu_mb": ((map.gpu_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0,
         "water_draws": map.water_draws,
         "glass_draws": map.glass_draws,
+        "env_maps": map.env_map_count,
+        "indoor_lights": map.indoor_light_count,
         "load_ms": (t_load * 10.0).round() / 10.0,
         "upload_ms": ((t_upload - t_load) * 10.0).round() / 10.0,
         "total_ms": (start.elapsed().as_secs_f64() * 1e3 * 10.0).round() / 10.0,

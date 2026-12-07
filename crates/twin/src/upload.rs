@@ -21,7 +21,7 @@ const RUN: u64 = 192 << 20;
 /// Returns the first mip index to upload for `t` under `max_material_size`.
 pub fn starting_mip(t: &Texture, max_material_size: u32) -> usize {
     let is_material = matches!(t.semantic, Semantic::Color | Semantic::NormalHemiOct | Semantic::NormalRgb | Semantic::Data);
-    if !is_material || t.volume || t.is_cube() || t.mips.len() <= 1 {
+    if !is_material || t.volume || t.layers > 1 || t.mips.len() <= 1 {
         return 0;
     }
     let block = t.format.block_dim();
@@ -45,6 +45,7 @@ pub fn planned_uploads(scene: &Scene, max_material_size: u32) -> Vec<Cow<'_, Tex
         .iter()
         .flat_map(Material::textures)
         .chain(scene.sky.map(|s| s.texture))
+        .chain(scene.env_maps.as_ref().map(|e| e.texture))
         .chain(scene.probes.iter().flat_map(|p| [Some(p.irradiance), p.shadows]).flatten())
         .chain(lightmaps().flat_map(|l| [Some(l.irradiance), l.directional]).flatten())
         .collect();

@@ -1,7 +1,8 @@
 enable wgpu_binding_array;
 
-// Shared data layouts, vertex-pulling, texture sampling, CS2 material blending,
-// octahedral normal packing, and fog shared by prepass, opaque/mask PBR, and transparent passes.
+// Shared data layouts, vertex-pulling, texture sampling, CS2 material helpers,
+// octahedral normal packing, fog, and light probe sampling shared by prepass,
+// opaque/mask PBR, and transparent passes.
 
 const NONE: u32 = 0xffffffffu;
 const PI: f32 = 3.14159265;
@@ -16,8 +17,12 @@ const Q_WETNESS: u32 = 1u << 4u;
 const Q_WATER: u32 = 1u << 5u;
 const Q_GLASS: u32 = 1u << 6u;
 const Q_A2C: u32 = 1u << 7u;
+const Q_PARALLAX: u32 = 1u << 8u;
+const Q_INDOOR_CUBEMAPS: u32 = 1u << 9u;
+const Q_INDOOR_LIGHTS: u32 = 1u << 10u;
+const Q_DETAIL_TEX: u32 = 1u << 11u;
 
-// Material.info.z flags
+// Material.info.z flags (mirrors crates/twin/src/renderer.rs)
 const MODEL_TINT_1: u32 = 1u;
 const NEW_BLENDING: u32 = 8u;
 const UV2_1: u32 = 16u;
@@ -28,6 +33,27 @@ const DOUBLE_SIDED: u32 = 16384u;
 const MAT_FOLIAGE: u32 = 32768u;
 const MAT_WATER: u32 = 65536u;
 const MAT_GLASS: u32 = 131072u;
+const ENV_WETNESS: u32 = 1u << 18u;
+// Complex / Parallax material flags (bits 19..31):
+const COMPLEX_METAL_COLOR_A: u32 = 1u << 19u;   // Opaque csgo_complex / Parallax: metalness in g_tColor.a
+const COMPLEX_METAL_TEX_G: u32 = 1u << 20u;     // Alpha-test/translucent csgo_complex & VLG: metalness in g_tMetalness.g
+const COMPLEX_SELF_ILLUM: u32 = 1u << 21u;      // F_SELF_ILLUM == 1
+const COMPLEX_SELF_ILLUM_MONO: u32 = 1u << 22u; // g_tSelfIllumMask is BC4 (R-only -> splat .rrr)
+const COMPLEX_TINT_MASK: u32 = 1u << 23u;       // F_TINT_MASK == 1
+const COMPLEX_SPEC_DIRECT: u32 = 1u << 24u;     // F_SPECULAR_DIRECT (always 1 for csgo_complex)
+const COMPLEX_SPEC_INDIRECT: u32 = 1u << 25u;   // F_SPECULAR_INDIRECT (always 1 for csgo_complex)
+const COMPLEX_DETAIL_MONO: u32 = 1u << 26u;     // g_tDetail is BC4 (R-only -> splat .rrr)
+const COMPLEX_UV2_SELF_ILLUM: u32 = 1u << 27u;  // g_bUseSecondaryUvForSelfIllum
+const COMPLEX_UV2_TINT_MASK: u32 = 1u << 28u;   // g_bUseSecondaryUvForTintMask
+const COMPLEX_UV2_DETAIL: u32 = 1u << 29u;      // g_bUseSecondaryUvForDetailTexture
+const COMPLEX_UV2_DETAIL_MASK: u32 = 1u << 30u; // g_bUseSecondaryUvForDetailMask
+const COMPLEX_VLG_SRGB_OVERLAY: u32 = 1u << 31u;// VLG overlay uses sRGB transfer vs pow(1/2.2)
+
+// IndoorLight.light_info.z flags
+const LIGHT_RENDER_DIFFUSE: u32 = 1u << 0u;
+const LIGHT_RENDER_SPECULAR: u32 = 1u << 1u;
+const LIGHT_SPOT_CONE: u32 = 1u << 2u;
+const LIGHT_BARN_ORTHO: u32 = 1u << 3u;
 
 struct Frame {
     view_proj: mat4x4<f32>,
@@ -47,8 +73,10 @@ struct Frame {
     fog_cube_color: vec4<f32>,
     screen: vec4<f32>,
     shadow_mask: vec4<f32>,
+    // x: probe volume count, y: cos(sky_yaw), z: sin(sky_yaw), w: env map volume count
     probe_info: vec4<f32>,
-    // x: quality feature flags, y: debug mode (0=shaded, 1=ao, 2=normals, 3=depth, 4=albedo), z: prepass active (1/0), w: unused
+    // x: quality feature flags, y: debug mode (0=shaded, 1=ao, 2=normals, 3=depth, 4=albedo, 5=ibl, 6=lights),
+    // z: prepass active (1/0), w: indoor light count
     quality_flags: vec4<u32>,
 }
 
@@ -60,6 +88,47 @@ struct ProbeVolume {
     border_max: vec4<f32>,
     inverse_edge: vec4<f32>,
     bounds_extend: vec4<f32>,
+}
+
+// Verified Source 2 EnvMapVolume (SceneEnvMap in Source 2 Viewer):
+// `to_local` maps scene metres -> entity-local Source Hammer units (rigid transform, no scale).
+// Box intersection in local Hammer units yields cubemap coords directly with NO extra axis swizzle.
+struct EnvMapVolume {
+    to_local: mat4x4<f32>,
+    // xyz: containment box_mins (Hammer units, extended by 0.1), w: 1.0 if normalization_sh is valid
+    box_mins: vec4<f32>,
+    // xyz: containment box_maxs (Hammer units, extended by 0.1), w: last_mip level for sqrt(roughness) * last_mip
+    box_maxs: vec4<f32>,
+    // xyz: parallax projection boxproject_mins (Hammer units), w: indoor/outdoor priority or unused
+    proj_mins: vec4<f32>,
+    // xyz: parallax projection boxproject_maxs (Hammer units), w: sphere radius (projection == 0)
+    proj_maxs: vec4<f32>,
+    // xyz: inverse edge fade dists (1 / fade_hammer), w: tint intensity scale
+    inv_edge: vec4<f32>,
+    // Pre-rotated & swizzled L0/L1 luminance SH: dot(vec4(world_N, 1.0), normalization_sh) = baked env luma
+    normalization_sh: vec4<f32>,
+    // x: array_index in env_cube_array, y: projection (0=sphere/infinite, 1=box), z: flags, w: unused
+    env_info: vec4<u32>,
+}
+
+struct IndoorLight {
+    // xyz: world position (scene metres), w: outer range (metres)
+    pos_range: vec4<f32>,
+    // xyz: linear color * exp2(brightness) * brightnessscale * distance_num, w: skirt (0..1)
+    color_skirt: vec4<f32>,
+    // xyz: forward unit direction (world space), w: inner cone cos (omni) or barn near_m (barn)
+    dir_param: vec4<f32>,
+    // xyz: right unit axis (world space), w: outer cone cos (omni) or barn falloff_dist_sq (barn)
+    right_param: vec4<f32>,
+    // omni: [luminaire_radius_m, min_roughness, 0, 0]
+    // barn: [half_w_m, half_h_m, soft_x, soft_y]
+    // rect: [half_w_m, half_h_m, min_roughness, is_disc]
+    shape: vec4<f32>,
+    // extra: [min_roughness, barn_shape_superellipse, shear_x, shear_y]
+    extra: vec4<f32>,
+    // x: kind (0=omni, 1=barn, 2=rect), y: baked shadow channel (0..3 or NONE),
+    // z: flags (LIGHT_*), w: unused
+    light_info: vec4<u32>,
 }
 
 struct Slot {
@@ -79,6 +148,10 @@ struct Slot {
     _pad1: u32,
     uv0_xform: vec4<f32>,
     uv1_xform: vec4<f32>,
+    env_offset: u32,
+    env_count: u32,
+    light_offset: u32,
+    light_count: u32,
 }
 
 struct Material {
@@ -101,6 +174,29 @@ struct Material {
     masks: array<vec4<f32>, 3>,
     facing: array<vec4<f32>, 2>,
     facing_range: vec4<f32>,
+    // Phase 2A+2B extensions:
+    // Complex: [metalness_tex, self_illum_mask, tint_mask, detail_tex]
+    // Parallax: [g_tColor (L0), g_tLayer0Mask, g_tLayer1Color, g_tLayer2Color]
+    tex3: vec4<u32>,
+    // Complex: [detail_mask_tex, normal_detail_tex, detail_mode (0..4), tint_mask_use_const (0/1)]
+    // Parallax: [g_tTintMask, layer2_cubemap_slot (or NONE), tint_mask_use_const (0/1), transmissive_mask_tex (or NONE)]
+    tex4: vec4<u32>,
+    // Environment: [puddle_height, puddle_roughness, puddle_softness, puddle_strength]
+    // Complex: [metalness_const, ao_scale, detail_blend_factor, detail_blend_to_full]
+    // Parallax: [l1_offset / 1024, l2_offset / 1024, l1_refract, l2_refract]
+    pbr: vec4<f32>,
+    // Environment: [wetness_strength, darkening_1, darkening_2, darkening_3]
+    // Complex: [emissive_rgb = exp2(brightness)*scale*linear_tint, albedo_factor]
+    // Parallax: [l1_emissive_tint * l1_emissive_level, metalness_const]
+    emissive: vec4<f32>,
+    // Environment: [sediment_r, sediment_g, sediment_b, sediment_opacity]
+    // Complex: [self_illum_scroll_x, self_illum_scroll_y, detail_normal_strength, 0]
+    // Parallax: [l2_emissive_tint * l2_emissive_level, l2_emissive_fresnel]
+    emissive2: vec4<f32>,
+    // Environment: [edge_strength, edge_spread, edge_softness, vertical_puddles (0/1)]
+    // Complex: [roughness_scale, roughness_bias, tint_mask_const, 0]
+    // Parallax: [l1_blur_min, l1_blur_max, l2_blur_min, l2_blur_max] (tint_mask_const in tint2.x)
+    parallax_blur: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -115,7 +211,11 @@ struct Material {
 @group(1) @binding(8) var probe_irradiance: texture_3d<f32>;
 @group(1) @binding(9) var probe_shadows: texture_3d<f32>;
 @group(1) @binding(10) var<storage, read> probe_volumes: array<ProbeVolume>;
-@group(1) @binding(11) var<storage, read> slot_probes: array<u32>;
+@group(1) @binding(11) var<storage, read> slot_lists: array<u32>;
+@group(1) @binding(12) var<storage, read> env_maps: array<EnvMapVolume>;
+@group(1) @binding(13) var env_cube_array: texture_cube_array<f32>;
+@group(1) @binding(14) var<storage, read> indoor_lights: array<IndoorLight>;
+@group(1) @binding(15) var parallax_cubes: binding_array<texture_cube<f32>>;
 
 struct Varyings {
     @builtin(position) clip: vec4<f32>,
@@ -126,9 +226,10 @@ struct Varyings {
     @location(4) lightmap_uv: vec2<f32>,
     @location(5) color: vec4<f32>,
     @location(6) paint: vec4<f32>,
-    @location(7) @interpolate(flat) material: u32,
-    @location(8) @interpolate(flat) lit: u32,
-    @location(9) @interpolate(flat) probe_range: vec2<u32>,
+    // x: material index, y: lit flag (0/1), z: light_offset, w: light_count
+    @location(7) @interpolate(flat) draw_meta: vec4<u32>,
+    // x: probe_offset, y: probe_count, z: env_offset, w: env_count
+    @location(8) @interpolate(flat) vol_ranges: vec4<u32>,
 }
 
 fn pair(word: u32) -> vec2<f32> {
@@ -164,10 +265,10 @@ fn vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Var
     }
     out.uv = vec4<f32>(uv0, uv1);
     out.lightmap_uv = vec2<f32>(0.0);
-    out.lit = 0u;
+    var lit = 0u;
     if slot.lightmap != NONE {
         out.lightmap_uv = unpack2x16unorm(geometry[slot.lightmap + v]);
-        out.lit = 1u;
+        lit = 1u;
     }
     out.color = vec4<f32>(1.0);
     if slot.colors != NONE {
@@ -177,8 +278,8 @@ fn vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Var
     if slot.paint != NONE {
         out.paint = unpack4x8unorm(geometry[slot.paint + v]);
     }
-    out.material = slot.material;
-    out.probe_range = vec2<u32>(slot.probe_offset, slot.probe_count);
+    out.draw_meta = vec4<u32>(slot.material, lit, slot.light_offset, slot.light_count);
+    out.vol_ranges = vec4<u32>(slot.probe_offset, slot.probe_count, slot.env_offset, slot.env_count);
     return out;
 }
 
@@ -201,6 +302,21 @@ fn sample_tex(t: u32, at: Uv, default_value: vec4<f32>) -> vec4<f32> {
         return default_value;
     }
     return textureSampleGrad(textures[t], material_sampler, at.uv, at.dx, at.dy);
+}
+
+fn sample_tex_bias(t: u32, at: Uv, mip_bias: f32, default_value: vec4<f32>) -> vec4<f32> {
+    if t == NONE {
+        return default_value;
+    }
+    let s = exp2(clamp(mip_bias, 0.0, 8.0));
+    return textureSampleGrad(textures[t], material_sampler, at.uv, at.dx * s, at.dy * s);
+}
+
+fn pick_uv(a: Uv, b: Uv, use_b: bool) -> Uv {
+    if use_b {
+        return b;
+    }
+    return a;
 }
 
 fn layer_uv(mi: u32, layer: u32, set2: bool, uv0: Uv, uv1: Uv) -> Uv {
@@ -236,8 +352,12 @@ fn linear_depth_m(rev_depth: f32) -> f32 {
     return (near * far) / max(near + rev_depth * (far - near), 1e-6);
 }
 
+fn source_direction(d: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(d.z, d.x, d.y);
+}
+
 fn sky_direction(d: vec3<f32>) -> vec3<f32> {
-    let source = vec3<f32>(d.z, d.x, d.y);
+    let source = source_direction(d);
     let c = frame.probe_info.y;
     let s = frame.probe_info.z;
     return vec3<f32>(c * source.x + s * source.y, -s * source.x + c * source.y, source.z);
@@ -347,6 +467,18 @@ fn min3(v: vec3<f32>) -> f32 {
     return min(v.x, min(v.y, v.z));
 }
 
+fn linear_to_srgb_vec(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+fn srgb_to_linear_vec(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow(max((c + 0.055) / 1.055, vec3<f32>(1e-6)), vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
 struct ProbeSample {
     irradiance: vec3<f32>,
     shadows: vec4<f32>,
@@ -355,13 +487,13 @@ struct ProbeSample {
 
 fn sample_probes(world: vec3<f32>, normal: vec3<f32>, range: vec2<u32>) -> ProbeSample {
     var p = ProbeSample(vec3<f32>(0.0), vec4<f32>(0.0), 0.0);
-    let n = vec3<f32>(normal.z, normal.x, normal.y);
+    let n = source_direction(normal);
     let end = range.x + range.y;
     for (var k = range.x; k < end; k++) {
         if p.coverage > 0.99 {
             break;
         }
-        let v = probe_volumes[slot_probes[k]];
+        let v = probe_volumes[slot_lists[k]];
         let local = (v.to_local * vec4<f32>(world, 1.0)).xyz;
         let from_min = clamp((local + v.bounds_extend.xyz) * v.inverse_edge.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
         let from_max = clamp((1.0 - local + v.bounds_extend.xyz) * v.inverse_edge.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
