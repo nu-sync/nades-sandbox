@@ -184,7 +184,9 @@ impl Demo {
                 let mut inputs = Vec::new();
                 let yaw = r.angles[1].to_radians();
                 let (ahead, right) = (r.velocity[0] * yaw.cos() + r.velocity[1] * yaw.sin(), r.velocity[0] * yaw.sin() - r.velocity[1] * yaw.cos());
-                for (input, on) in [(Input::Forward, ahead > MOVING), (Input::Back, ahead < -MOVING), (Input::Left, right < -MOVING), (Input::Right, right > MOVING), (Input::Jump, r.tick <= jumped_until), (Input::Crouch, r.ducking), (Input::Walk, r.walking)] {
+                // in the air a key moves the player far less than on the ground
+                let moving = if r.airborne { MOVING_IN_AIR } else { MOVING };
+                for (input, on) in [(Input::Forward, ahead > moving), (Input::Back, ahead < -moving), (Input::Left, right < -moving), (Input::Right, right > moving), (Input::Jump, r.tick <= jumped_until), (Input::Crouch, r.ducking), (Input::Walk, r.walking)] {
                     if on {
                         inputs.push(input);
                     }
@@ -231,6 +233,11 @@ impl Demo {
             (false, s) if s > 60.0 => Movement::Walk,
             _ => Movement::Stand,
         };
+        // the speed along the view goes into the scene when it is not the movement's own: a jump-throw with forward
+        // held (W jump-throw) leaves at the air's 30, which carries the grenade further than a plain one (S71)
+        let yaw = at.angles[1].to_radians();
+        let ahead = at.velocity[0] * yaw.cos() + at.velocity[1] * yaw.sin();
+        let forward_jump = movement == Movement::Jumpthrow && ahead > MOVING_IN_AIR && ahead <= MOVING;
         // a jump-throw's feet are where it takes off
         let stood = if jump { raw[..=release].iter().rev().find(|r| !r.airborne).unwrap_or(at) } else { at };
         let release_after = if jump { nades_physics::JUMPTHROW_RELEASE_T } else { 0.0 };
@@ -246,15 +253,17 @@ impl Demo {
         let origin = around.iter().map(|t| t.tick).min().map_or(first, |t| t.min(first));
         let lead = f64::from(first - origin) * self.tick_seconds;
         let label = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             thrown.player.as_deref().map(|p| format!("{p}: ")).unwrap_or_default(),
             thrown.grenade.name(),
+            if forward_jump { ", W jump-throw" } else { "" },
             thrown.round.map(|r| format!(", round {r}{}", thrown.round_seconds.map(|s| format!(" at {}:{:02}", s.max(0.0) as u32 / 60, s.max(0.0) as u32 % 60)).unwrap_or_default())).unwrap_or_default()
         );
         let throw = SceneThrow {
             crouch: at.ducked,
             movement,
             click,
+            speed: said_speed(movement, ahead),
             // the scene's clock begins with the track, or with the earliest of the others' throws still on the map
             start: round(lead + (-samples[0].t - release_after).max(0.0), 6),
             label: Some(label),
@@ -299,6 +308,22 @@ const FIRE_LASTS: f64 = 7.5;
 
 /// The speed along or across the view, units a second, from which a direction key reads as held.
 const MOVING: f64 = 40.0;
+
+/// The same in the air, where a key gives at most 30 from a standstill (`sv_air_max_wishspeed`).
+const MOVING_IN_AIR: f64 = 15.0;
+
+/// How far the speed along the view may be from the movement's own, units a second, and still go unsaid.
+const OWN_SPEED: f64 = 5.0;
+
+/// The speed along the view a scene's throw says, units a second to a tenth: none when it is the movement's own.
+fn said_speed(movement: Movement, ahead: f64) -> Option<f64> {
+    let own = match movement {
+        Movement::Stand | Movement::Jumpthrow => 0.0,
+        Movement::Walk => nades_physics::WALK_SPEED,
+        Movement::Run | Movement::RunJumpthrow => nades_physics::RUN_SPEED,
+    };
+    ((ahead - own).abs() > OWN_SPEED).then(|| (ahead * 10.0).round() / 10.0)
+}
 
 /// The grenades in the hand.
 const HELD: [&str; 6] = ["CSmokeGrenade", "CFlashbang", "CHEGrenade", "CMolotovGrenade", "CIncendiaryGrenade", "CDecoyGrenade"];
@@ -474,4 +499,20 @@ pub fn glove_name(index: i64) -> Option<&'static str> {
 /// A scene file's text with a sample a line: a track is a thousand samples, which pretty-printed is a line a number.
 pub fn scene_text(scene: &Scene) -> String {
     serde_json::to_string(scene).expect("a scene serializes").replace("{\"t\":", "\n  {\"t\":").replace("\"throws\":[{", "\n \"throws\":[{").replace("\"player\":{", "\n \"player\":{").replace("\"flight\":[", "\n \"flight\":[").replace("\"samples\":[", "\n \"samples\":[") + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_throw_says_its_speed_when_it_is_not_the_movements_own() {
+        // a jump-throw with forward held leaves at the air's 30 (S71); a plain one, and a full run, say nothing
+        assert_eq!(said_speed(Movement::Jumpthrow, 29.96), Some(30.0));
+        assert_eq!(said_speed(Movement::Jumpthrow, 1.2), None);
+        assert_eq!(said_speed(Movement::Jumpthrow, -30.0), Some(-30.0));
+        assert_eq!(said_speed(Movement::Run, nades_physics::RUN_SPEED - 3.0), None);
+        assert_eq!(said_speed(Movement::Run, 206.34), Some(206.3));
+        assert_eq!(said_speed(Movement::Stand, 44.4), Some(44.4));
+    }
 }
