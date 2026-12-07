@@ -116,6 +116,12 @@ struct Args {
     packs: Option<PathBuf>,
     quality: Option<nades_render::Quality>,
     debug: Option<nades_render::map::DebugView>,
+    tactical: bool,
+    flash_hold_seconds: Option<f64>,
+    show_players: Option<bool>,
+    xray_players: Option<bool>,
+    show_hud: Option<bool>,
+    frame_active: bool,
 }
 
 pub(crate) fn render_quality(q: nades_control::Quality) -> nades_render::Quality {
@@ -165,6 +171,22 @@ fn args() -> Result<Args> {
             "--throw" => args.throw = Some(it.next().and_then(|n| n.parse().ok()).context("--throw needs a throw's index in the scene")?),
             "--arcs" => args.arcs = true,
             "--report" => args.report = true,
+            "--tactical" => args.tactical = true,
+            "--flash-hold" => {
+                args.flash_hold_seconds = Some(
+                    it.next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|s| s.is_finite() && (0.0..=10.0).contains(s))
+                        .context("--flash-hold needs seconds in 0–10")?,
+                );
+            }
+            "--players" => args.show_players = Some(true),
+            "--no-players" => args.show_players = Some(false),
+            "--xray" => args.xray_players = Some(true),
+            "--no-xray" => args.xray_players = Some(false),
+            "--hud" => args.show_hud = Some(true),
+            "--no-hud" => args.show_hud = Some(false),
+            "--frame-active" => args.frame_active = true,
             "--ui" => shell::set_shown(true),
             "--render-video" => args.video_request = Some(it.next().context("--render-video needs a request file")?.into()),
             "--control-stdio" => args.control_stdio = true,
@@ -248,11 +270,49 @@ fn run() -> Result<()> {
     if let (Some(frames), Some(scene)) = (args.bench_offscreen, &args.scene) {
         let setpos = args.setpos.zip(args.setang).map(|(p, a)| (p, a, args.eye.unwrap_or(64.0)));
         let size = args.size.unwrap_or(((WINDOW.0 * EXPECTED_SCALE) as u32, (WINDOW.1 * EXPECTED_SCALE) as u32));
-        return offscreen::bench(offscreen::Shot { scene, time: args.time.unwrap_or(0.0), view: args.view, throw: args.throw, setpos, fov: args.fov, arcs: false, size, quality: default_quality, out: Path::new("") }, frames, WARM_UP_FRAMES);
+        return offscreen::bench(
+            offscreen::Shot {
+                scene,
+                time: args.time.unwrap_or(0.0),
+                view: args.view,
+                throw: args.throw,
+                setpos,
+                fov: args.fov,
+                arcs: false,
+                size,
+                quality: default_quality,
+                tactical: args.tactical,
+                flash_hold_seconds: args.flash_hold_seconds,
+                show_players: args.show_players,
+                xray_players: args.xray_players,
+                show_hud: args.show_hud,
+                frame_active: args.frame_active,
+                out: Path::new(""),
+            },
+            frames,
+            WARM_UP_FRAMES,
+        );
     }
     if let (Some(out), Some(scene)) = (&args.render, &args.scene) {
         let setpos = args.setpos.zip(args.setang).map(|(p, a)| (p, a, args.eye.unwrap_or(64.0)));
-        return offscreen::render(offscreen::Shot { scene, time: args.time.unwrap_or(0.0), view: args.view, throw: args.throw, setpos, fov: args.fov, arcs: args.arcs, size: args.size.unwrap_or((1138, 640)), quality: default_quality, out });
+        return offscreen::render(offscreen::Shot {
+            scene,
+            time: args.time.unwrap_or(0.0),
+            view: args.view,
+            throw: args.throw,
+            setpos,
+            fov: args.fov,
+            arcs: args.arcs,
+            size: args.size.unwrap_or((1138, 640)),
+            quality: default_quality,
+            tactical: args.tactical,
+            flash_hold_seconds: args.flash_hold_seconds,
+            show_players: args.show_players,
+            xray_players: args.xray_players,
+            show_hud: args.show_hud,
+            frame_active: args.frame_active,
+            out,
+        });
     }
     if let Some(out) = &args.render {
         return render_offscreen(&args, default_quality, out);
@@ -918,8 +978,9 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Command(request) => {
                 if !self.control.as_ref().is_some_and(Control::connected) { self.detach(event_loop); return; }
                 let allowed = self.control.as_ref().expect("connected control").begin(&request);
+                let id = request.id;
                 let result = allowed.and_then(|()| self.command(event_loop, request.command));
-                self.send(event_loop, AppMessage::Reply { id: request.id, result });
+                self.send(event_loop, AppMessage::Reply { id, result });
             }
         }
     }

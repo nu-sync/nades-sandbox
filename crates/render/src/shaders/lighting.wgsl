@@ -378,19 +378,33 @@ fn evaluate_indoor_lights(
     return acc;
 }
 
-// Dynamic throw point light (fire, flash, HE): three.js PointLight diffuse Lambert / pi.
+// Dynamic throw point lights (fire, flash, HE, up to 8): three.js PointLight diffuse Lambert / pi.
 fn evaluate_throw_point_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    if frame.point.w <= 0.0 {
+    let count = min(frame.point_meta.x, 8u);
+    if count == 0u {
         return vec3<f32>(0.0);
     }
-    let to_light = frame.point.xyz - world;
-    let dist_m = length(to_light);
-    let d = dist_m / frame.point_falloff.y;
-    var falloff = 1.0 / max(pow(d, frame.point_falloff.x), 0.01);
-    if frame.point_color.w > 0.0 {
-        let edge = clamp(1.0 - pow(d / frame.point_color.w, 4.0), 0.0, 1.0);
-        falloff *= edge * edge;
+    var acc = vec3<f32>(0.0);
+    for (var i = 0u; i < count; i++) {
+        let pt = frame.points[i];
+        if pt.w <= 0.0 {
+            continue;
+        }
+        let col = frame.point_colors[i];
+        let fall = frame.point_falloffs[i];
+        let to_light = pt.xyz - world;
+        let dist_m = length(to_light);
+        let d = dist_m / fall.y;
+        if col.w > 0.0 && d >= col.w {
+            continue;
+        }
+        var falloff = 1.0 / max(pow(d, fall.x), 0.01);
+        if col.w > 0.0 {
+            let edge = clamp(1.0 - pow(d / col.w, 4.0), 0.0, 1.0);
+            falloff *= edge * edge;
+        }
+        let l_dir = to_light / max(dist_m, 1e-6);
+        acc += col.rgb * (pt.w * falloff * max(dot(n, l_dir), 0.0) * 0.318309886);
     }
-    let l_dir = to_light / max(dist_m, 1e-6);
-    return frame.point_color.rgb * (frame.point.w * falloff * max(dot(n, l_dir), 0.0) * 0.318309886);
+    return acc;
 }

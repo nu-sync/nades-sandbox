@@ -32,7 +32,7 @@ use wgpu::util::DeviceExt as _;
 
 use crate::post::{self, HDR_FORMAT};
 use crate::quality::{Quality, QualityConfig};
-use crate::smoke::{Composite, Pong, SmokeLight};
+use crate::smoke::{Composite, Pong, SMOKE_DEPTH_FORMAT, SmokeLight};
 use crate::throw::{ThrowLayer, ThrowTargets, to_scene};
 use crate::upload;
 use crate::view::{INCH, SkyPlacement, View};
@@ -136,6 +136,9 @@ struct GpuMaterial {
     parallax_blur: [f32; 4],
 }
 
+/// Maximum dynamic throw point lights (fires, flashes, HEs) evaluated per frame.
+pub const MAX_THROW_LIGHTS: usize = 8;
+
 /// `shaders/common.wgsl`'s Frame: what one pass (the map's, or the 3D skybox's) draws with.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -159,9 +162,10 @@ struct FrameUniform {
     shadow_mask: [f32; 4],
     probe_info: [f32; 4],
     quality_flags: [u32; 4],
-    point: [f32; 4],
-    point_color: [f32; 4],
-    point_falloff: [f32; 4],
+    point_meta: [u32; 4],
+    points: [[f32; 4]; MAX_THROW_LIGHTS],
+    point_colors: [[f32; 4]; MAX_THROW_LIGHTS],
+    point_falloffs: [[f32; 4]; MAX_THROW_LIGHTS],
 }
 
 /// One light probe volume, as `shaders/common.wgsl` reads it.
@@ -491,11 +495,15 @@ pub struct Targets {
     refract_group: wgpu::BindGroup,
     /// Scene color + resolved depth as the smoke composite reads them.
     scene_group: wgpu::BindGroup,
-    /// Resolved depth as fire sprites and ground patches read it.
+    /// Single-sample smoke opaque-front reversed-Z depth (`R16Float`, written by Pass 6 smoke, read by post-smoke fire/X-ray).
+    smoke_depth_view: wgpu::TextureView,
+    /// Resolved depth + zero smoke placeholder for fire/X-ray when no smoke ran.
     throw: ThrowTargets,
-    /// Ping-pong targets for 2+ simultaneous smoke clouds.
+    /// Resolved depth + `smoke_depth_view` for fire/X-ray composited after smoke.
+    throw_with_smoke: ThrowTargets,
+    /// Ping-pong targets for 2+ disjoint smoke clusters.
     pong: Pong,
-    /// True when the composite pass wrote to `post.hdr_view`; false when no smoke ran and `post` reads `scene_resolved` directly.
+    /// True when post-processing reads `post.hdr_view`; false when it reads `scene_resolved_view` directly.
     use_hdr: std::cell::Cell<bool>,
 }
 
@@ -602,12 +610,37 @@ pub struct PointLight {
     pub decay: f32,
 }
 
-/// What a frame draws of the scene's throws beyond what [`Map::throw`] and [`Map::composite`] hold: the effects' light
-/// on the map, and how many jittered frames the target has averaged.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// What a frame draws of the scene's throws beyond what [`Map::throw`] and [`Map::composite`] hold: the effects' lights
+/// on the map (up to [`MAX_THROW_LIGHTS`]), and how many jittered frames the target has averaged.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FrameEffects {
+    /// Legacy single strongest effect light; combined with `lights` (deduplicated) up to [`MAX_THROW_LIGHTS`].
     pub light: Option<PointLight>,
+    /// Simultaneous dynamic effect lights (multiple fires, flashes, HEs), evaluated up to [`MAX_THROW_LIGHTS`].
+    pub lights: Vec<PointLight>,
     pub accumulated: u32,
+}
+
+impl FrameEffects {
+    /// Collects active point lights from `light` and `lights` (deduplicating exact matches and skipping zero-intensity
+    /// lights), capped at [`MAX_THROW_LIGHTS`].
+    fn active_lights(&self) -> Vec<PointLight> {
+        let mut out = Vec::with_capacity(self.lights.len().saturating_add(1).min(MAX_THROW_LIGHTS));
+        if let Some(l) = self.light
+            && l.intensity > 0.0
+        {
+            out.push(l);
+        }
+        for &l in &self.lights {
+            if out.len() >= MAX_THROW_LIGHTS {
+                break;
+            }
+            if l.intensity > 0.0 && !out.contains(&l) {
+                out.push(l);
+            }
+        }
+        out
+    }
 }
 
 impl Map {
@@ -1587,7 +1620,7 @@ impl Map {
             size,
             HDR_FORMAT,
             1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
         );
         let scene_resolved_view = scene_resolved.create_view(&Default::default());
         let scene_msaa_view = (msaa > 1).then(|| mk_tex("scene msaa", size, HDR_FORMAT, msaa, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()));
@@ -1684,7 +1717,16 @@ impl Map {
 
         let post = self.post.targets(device, queue, size, &scene_resolved_view);
         let scene_group = self.composite.scene_group(device, &scene_resolved_view, &resolved_depth_view);
+        let smoke_depth_view = mk_tex(
+            "smoke depth",
+            size,
+            SMOKE_DEPTH_FORMAT,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+        .create_view(&Default::default());
         let throw = self.throw.targets(device, &resolved_depth_view);
+        let throw_with_smoke = self.throw.targets_with_smoke(device, &resolved_depth_view, &smoke_depth_view);
         Targets {
             post,
             scene_resolved,
@@ -1698,7 +1740,9 @@ impl Map {
             ao_read_group,
             refract_group,
             scene_group,
+            smoke_depth_view,
             throw,
+            throw_with_smoke,
             pong: Pong::default(),
             use_hdr: std::cell::Cell::new(false),
         }
@@ -1717,7 +1761,7 @@ impl Map {
         light: &PassLight,
         size: (u32, u32),
         seconds: f32,
-        point: Option<&PointLight>,
+        lights: &[PointLight],
         debug: DebugView,
         prepass_active: bool,
     ) -> FrameUniform {
@@ -1730,6 +1774,20 @@ impl Map {
             None => ([1.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, light.shadow_width]),
         };
         let f = &light.fog;
+        let mut points = [[0.0f32; 4]; MAX_THROW_LIGHTS];
+        let mut point_colors = [[0.0f32; 4]; MAX_THROW_LIGHTS];
+        let mut point_falloffs = [[1.0, INCH, 0.0, 0.0]; MAX_THROW_LIGHTS];
+        let mut point_count = 0usize;
+        for p in lights.iter().take(MAX_THROW_LIGHTS) {
+            if p.intensity <= 0.0 {
+                continue;
+            }
+            let at = to_scene(glam::DVec3::new(p.at.x.into(), p.at.y.into(), p.at.z.into()));
+            points[point_count] = [at.x, at.y, at.z, p.intensity];
+            point_colors[point_count] = [p.color[0], p.color[1], p.color[2], p.distance];
+            point_falloffs[point_count] = [p.decay, INCH, 0.0, 0.0];
+            point_count += 1;
+        }
         FrameUniform {
             view_proj: view_proj.to_cols_array(),
             inverse_view_proj: view_proj.inverse().to_cols_array(),
@@ -1750,12 +1808,10 @@ impl Map {
             shadow_mask: std::array::from_fn(|c| if light.lightmaps.and_then(|l| l.sun_channel) == Some(c as u8) { 1.0 } else { 0.0 }),
             probe_info: [light.probes as f32, sky_yaw.cos(), sky_yaw.sin(), light.env_maps as f32],
             quality_flags: [self.quality.shader_flags(), debug.as_u32(), u32::from(prepass_active), light.indoor_lights as u32],
-            point: point.map_or([0.0; 4], |p| {
-                let at = to_scene(glam::DVec3::new(p.at.x.into(), p.at.y.into(), p.at.z.into()));
-                [at.x, at.y, at.z, p.intensity]
-            }),
-            point_color: point.map_or([0.0; 4], |p| [p.color[0], p.color[1], p.color[2], p.distance]),
-            point_falloff: [point.map_or(1.0, |p| p.decay), INCH, 0.0, 0.0],
+            point_meta: [point_count as u32, 0, 0, 0],
+            points,
+            point_colors,
+            point_falloffs,
         }
     }
 
@@ -1793,8 +1849,9 @@ impl Map {
         let uses_ao = self.quality.uses_ao();
         let msaa_active = targets.scene_msaa_view.is_some();
 
-        queue.write_buffer(&self.map_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(view, aspect, &self.map_light, size, seconds, effects.light.as_ref(), debug, uses_ao)));
-        queue.write_buffer(&self.sky_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(&sky_view, aspect, &self.sky_light, size, seconds, None, debug, false)));
+        let active_lights = effects.active_lights();
+        queue.write_buffer(&self.map_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(view, aspect, &self.map_light, size, seconds, &active_lights, debug, uses_ao)));
+        queue.write_buffer(&self.sky_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(&sky_view, aspect, &self.sky_light, size, seconds, &[], debug, false)));
 
         if let Some(ao) = &targets.ao {
             let tan_half_y = (view.fov_y * 0.5).tan();
@@ -1995,8 +2052,11 @@ impl Map {
             cpass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
         }
 
-        // Pass 5: Refractive Water, Fresnel Glass, Map Effects, and Throw Fire on resolved single-sample HDR.
-        if any_refract || any_effects || throw_effects {
+        // Pass 5: Refractive Water, Fresnel Glass, Map Effects, and (when no smoke is active) Throw Fire/X-ray
+        // on resolved single-sample HDR. When smoke IS active, Throw Fire/X-ray runs AFTER Pass 6 against
+        // max(scene_depth, smoke_depth) so fire in front of smoke stays visible and fire behind smoke is occluded.
+        let draw_throw_effects_now = throw_effects && !smoke_active;
+        if any_refract || any_effects || draw_throw_effects_now {
             if any_refract
                 && let Some(scene_copy) = &targets.scene_copy
             {
@@ -2037,30 +2097,64 @@ impl Map {
                     pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
                 }
             }
-            if throw_effects {
+            if draw_throw_effects_now {
                 self.throw.draw_effects(&mut pass, &targets.throw);
             }
         }
     }
 
     /// The composite: the resolved scene [`Map::render_scene`] left, through the smoke's `accumulated`-th
-    /// jittered sample, averaged into `post.hdr_view`. Skipped completely when no smoke is active.
+    /// jittered sample, averaged into `post.hdr_view`, followed by post-smoke fire & tactical X-ray when active.
     pub fn render_composite(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, accumulated: u32) {
         self.render_composite_samples(queue, encoder, targets, view, accumulated, 1);
     }
 
-    /// Runs `samples` consecutive jittered smoke samples inside a single command encoder and submission.
+    /// Runs `samples` consecutive jittered smoke samples inside a single command encoder and submission, then
+    /// composites post-smoke fire and tactical X-ray effects against `max(scene_depth, smoke_depth)` when active.
     pub fn render_composite_samples(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, start_accumulated: u32, samples: u32) {
         if !self.composite.any() || !self.composite.has_noise() {
             targets.use_hdr.set(false);
             return;
         }
-        targets.use_hdr.set(true);
         let size = targets.size();
         let samples = samples.clamp(1, crate::smoke::ACCUMULATE);
         self.composite.prepare_samples(queue, view, size, samples);
         for k in 0..samples {
-            self.composite.encode_sample(encoder, &targets.post.hdr_view, &targets.scene_group, &targets.pong, start_accumulated + k, k, view, size);
+            self.composite.encode_sample(
+                encoder,
+                &targets.post.hdr_view,
+                &targets.smoke_depth_view,
+                &targets.scene_group,
+                &targets.pong,
+                start_accumulated + k,
+                k,
+                view,
+                size,
+            );
+        }
+        if self.throw.has_effects() {
+            // Blit pure accumulated smoke into scene_resolved and draw depth-ordered fire/X-ray on top, keeping
+            // post.hdr_view uncorrupted for progressive multi-frame smoke accumulation in the live window.
+            encoder.copy_texture_to_texture(
+                targets.post.hdr.as_image_copy(),
+                targets.scene_resolved.as_image_copy(),
+                wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            );
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post-smoke effects"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.scene_resolved_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            self.throw.draw_effects(&mut pass, &targets.throw_with_smoke);
+            targets.use_hdr.set(false);
+        } else {
+            targets.use_hdr.set(true);
         }
     }
 
@@ -2801,7 +2895,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Slot>(), 208);
         assert_eq!(std::mem::size_of::<GpuEnvMapVolume>(), 176);
         assert_eq!(std::mem::size_of::<GpuIndoorLight>(), 112);
-        assert_eq!(std::mem::size_of::<FrameUniform>(), 496);
+        assert_eq!(std::mem::size_of::<FrameUniform>(), 848);
     }
 
     #[test]
@@ -2855,5 +2949,64 @@ mod tests {
         assert_eq!(world.cube_color[1], 0.0, "no cubemap fog");
         let sky = fog_values(Some(&gradient), None, FogSpace { distance: 1.0 / 16.0, height: 0.0 }, 1024);
         assert!((sky.gradient[2] - 16.0 * 0.01).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frame_effects_combines_deduplicates_and_caps_point_lights() {
+        let mk = |x: f32, intensity: f32| PointLight { at: Vec3::new(x, 0.0, 0.0), color: [1.0, 0.5, 0.1], intensity, distance: 350.0, decay: 2.0 };
+        let l0 = mk(0.0, 10.0);
+        let l1 = mk(100.0, 20.0);
+        let zero = mk(200.0, 0.0);
+        let fx = FrameEffects { light: Some(l0), lights: vec![l0, zero, l1], accumulated: 0 };
+        assert_eq!(fx.active_lights(), vec![l0, l1]);
+
+        let many = FrameEffects { light: None, lights: (0..12).map(|i| mk(i as f32 * 50.0, 5.0)).collect(), accumulated: 0 };
+        assert_eq!(many.active_lights().len(), MAX_THROW_LIGHTS);
+        assert!(FrameEffects::default().active_lights().is_empty());
+    }
+
+    #[test]
+    fn wgsl_shaders_and_shared_pipelines_validate_on_gpu() {
+        let Ok(gpu) = crate::Gpu::new(crate::instance(), None) else {
+            return;
+        };
+        let map_src = format!("{}\n{}\n{}", include_str!("shaders/common.wgsl"), include_str!("shaders/lighting.wgsl"), include_str!("shaders/map.wgsl"));
+        let trans_src = format!("{}\n{}\n{}", include_str!("shaders/common.wgsl"), include_str!("shaders/lighting.wgsl"), include_str!("shaders/transparent.wgsl"));
+        let pre_src = format!("{}\n{}", include_str!("shaders/common.wgsl"), include_str!("shaders/prepass.wgsl"));
+        let map_mod = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("map"), source: wgpu::ShaderSource::Wgsl(map_src.into()) });
+        let _trans_mod = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("transparent"), source: wgpu::ShaderSource::Wgsl(trans_src.into()) });
+        let _pre_mod = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("prepass"), source: wgpu::ShaderSource::Wgsl(pre_src.into()) });
+
+        // Validate FrameUniform (848 B, 8 dynamic point lights) against common.wgsl's Frame via sky pipeline creation
+        let frame_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<FrameUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+        let scene_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky scene"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture_type(wgpu::TextureViewDimension::Cube, true), count: None },
+                sampler(6),
+            ],
+        });
+        let sky_pl = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky"),
+            bind_group_layouts: &[Some(&frame_layout), Some(&scene_layout)],
+            immediate_size: 0,
+        });
+        let _sky_pipe = make_sky_pipeline(&gpu.device, &sky_pl, &map_mod, 1);
+
+        let _smoke = crate::smoke::SharedSmoke::new(&gpu.device);
+        let _throw_1x = crate::throw::SharedThrow::new(&gpu.device, &gpu.queue, 1);
+        let _throw_4x = crate::throw::SharedThrow::new(&gpu.device, &gpu.queue, 4);
     }
 }

@@ -300,7 +300,7 @@ impl Effects {
     pub fn targets(&self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32), scene: &wgpu::TextureView) -> Targets {
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let stored = wgpu::TextureUsages::STORAGE_BINDING | attachment;
-        let hdr = texture(device, "hdr", size, HDR_FORMAT, attachment);
+        let hdr = texture(device, "hdr", size, HDR_FORMAT, attachment | wgpu::TextureUsages::COPY_SRC);
         let hdr_view = hdr.create_view(&Default::default());
         let adapts = self.look.adapt[0] > 0.0;
         let luminance = adapts.then(|| (texture(device, "luminance", (64, 36), HDR_FORMAT, stored).create_view(&Default::default()), (64, 36)));

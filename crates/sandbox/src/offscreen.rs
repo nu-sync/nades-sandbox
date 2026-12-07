@@ -22,9 +22,13 @@ pub struct Staged {
     pub map: Map,
     pub targets: Targets,
     pub placed: Vec<Placed>,
+    pub players: Vec<nades_control::scene::ScenePlayer>,
+    pub bomb: Vec<nades_control::scene::BombSample>,
     pub collider: Option<nades_scene::collider::Collider>,
     /// The throw whose tracked player the next frames look through: what they hold is drawn in their hands.
     pub pov: Option<usize>,
+    /// Tactical rendering options applied to each frame.
+    pub frame_options: sim::FrameOptions,
 }
 
 /// Puts `scene`'s map on the GPU for frames of `size`, and simulates its throws against the map's collider.
@@ -79,7 +83,17 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
         let arcs: Vec<_> = placed.iter().enumerate().map(|(k, (b, _))| b.arc(strong == Some(k))).collect();
         map.throw.set_arcs(&gpu.device, &arcs);
     }
-    Ok(Staged { gpu, map, targets, placed, collider, pov: None })
+    Ok(Staged {
+        gpu,
+        map,
+        targets,
+        placed,
+        players: scene.players.clone(),
+        bomb: scene.bomb.clone(),
+        collider,
+        pov: None,
+        frame_options: sim::FrameOptions::default(),
+    })
 }
 
 /// What a throw did, as one JSON line.
@@ -129,7 +143,8 @@ fn draw_with(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: 
 fn draw_into(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: u32, lineup_flash: Option<usize>) -> wgpu::CommandEncoder {
     let size = s.targets.size();
     let samples = if sim::smoking(&s.placed, t) { samples.max(1) } else { 1 };
-    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, s.collider.as_ref(), t, eye, size, sim::FrameOptions { accumulated: 0, lineup_flash, pov: s.pov });
+    let options = sim::FrameOptions { accumulated: 0, lineup_flash, pov: s.pov, ..s.frame_options };
+    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, &s.players, &s.bomb, s.collider.as_ref(), t, eye, size, options);
     s.map.ready_clouds(&s.gpu.device, &mut s.targets);
     let mut encoder = s.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
     s.map.render_scene(&s.gpu.queue, &mut encoder, &s.targets, eye, material_seconds, &effects);
@@ -150,6 +165,12 @@ pub struct Shot<'a> {
     pub arcs: bool,
     pub size: (u32, u32),
     pub quality: nades_render::Quality,
+    pub tactical: bool,
+    pub flash_hold_seconds: Option<f64>,
+    pub show_players: Option<bool>,
+    pub xray_players: Option<bool>,
+    pub show_hud: Option<bool>,
+    pub frame_active: bool,
     pub out: &'a Path,
 }
 
@@ -159,18 +180,37 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     let scene = Scene::parse(&text).map_err(|e| anyhow!("{}: {}", shot.scene.display(), e.message))?;
     let k = shot.throw.unwrap_or(0);
     let mut s = stage(&scene, shot.size, shot.arcs.then_some(shot.throw), shot.quality)?;
+    let flash_hold_seconds = shot.flash_hold_seconds.unwrap_or(if shot.tactical { nades_control::video::TACTICAL_FLASH_HOLD_SECONDS } else { 0.0 });
+    let show_players = shot.show_players.unwrap_or(shot.tactical || !scene.players.is_empty());
+    let xray_players = shot.xray_players.unwrap_or(shot.tactical);
+    let show_hud = shot.show_hud.unwrap_or(shot.tactical || scene.round.is_some());
+    s.frame_options = sim::FrameOptions {
+        accumulated: 0,
+        lineup_flash: None,
+        pov: None,
+        tactical: shot.tactical,
+        flash_hold_seconds,
+        show_players,
+        xray_players,
+        show_hud,
+    };
     for (i, (b, start)) in s.placed.iter().enumerate() {
         println!("{}", report(i, b, *start));
     }
     let mut eye = match shot.setpos {
         Some((setpos, [pitch, yaw], height)) => Eye::from_setpos(setpos, pitch, yaw, height),
+        None if shot.frame_active || (s.placed.is_empty() && !scene.players.is_empty()) => {
+            views::of(&crate::shot::frame_active_camera(&s.placed, &scene.players, shot.time, s.collider.as_ref()))
+        }
         None => view_camera(&s, shot.view.unwrap_or(ViewName::Orbit), k, shot.time)?,
     };
     if let Some(fov) = shot.fov {
         eye.fov_y = fov.to_radians();
     }
     // through a tracked player's eye: what they hold in their hands, and the frame carries what they hold down
-    let through = (shot.setpos.is_none() && shot.view == Some(ViewName::Player)).then_some(k).filter(|k| s.placed[*k].0.throw.player.is_some());
+    let through = (shot.setpos.is_none() && shot.view == Some(ViewName::Player))
+        .then_some(k)
+        .filter(|k| s.placed.get(*k).is_some_and(|(b, _)| b.throw.player.is_some()));
     s.pov = through;
     // warm up post-processing on a fresh device (S41), then render final scene + all smoke samples + present + HUD in one submission
     let mut encoder = draw_into(&mut s, &eye, shot.time, 0.0, nades_render::smoke::ACCUMULATE, None);
@@ -178,7 +218,13 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
         s.map.render_post(&mut encoder, &s.targets);
     }
     let active = sim::active(&s.placed, shot.time);
-    let rects = through.map(|k| sim::hud(&s.placed, k, shot.time, shot.size, true)).unwrap_or_default();
+    let rects = if let Some(k) = through {
+        sim::hud(&s.placed, k, shot.time, shot.size, true)
+    } else if show_hud || (show_players && !scene.players.is_empty()) {
+        sim::tactical_hud(&scene, shot.time, &eye, shot.size, show_players, show_hud)
+    } else {
+        Vec::new()
+    };
     let mut hud = (!rects.is_empty()).then(|| nades_render::hud::Hud::new(&s.gpu.device, crate::OFFSCREEN_FORMAT));
     let hud_verts = hud.as_mut().and_then(|h| h.prepare(&s.gpu.device, &s.gpu.queue, shot.size, &rects));
     let hud_draw = hud.as_ref().zip(hud_verts);
@@ -199,8 +245,25 @@ pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize) -> Result<()> {
     let scene = Scene::parse(&text).map_err(|e| anyhow!("{}: {}", shot.scene.display(), e.message))?;
     let (width, height) = shot.size;
     let mut s = stage(&scene, shot.size, None, shot.quality)?;
+    let flash_hold_seconds = shot.flash_hold_seconds.unwrap_or(if shot.tactical { nades_control::video::TACTICAL_FLASH_HOLD_SECONDS } else { 0.0 });
+    let show_players = shot.show_players.unwrap_or(shot.tactical || !scene.players.is_empty());
+    let xray_players = shot.xray_players.unwrap_or(shot.tactical);
+    let show_hud = shot.show_hud.unwrap_or(shot.tactical || scene.round.is_some());
+    s.frame_options = sim::FrameOptions {
+        accumulated: 0,
+        lineup_flash: None,
+        pov: None,
+        tactical: shot.tactical,
+        flash_hold_seconds,
+        show_players,
+        xray_players,
+        show_hud,
+    };
     let mut eye = match shot.setpos {
         Some((setpos, [pitch, yaw], height)) => Eye::from_setpos(setpos, pitch, yaw, height),
+        None if shot.frame_active || (s.placed.is_empty() && !scene.players.is_empty()) => {
+            views::of(&crate::shot::frame_active_camera(&s.placed, &scene.players, shot.time, s.collider.as_ref()))
+        }
         None => view_camera(&s, shot.view.unwrap_or(ViewName::Orbit), shot.throw.unwrap_or(0), shot.time)?,
     };
     if let Some(fov) = shot.fov {
@@ -362,6 +425,20 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         std::thread::spawn(move || crate::assets::sight(&map))
     });
     let mut s = stage(&request.scene, (width, height), request.arcs.then_some(strong), quality)?;
+    let flash_hold_seconds = request.effective_flash_hold_seconds();
+    let show_players = request.show_players_enabled();
+    let xray_players = request.xray_players_enabled();
+    let show_hud = request.show_hud_enabled();
+    s.frame_options = sim::FrameOptions {
+        accumulated: 0,
+        lineup_flash: None,
+        pov: None,
+        tactical: request.tactical,
+        flash_hold_seconds,
+        show_players,
+        xray_players,
+        show_hud,
+    };
     mark("stage: the map on the GPU, the throws simulated", &mut setup);
     for (i, (b, start)) in s.placed.iter().enumerate() {
         eprintln!("{}", report(i, b, *start));
@@ -370,12 +447,13 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
     // (`Shot::sight_free_until`): planned without one, the clip's plan goes out and its first frames are drawn while the
     // sight's tree is still building (it ends about 50 ms after the staging, S55). The sight's thread then plans the
     // shot against it and audits it, and the frames take that plan once it is ready, at the latest from the release on
-    let mut shot = (!request.shot.is_empty()).then(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, None));
+    let initial_collider = (!lineup).then_some(s.collider.as_ref()).flatten();
+    let mut shot = (!request.shot.is_empty()).then(|| crate::shot::Shot::new(&request.shot, &s.placed, &request.scene.players, request.start_seconds, initial_collider));
     let mut sighting = sight.map(|sight| {
-        let (moves, placed, start, fps) = (request.shot.clone(), s.placed.clone(), request.start_seconds, f64::from(request.fps));
+        let (moves, placed, players, start, fps) = (request.shot.clone(), s.placed.clone(), request.scene.players.clone(), request.start_seconds, f64::from(request.fps));
         std::thread::spawn(move || -> Sighted {
             let sight = sight.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)).map_err(|e| eprintln!("sight: {e:#} (the shot keeps clear of the map's physics only)")).ok();
-            let planned = sight.as_ref().map(|sight| crate::shot::Shot::new(&moves, &placed, start, Some(sight)));
+            let planned = sight.as_ref().map(|sight| crate::shot::Shot::new(&moves, &placed, &players, start, Some(sight)));
             let audit = planned.as_ref().zip(sight.as_ref()).map(|(shot, sight)| shot.audit(sight, fps));
             (planned, audit)
         })
@@ -433,7 +511,8 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
     let [camera_ms, record_ms, wait_ms, convert_ms, stills_ms, write_ms] = &mut times;
     let mut stream = stdout_file().context("standard output")?;
     let view = request.view.unwrap_or(ViewName::Follow);
-    let mut hud = s.placed.iter().any(|(b, _)| b.throw.player.is_some()).then(|| nades_render::hud::Hud::new(&s.gpu.device, crate::OFFSCREEN_FORMAT));
+    let needs_hud = s.placed.iter().any(|(b, _)| b.throw.player.is_some()) || show_hud || (show_players && !request.scene.players.is_empty());
+    let mut hud = needs_hud.then(|| nades_render::hud::Hud::new(&s.gpu.device, crate::OFFSCREEN_FORMAT));
     // the frames drawn and waiting to be read, oldest first: number, readback, submission, whether it shows the crosshair
     let mut pending: std::collections::VecDeque<(u32, usize, wgpu::SubmissionIndex, bool)> = Default::default();
     let mut writing_stills = Vec::new();
@@ -563,12 +642,18 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
             (None, None) => view_camera(&s, view, request.throw.unwrap_or(0), t)?,
         };
         // through a tracked player's eye: what they hold is in their hands, and the frame carries the crosshair and
-        // what they hold down
+        // what they hold down; otherwise tactical HUD overlays when enabled
         s.pov = match &shot {
             Some(shot) => shot.player(elapsed),
-            None => (request.camera_keyframes.is_empty() && view == ViewName::Player).then(|| request.throw.unwrap_or(0)),
+            None => (request.camera_keyframes.is_empty() && view == ViewName::Player && !s.placed.is_empty()).then(|| request.throw.unwrap_or(0)),
         };
-        let rects = s.pov.map(|k| sim::hud(&s.placed, k, t, (width, height), true)).unwrap_or_default();
+        let rects = if let Some(k) = s.pov {
+            sim::hud(&s.placed, k, t, (width, height), true)
+        } else if show_hud || (show_players && !request.scene.players.is_empty()) {
+            sim::tactical_hud(&request.scene, t, &eye, (width, height), show_players, show_hud)
+        } else {
+            Vec::new()
+        };
         camera_ms.push(ms(began));
         let rects_hash = rects.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, r| {
             [
@@ -700,7 +785,7 @@ type Sighted = (Option<crate::shot::Shot>, Option<crate::lineup::Audit>);
 /// map's physics, as before), and the audit, a JSON line on stderr for the MCP.
 fn sighted(thread: std::thread::JoinHandle<Sighted>, s: &Staged, shot: &mut Option<crate::shot::Shot>, request: &nades_control::video::VideoRequest) -> Result<()> {
     let (planned, audit) = thread.join().map_err(|_| anyhow!("the sight collider's thread panicked"))?;
-    *shot = Some(planned.unwrap_or_else(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, s.collider.as_ref())));
+    *shot = Some(planned.unwrap_or_else(|| crate::shot::Shot::new(&request.shot, &s.placed, &request.scene.players, request.start_seconds, s.collider.as_ref())));
     if let Some(audit) = audit {
         print_audit(&audit);
     }

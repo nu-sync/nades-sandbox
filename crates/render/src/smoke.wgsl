@@ -10,6 +10,8 @@
 struct Smoke {
     // clip space (reversed depth) back to Hammer units
     inverse_view_proj: mat4x4<f32>,
+    // Hammer units into reversed-Z clip space (for smoke opaque-front depth output)
+    view_proj: mat4x4<f32>,
     // xyz the eye (Hammer units), w 1 while the smoke shows
     eye: vec4<f32>,
     // the camera's right, up and back axes in Hammer units
@@ -27,6 +29,8 @@ struct Smoke {
     sky_color: vec4<f32>,
     // the target's width and height in pixels
     screen: vec4<f32>,
+    // rgb subtle team tint multiplier ([1,1,1] neutral), w unused
+    tint: vec4<f32>,
     // x: active HE blast slot count (0..=4), y: 1 when 32³ blast_mask is uploaded
     blast_meta: vec4<f32>,
     // xyz: HE detonation position (Hammer units), w: seconds elapsed since detonation (< 0 inactive)
@@ -208,12 +212,17 @@ fn world_at(ndc: vec2<f32>, depth: f32) -> vec3<f32> {
     return p.xyz / p.w;
 }
 
+struct CompositeOut {
+    @location(0) color: vec4<f32>,
+    @location(1) smoke_depth: vec4<f32>,
+}
+
 @fragment
-fn composite(in: Out) -> @location(0) vec4<f32> {
+fn composite(in: Out) -> CompositeOut {
     let pixel = vec2<i32>(in.clip.xy);
     var color = textureLoad(scene_color, pixel, 0).rgb;
     if smoke.eye.w < 0.5 {
-        return vec4<f32>(color, 1.0);
+        return CompositeOut(vec4<f32>(color, 1.0), vec4<f32>(0.0));
     }
     let uv = in.clip.xy / smoke.screen.xy;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
@@ -231,7 +240,7 @@ fn composite(in: Out) -> @location(0) vec4<f32> {
     let t0 = max(hit.x, 0.0);
     let t1 = min(hit.y, t_scene);
     if t1 <= t0 {
-        return vec4<f32>(color, 1.0);
+        return CompositeOut(vec4<f32>(color, 1.0), vec4<f32>(0.0));
     }
     // the camera's axes: smoke_volume works its normals out across the screen, then turns them into the world
     let right = normalize(smoke.right.xyz);
@@ -255,6 +264,7 @@ fn composite(in: Out) -> @location(0) vec4<f32> {
     var acc = vec4<f32>(0.0);
     var sun_sum = 0.0;
     var ao_sum = 0.0;
+    var front_depth = 0.0;
     for (var i = 0; i < 128; i++) {
         if t > t1 || acc.a > 0.991 {
             break;
@@ -328,8 +338,8 @@ fn composite(in: Out) -> @location(0) vec4<f32> {
             let lit = (pow(clamp(mu * 0.8 + 0.2, 0.0, 1.0), 1.5) + pow(clamp(mu * 1.4 - 0.5, 0.0, 1.0), 3.0)) * probe.a;
             var ambient = saturate1(mix(0.3, 1.0, probe.b) * (smoke.sky_color.rgb + smoke.sun_color.rgb * 0.15), 1.1);
             ambient = normalize(ambient + 0.001) * min(length(ambient), 4.0);
-            var col = ambient * clamp(1.0 - min(0.25, eaten), 0.0, 1.0) * clamp(1.0 - (d0 * 2.4 - eaten) * INTERIOR_DARKENING, 0.0, 1.0) * noise_value * (0.75 + lit * 0.25) * (1.0 + n.z * 0.5) * AMBIENT
-                + smoke.sun_color.rgb * (0.5 * lit) * DIRECT;
+            var col = (ambient * clamp(1.0 - min(0.25, eaten), 0.0, 1.0) * clamp(1.0 - (d0 * 2.4 - eaten) * INTERIOR_DARKENING, 0.0, 1.0) * noise_value * (0.75 + lit * 0.25) * (1.0 + n.z * 0.5) * AMBIENT
+                + smoke.sun_color.rgb * (0.5 * lit) * DIRECT) * smoke.tint.rgb;
             if blast_flash > 0.001 {
                 // Warm orange-amber light scattering through the freshly torn edges of the HE blast cavity
                 col += vec3<f32>(3.6, 1.35, 0.30) * blast_flash * (0.45 + 0.55 * clamp(1.0 - d0, 0.0, 1.0));
@@ -343,6 +353,12 @@ fn composite(in: Out) -> @location(0) vec4<f32> {
                 sun_sum += lit;
                 ao_sum += ao;
             }
+            if front_depth == 0.0 && acc.a >= 0.42 {
+                let clip = smoke.view_proj * vec4<f32>(p, 1.0);
+                if clip.w > 0.0 {
+                    front_depth = clamp(clip.z / clip.w, 0.0, 1.0);
+                }
+            }
         }
         t += stride;
     }
@@ -355,5 +371,5 @@ fn composite(in: Out) -> @location(0) vec4<f32> {
         let lit_smoke = acc.rgb * (1.0 + sun2 * ((along + pow(along, 50.0) * 8.0) * (1.0 - sqrt(acc.a)) * acc.a) * sun_sum * RIM_LIGHT);
         color = color * (1.0 - clamp(acc.a, 0.0, 0.9999)) + lit_smoke;
     }
-    return vec4<f32>(color, 1.0);
+    return CompositeOut(vec4<f32>(color, 1.0), vec4<f32>(front_depth, 0.0, 0.0, 0.0));
 }

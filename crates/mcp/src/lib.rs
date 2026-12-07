@@ -412,6 +412,21 @@ pub struct VideoParams {
     /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `ultra`.
     #[serde(default)]
     pub quality: Option<nades_control::Quality>,
+    /// Enables mid-round tactical game-state mode (extended flash markers, 3D players, X-ray outlines, round HUD).
+    #[serde(default)]
+    pub tactical: bool,
+    /// How long flash detonation markers stay visible in seconds (0–10; defaults to 2.0 s when `tactical` is true).
+    #[serde(default)]
+    pub flash_hold_seconds: Option<f64>,
+    /// Whether to draw 3D scene players (defaults to true when `scene.players` is non-empty).
+    #[serde(default)]
+    pub show_players: Option<bool>,
+    /// Whether to draw X-ray outlines/silhouettes for players through walls (defaults to `tactical`).
+    #[serde(default)]
+    pub xray_players: Option<bool>,
+    /// Whether to draw the round clock / score / bomb HUD overlay (defaults to `tactical || scene.round.is_some()`).
+    #[serde(default)]
+    pub show_hud: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -860,6 +875,11 @@ impl NadesMcp {
             max_megabytes: params.max_megabytes,
             encoder: params.encoder,
             quality: params.quality,
+            tactical: false,
+            flash_hold_seconds: None,
+            show_players: None,
+            xray_players: None,
+            show_hud: None,
         };
         let mut status = match self.backend.video_start(request, Some(output)).await {
             Ok(status) => status,
@@ -906,7 +926,7 @@ impl NadesMcp {
         success(LineupRenderResponse { summary, map, throw, technique, video: status, stills })
     }
 
-    #[tool(description = "Render a video of a scene to MP4, headlessly (no window): its throws simulated and played with the scene's clock. The camera is a `shot`, a list of moves played one after another: {\"move\":\"follow\",\"throw\":k,\"after_seconds\":s} trails the grenade until it goes off (plus s seconds); {\"move\":\"orbit\",\"throw\":k,\"radius\":350,\"height\":120,\"seconds\":8,\"degrees\":360} circles horizontally around what the throw left (its smoke, fire or burst), looking at it, starting from the camera's current bearing and easing in; {\"move\":\"thrower\",\"throw\":k,\"seconds\":2} is the thrower's eye; {\"move\":\"hold\",\"camera\":{…},\"seconds\":2} a fixed camera; {\"move\":\"player\",\"throw\":k} is the recorded player of a throw that has a `player` track (a scene file `nades-demo scene` wrote from a demo), from where the track begins until it ends, through their eye as the game shows it: their arms, gloves and what they hold (the grenade drawn, its pin pulled, thrown; their knife or gun before and after), the crosshair, and the keys they hold down on the frame. With \"until_aim\":true it ends as the grenade leaves the hand, and {\"move\":\"lineup\",\"throw\":k,\"after_player\":true} after it goes on from the player's eye: the close-up of what they aimed at, the grenade followed, what it leaves (the scene's other throws, a demo's other grenades of the round, are on the map throughout). E.g. follow the flight then a 360° pan around the smoke: shot=[{\"move\":\"follow\",\"throw\":0},{\"move\":\"orbit\",\"throw\":0}]. With a shot, end_seconds may be left out. Alternatively a fixed camera, camera_keyframes or a view of a throw for the whole clip. Give `output` (an absolute .mp4 path) to choose where it is written. Returns a job at once: poll video_status until completed for the path and what each throw did; video_cancel stops it.", output_schema = output_schema::<video::VideoStatus>(), annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    #[tool(description = "Render a video of a scene to MP4, headlessly (no window): its throws simulated and played with the scene's clock. The camera is a `shot`, a list of moves played one after another: {\"move\":\"follow\",\"throw\":k,\"after_seconds\":s} trails the grenade until it goes off (plus s seconds); {\"move\":\"orbit\",\"throw\":k,\"radius\":350,\"height\":120,\"seconds\":8,\"degrees\":360} circles horizontally around what the throw left (its smoke, fire or burst), looking at it, starting from the camera's current bearing and easing in; {\"move\":\"orbit_point\",\"focus\":[x,y,z],\"radius\":550,\"height\":260,\"seconds\":8,\"degrees\":90} orbits a fixed world zone; {\"move\":\"overview\",\"throws\":[],\"include_players\":true,\"seconds\":8,\"degrees\":60} auto-frames multiple throws and alive players from an elevated vantage; {\"move\":\"thrower\",\"throw\":k,\"seconds\":2} is the thrower's eye; {\"move\":\"hold\",\"camera\":{…},\"seconds\":2} a fixed camera; {\"move\":\"player\",\"throw\":k} is the recorded player of a throw that has a `player` track (a scene file `nades-demo scene` wrote from a demo), from where the track begins until it ends, through their eye as the game shows it: their arms, gloves and what they hold (the grenade drawn, its pin pulled, thrown; their knife or gun before and after), the crosshair, and the keys they hold down on the frame. With \"until_aim\":true it ends as the grenade leaves the hand, and {\"move\":\"lineup\",\"throw\":k,\"after_player\":true} after it goes on from the player's eye: the close-up of what they aimed at, the grenade followed, what it leaves (the scene's other throws, a demo's other grenades of the round, are on the map throughout). Set `tactical: true` (or override `flash_hold_seconds`, `show_players`, `xray_players`, `show_hud`) for mid-round game-state rendering with 3D players, bomb beacons, lingering flashes and round HUD. With a shot, end_seconds may be left out. Alternatively a fixed camera, camera_keyframes or a view of a throw for the whole clip. Give `output` (an absolute .mp4 path) to choose where it is written. Returns a job at once: poll video_status until completed for the path and what each throw did; video_cancel stops it.", output_schema = output_schema::<video::VideoStatus>(), annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
     pub async fn video_render(
         &self,
         Parameters(params): Parameters<VideoParams>,
@@ -933,6 +953,11 @@ impl NadesMcp {
             stills: params.stills,
             encoder: params.encoder,
             quality: params.quality,
+            tactical: params.tactical,
+            flash_hold_seconds: params.flash_hold_seconds,
+            show_players: params.show_players,
+            xray_players: params.xray_players,
+            show_hud: params.show_hud,
         };
         match self.backend.video_start(request, params.output.map(std::path::PathBuf::from)).await {
             Ok(v) => success(v),
@@ -1275,6 +1300,42 @@ mod tests {
         assert_eq!(image.data, "cG5n");
         assert_eq!(image.mime_type, "image/png");
         assert_eq!(image_info(1, 1, false, "aA==").bytes, 1);
+    }
+
+    #[test]
+    fn video_and_render_params_accept_legacy_and_tactical_payloads() {
+        let legacy: VideoParams = serde_json::from_value(serde_json::json!({
+            "scene": {"map": "de_mirage", "throws": [{"grenade": "smoke", "feet": [0, 0, 0], "pitch": 0, "yaw": 0}]}
+        }))
+        .unwrap();
+        assert!(!legacy.tactical);
+        assert_eq!((legacy.flash_hold_seconds, legacy.show_players, legacy.xray_players, legacy.show_hud), (None, None, None, None));
+
+        let tactical: VideoParams = serde_json::from_value(serde_json::json!({
+            "scene": {
+                "map": "de_nuke",
+                "players": [{"name": "donk", "side": "t", "samples": [{"t": 0.0, "feet": [0, 0, 0], "pitch": 0, "yaw": 0}]}]
+            },
+            "shot": [{"move": "overview", "seconds": 6}],
+            "tactical": true,
+            "flash_hold_seconds": 2.5,
+            "show_players": true,
+            "xray_players": false,
+            "show_hud": true
+        }))
+        .unwrap();
+        assert!(tactical.tactical);
+        assert_eq!(tactical.flash_hold_seconds, Some(2.5));
+        assert_eq!((tactical.show_players, tactical.xray_players, tactical.show_hud), (Some(true), Some(false), Some(true)));
+
+        let shot: backend::SceneShot = serde_json::from_value(serde_json::json!({
+            "scene": {"map": "de_nuke"},
+            "time_seconds": 12.0,
+            "tactical": true,
+            "frame_active": true
+        }))
+        .unwrap();
+        assert!(shot.tactical && shot.frame_active);
     }
 
     #[tokio::test]

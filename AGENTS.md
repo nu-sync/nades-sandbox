@@ -35,6 +35,9 @@ cargo clippy --release --workspace --all-targets -- -D warnings
 ./target/release/nades-demo scene <match.dem> --throw 22 --out throw.json    # one as a scene: the throw, its player's track, its recorded flight
 ./target/release/nades-sandbox --scene throw.json --time 4.6 --view player --render pov.png   # the player's eye at a moment, their inputs on it
 just demo-video <match.dem> 22 throw.mp4                    # that throw: the player's eye for 5 s, then the aim and the grenade followed, the round's other grenades on the map
+./target/release/nades-demo rounds <match.dem> [--json]      # every round's score, utility counts, kills and bomb plant time
+./target/release/nades-demo round <match.dem> --round 2 --from 34 --to 50 --out round.json   # a round or window as Scene v3: all throws, players, bomb, clock
+./target/release/nades-sandbox --scene round.json --time 10 --tactical --frame-active --render tactical.png   # tactical overview with 3D players, X-ray and round HUD
 ./target/release/nades-pack de_cache                        # a map's pack (after any change to crates/pack or crates/packer)
 ./target/release/nades-pack --effects                       # the shared effects pack: the smoke noise and fire flipbooks
 ./target/release/nades-pack setup viewmodel                 # the shared view-model pack, from nothing: fetches its archives, builds it; run again, it does what is left
@@ -72,8 +75,9 @@ cargo run --release -p nades-render --example upload_memory -- <packs>/de_cache.
 - **Nothing names a sibling checkout.** No path dependency leaves the workspace and no default points at a
   show-me-the-nades checkout beside this one (`crates/sandbox/tests/standalone.rs` fails otherwise); a comparison with
   its web view takes the checkout as `--nades`.
-- **The scene file is a contract.** `crates/control/src/scene.rs` defines versions 1 and 2 (2 adds a throw's `player`
-  track); a change of meaning is a new version, and readers refuse versions newer than they know.
+- **The scene file is a contract.** `crates/control/src/scene.rs` defines versions 1–3 (2 adds a throw's `player`
+  track; 3 adds mid-round `players`, `bomb`, `round` metadata and per-throw `side`/`effect_duration`/`ignites`); a
+  change of meaning is a new version, and readers refuse versions newer than they know.
 - **Simulation stays off the first frame.** The collider, the effects files and every throw's simulation start after
   the first frame is presented; `--exit-after-first-frame` must not move.
 - **Numbers are measured, not assumed.** A performance claim needs alternated runs (n ≥ 5), the load average beside
