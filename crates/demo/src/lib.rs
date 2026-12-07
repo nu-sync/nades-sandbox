@@ -16,8 +16,8 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail};
 use awpy::{EventDatasetSelection, Parser};
 use nades_control::scene::{
-    BombSample, BombState, Click, Grenade, Input, MAX_BOMB_SAMPLES, MAX_EFFECT_DURATION, MAX_PLAYERS, MAX_SAMPLES, MAX_START, MAX_THROWS, Movement, PlayerSample, PlayerTrack, RoundMeta, Scene,
-    ScenePlayer, SceneThrow, Side, ViewModel, WorldPlayerSample,
+    BombSample, BombState, Click, Grenade, Input, KillEvent, MAX_BOMB_SAMPLES, MAX_EFFECT_DURATION, MAX_KILLS, MAX_PLAYERS, MAX_SAMPLES, MAX_SHOTS, MAX_START, MAX_THROWS, Movement, PlayerSample,
+    PlayerTrack, RoundMeta, STANDING_EYE, Scene, ScenePlayer, SceneThrow, ShotEvent, Side, ViewModel, WorldPlayerSample,
 };
 
 /// One grenade thrown in a demo.
@@ -607,9 +607,11 @@ impl Demo {
         included.retain(|t| t.tick >= origin_tick);
         let scene_t = |tick: i32| round_dp(f64::from(tick - origin_tick) * self.tick_seconds, 4);
 
-        // One parallel pass for kills, bomb events, and blinds.
-        let events = self.parser.event_datasets_selected(EventDatasetSelection { kills: true, bomb: true, blinds: true, ..Default::default() })?;
+        // One parallel pass for kills, damages, bomb events, blinds, and gunfire shots.
+        let events = self.parser.event_datasets_selected(EventDatasetSelection { kills: true, damages: true, bomb: true, blinds: true, shots: true })?;
         let round_kills: Vec<&awpy::Kill> = events.kills.iter().filter(|k| round_contains_tick(round, k.tick)).collect();
+        let round_damages: Vec<&awpy::Damage> = events.damages.iter().filter(|d| round_contains_tick(round, d.tick)).collect();
+        let round_shots: Vec<&awpy::Shot> = events.shots.iter().filter(|s| round_contains_tick(round, s.tick)).collect();
         let round_bomb_events: Vec<&awpy::BombEvent> = events.bomb.iter().filter(|b| round_contains_tick(round, b.tick)).collect();
 
         // Blinds from earlier in the round up through window_end_tick (so players flashed just before origin_tick carry
@@ -950,6 +952,8 @@ impl Demo {
         scene_players.truncate(MAX_PLAYERS);
 
         let throws: Vec<SceneThrow> = included.iter().map(|t| self.other(t, origin_tick)).collect();
+        let kills = extract_round_kills(&round_kills, origin_tick, window_end_tick, self.tick_seconds);
+        let shots = extract_round_shots(&round_shots, &round_kills, &round_damages, &scene_players, origin_tick, window_end_tick, self.tick_seconds);
 
         let clock_offset = round_dp(f64::from(origin_tick - ref_tick) * self.tick_seconds, 4);
         let bomb_planted_at = observed_plant_tick.map(|pt| round_dp(f64::from(pt - origin_tick) * self.tick_seconds, 4)).filter(|p| p.abs() <= MAX_START);
@@ -970,7 +974,7 @@ impl Demo {
             label: Some(truncate_chars(&label, 120)),
         };
 
-        let scene = Scene { throws, players: scene_players, bomb: bomb_samples, round: Some(round_meta), ..Scene::new(&self.map) }
+        let scene = Scene { throws, players: scene_players, bomb: bomb_samples, round: Some(round_meta), kills, shots, ..Scene::new(&self.map) }
             .validated()
             .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
 
@@ -1202,6 +1206,243 @@ fn resolve_weapon_name(ctx: &awpy::Context, w: &awpy::Entity, cache: &mut HashMa
 
 /// Sampling stride for world player & moving bomb tracks: every 4 ticks = 16 Hz at 64-tick (S30).
 const WORLD_STRIDE: i32 = 4;
+/// Minimum seconds between consecutive non-hit spray bullets from the same shooter (thins high-RPM bursts).
+const MIN_BURST_SHOT_INTERVAL: f64 = 0.11;
+/// Forward offset (Hammer units) from eye along aim direction so tracers emerge cleanly near the muzzle.
+const MUZZLE_FORWARD_OFFSET: f64 = 10.0;
+
+/// Normalize a CS2 event weapon name (strip `weapon_` prefix, lowercase, clamp to 48 chars).
+fn normalize_weapon_name(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let stripped = trimmed.strip_prefix("weapon_").unwrap_or(&trimmed);
+    let cleaned = stripped.replace(' ', "_");
+    let out = truncate_chars(&cleaned, 48);
+    if out.is_empty() { "unknown".to_string() } else { out }
+}
+
+/// Whether `weapon` is a gunfire weapon (firearm or Zeus) that should emit a 3D bullet tracer.
+fn is_firearm_weapon(weapon: &str) -> bool {
+    let w = normalize_weapon_name(weapon);
+    if matches!(
+        w.as_str(),
+        "" | "unknown"
+            | "c4"
+            | "planted_c4"
+            | "world"
+            | "worldent"
+            | "inferno"
+            | "smokegrenade"
+            | "flashbang"
+            | "hegrenade"
+            | "molotov"
+            | "incgrenade"
+            | "decoy"
+            | "healthshot"
+            | "breachcharge"
+            | "bumpmine"
+            | "snowball"
+            | "zone_repulsor"
+            | "tagrenade"
+    ) {
+        return false;
+    }
+    !w.starts_with("knife")
+        && !w.starts_with("bayonet")
+        && !w.starts_with("melee")
+        && !w.starts_with("fists")
+        && !w.starts_with("axe")
+        && !w.starts_with("hammer")
+        && !w.starts_with("spanner")
+}
+
+/// Default ray projection distance (Hammer units) when a shot has no direct victim hit coordinate.
+/// The renderer clips tracer rays against the map collider so missed shots terminate cleanly on walls.
+fn default_tracer_range(weapon: &str) -> f64 {
+    match weapon {
+        "awp" | "ssg08" | "g3sg1" | "scar20" => 2000.0,
+        "xm1014" | "mag7" | "nova" | "sawedoff" => 550.0,
+        "taser" => 230.0,
+        _ => 1200.0,
+    }
+}
+
+/// Unit aim direction in Hammer coordinates (z up) from CS2 pitch (positive down) and yaw degrees.
+fn aim_direction(pitch_deg: f64, yaw_deg: f64) -> [f64; 3] {
+    let (p, y) = (pitch_deg.to_radians(), yaw_deg.to_radians());
+    [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()]
+}
+
+/// Extract kill events inside `[origin_tick, window_end_tick]` onto the scene clock.
+fn extract_round_kills(round_kills: &[&awpy::Kill], origin_tick: i32, window_end_tick: i32, tick_seconds: f64) -> Vec<KillEvent> {
+    let mut out = Vec::new();
+    for k in round_kills {
+        if k.tick < origin_tick || k.tick > window_end_tick {
+            continue;
+        }
+        let t = round_dp(f64::from(k.tick - origin_tick) * tick_seconds, 4);
+        if !(0.0..=MAX_START).contains(&t) {
+            continue;
+        }
+        let attacker = k.attacker_name.as_deref().filter(|s| !s.is_empty()).map(|s| truncate_chars(s, 64));
+        let victim = k.victim_name.as_deref().filter(|s| !s.is_empty()).map_or_else(|| "?".to_string(), |s| truncate_chars(s, 64));
+        out.push(KillEvent {
+            t,
+            attacker,
+            attacker_side: side(k.attacker_side.as_deref()),
+            victim,
+            victim_side: side(k.victim_side.as_deref()),
+            weapon: normalize_weapon_name(&k.weapon),
+            headshot: k.headshot,
+            thrusmoke: k.thrusmoke,
+            assisted_flash: k.assist_flash,
+            penetrated: k.penetrated > 0,
+        });
+    }
+    out.sort_by(|a, b| a.t.total_cmp(&b.t));
+    out.truncate(MAX_KILLS);
+    out
+}
+
+/// Extract gunfire shots inside `[origin_tick, window_end_tick]`, connecting hit/kill shots directly to the victim's
+/// body/head position and projecting missed shots along the shooter's aim ray, with graceful burst thinning & capping.
+fn extract_round_shots(
+    round_shots: &[&awpy::Shot],
+    round_kills: &[&awpy::Kill],
+    round_damages: &[&awpy::Damage],
+    scene_players: &[ScenePlayer],
+    origin_tick: i32,
+    window_end_tick: i32,
+    tick_seconds: f64,
+) -> Vec<ShotEvent> {
+    let mut raw: Vec<(ShotEvent, bool, Option<PlayerKey>)> = Vec::new();
+    let finite_pos = |x: f32, y: f32, z: f32| -> Option<[f64; 3]> {
+        let p = [f64::from(x), f64::from(y), f64::from(z)];
+        p.iter().all(|v| v.is_finite() && v.abs() <= 65_000.0).then_some(p)
+    };
+    let same_attacker = |shot_key: &Option<PlayerKey>, steamid: Option<u64>, name: Option<&str>| -> bool {
+        let Some(sk) = shot_key else { return false };
+        PlayerKey::from_parts(steamid, name).as_ref() == Some(sk)
+    };
+
+    for s in round_shots {
+        if s.tick < origin_tick || s.tick > window_end_tick {
+            continue;
+        }
+        let weapon = normalize_weapon_name(&s.weapon);
+        if !is_firearm_weapon(&weapon) {
+            continue;
+        }
+        let t = round_dp(f64::from(s.tick - origin_tick) * tick_seconds, 4);
+        if !(0.0..=MAX_START).contains(&t) {
+            continue;
+        }
+        let (Some(sx), Some(sy), Some(sz)) = (s.x, s.y, s.z) else { continue };
+        let Some(feet) = finite_pos(sx, sy, sz) else { continue };
+        let shooter_key = PlayerKey::from_parts(s.steamid, s.name.as_deref());
+        let matched_player = s.name.as_deref().and_then(|n| scene_players.iter().find(|p| p.name == n));
+        let Some(shooter_side) = side(s.side.as_deref()).or_else(|| matched_player.map(|p| p.side)) else {
+            continue;
+        };
+        let eye_h = matched_player.and_then(|p| p.at(t)).map_or(STANDING_EYE, |sample| sample.eye);
+        let eye_pos = [feet[0], feet[1], feet[2] + eye_h];
+
+        // Check for a same-tick (±1 tick) kill or damage hit by this shooter to lock onto the true impact point.
+        let kill_hit = round_kills
+            .iter()
+            .find(|k| (k.tick - s.tick).abs() <= 1 && same_attacker(&shooter_key, k.attacker_steamid, k.attacker_name.as_deref()) && is_firearm_weapon(&k.weapon))
+            .and_then(|k| Some((finite_pos(k.victim_x?, k.victim_y?, k.victim_z?)?, k.headshot)));
+        let dmg_hit = if kill_hit.is_none() {
+            round_damages
+                .iter()
+                .find(|d| (d.tick - s.tick).abs() <= 1 && same_attacker(&shooter_key, d.attacker_steamid, d.attacker_name.as_deref()) && is_firearm_weapon(&d.weapon))
+                .and_then(|d| Some((finite_pos(d.victim_x?, d.victim_y?, d.victim_z?)?, d.hitgroup == 1 || d.hitgroup_name.eq_ignore_ascii_case("head"))))
+        } else {
+            None
+        };
+
+        let (origin, target, is_hit) = if let Some((v_feet, is_head)) = kill_hit.or(dmg_hit) {
+            let v_pos = [v_feet[0], v_feet[1], v_feet[2] + if is_head { 60.0 } else { 44.0 }];
+            let delta = [v_pos[0] - eye_pos[0], v_pos[1] - eye_pos[1], v_pos[2] - eye_pos[2]];
+            let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+            let orig = if len > MUZZLE_FORWARD_OFFSET * 2.0 {
+                let s_off = MUZZLE_FORWARD_OFFSET / len;
+                [eye_pos[0] + delta[0] * s_off, eye_pos[1] + delta[1] * s_off, eye_pos[2] + delta[2] * s_off]
+            } else {
+                eye_pos
+            };
+            (orig, v_pos, true)
+        } else {
+            let (Some(pitch), Some(yaw)) = (s.pitch, s.yaw) else { continue };
+            if !pitch.is_finite() || !yaw.is_finite() {
+                continue;
+            }
+            let dir = aim_direction(f64::from(pitch), f64::from(yaw));
+            let range = default_tracer_range(&weapon);
+            let orig = [eye_pos[0] + dir[0] * MUZZLE_FORWARD_OFFSET, eye_pos[1] + dir[1] * MUZZLE_FORWARD_OFFSET, eye_pos[2] + dir[2] * MUZZLE_FORWARD_OFFSET];
+            let tgt = [
+                (eye_pos[0] + dir[0] * range).clamp(-65_000.0, 65_000.0),
+                (eye_pos[1] + dir[1] * range).clamp(-65_000.0, 65_000.0),
+                (eye_pos[2] + dir[2] * range).clamp(-65_000.0, 65_000.0),
+            ];
+            (orig, tgt, false)
+        };
+
+        raw.push((
+            ShotEvent {
+                t,
+                origin: origin.map(|v| round_dp(v, 2)),
+                target: target.map(|v| round_dp(v, 2)),
+                side: shooter_side,
+                weapon,
+            },
+            is_hit,
+            shooter_key,
+        ));
+    }
+
+    sample_and_cap_shots(raw, MAX_SHOTS)
+}
+
+/// Thin rapid non-hit automatic bursts per shooter and cap total shots at `cap`, always prioritizing direct hit shots.
+fn sample_and_cap_shots(mut raw: Vec<(ShotEvent, bool, Option<PlayerKey>)>, cap: usize) -> Vec<ShotEvent> {
+    raw.sort_by(|a, b| a.0.t.total_cmp(&b.0.t));
+    let mut last_non_hit: HashMap<PlayerKey, f64> = HashMap::new();
+    let mut kept: Vec<(ShotEvent, bool)> = Vec::with_capacity(raw.len().min(cap));
+    for (shot, is_hit, key) in raw {
+        if is_hit {
+            if let Some(k) = key {
+                last_non_hit.insert(k, shot.t);
+            }
+            kept.push((shot, true));
+        } else {
+            let allow = match &key {
+                Some(k) => last_non_hit.get(k).is_none_or(|&prev| shot.t - prev >= MIN_BURST_SHOT_INTERVAL),
+                None => true,
+            };
+            if allow {
+                if let Some(k) = key {
+                    last_non_hit.insert(k, shot.t);
+                }
+                kept.push((shot, false));
+            }
+        }
+    }
+    if kept.len() <= cap {
+        return kept.into_iter().map(|(s, _)| s).collect();
+    }
+    let (hits, misses): (Vec<_>, Vec<_>) = kept.into_iter().partition(|(_, is_hit)| *is_hit);
+    let mut out: Vec<ShotEvent> = hits.into_iter().take(cap).map(|(s, _)| s).collect();
+    let remaining = cap.saturating_sub(out.len());
+    if remaining > 0 && !misses.is_empty() {
+        let total = misses.len();
+        for i in 0..remaining {
+            let idx = i * total / remaining;
+            out.push(misses[idx].0.clone());
+        }
+    }
+    out.sort_by(|a, b| a.t.total_cmp(&b.t));
+    out
+}
 
 /// How long a smoke stands and a fire burns, seconds, at the longest: a throw whose effect could still be on the map
 /// when the player is watched comes into their scene.
@@ -1542,6 +1783,10 @@ pub fn scene_text(scene: &Scene) -> String {
                 Some(("\n \"bomb\":[", 8))
             } else if rest.starts_with("\"round\":{") {
                 Some(("\n \"round\":{", 9))
+            } else if rest.starts_with("\"kills\":[") {
+                Some(("\n \"kills\":[", 9))
+            } else if rest.starts_with("\"shots\":[") {
+                Some(("\n \"shots\":[", 9))
             } else {
                 None
             };
@@ -1705,5 +1950,89 @@ mod tests {
         assert_eq!(PlayerKey::from_parts(Some(76561198000000001), Some("donk")), Some(PlayerKey::Steam(76561198000000001)));
         assert_eq!(PlayerKey::from_parts(Some(0), Some("BOT Gabe")), Some(PlayerKey::Bot("BOT Gabe".into())));
         assert_eq!(PlayerKey::from_parts(None, Some("")), None);
+    }
+
+    #[test]
+    fn weapon_normalization_and_firearm_filtering_exclude_knives_and_grenades() {
+        assert_eq!(normalize_weapon_name("weapon_ak47"), "ak47");
+        assert_eq!(normalize_weapon_name("WEAPON_M4A1_SILENCER"), "m4a1_silencer");
+        assert_eq!(normalize_weapon_name("  "), "unknown");
+
+        assert!(is_firearm_weapon("weapon_ak47"));
+        assert!(is_firearm_weapon("awp"));
+        assert!(is_firearm_weapon("taser"));
+        assert!(!is_firearm_weapon("weapon_knife_karambit"));
+        assert!(!is_firearm_weapon("bayonet"));
+        assert!(!is_firearm_weapon("weapon_smokegrenade"));
+        assert!(!is_firearm_weapon("flashbang"));
+        assert!(!is_firearm_weapon("hegrenade"));
+        assert!(!is_firearm_weapon("molotov"));
+        assert!(!is_firearm_weapon("incgrenade"));
+        assert!(!is_firearm_weapon("c4"));
+    }
+
+    #[test]
+    fn kill_and_shot_extraction_maps_flags_hits_and_burst_caps() {
+        let dt = 1.0 / 64.0;
+        let kill = awpy::Kill {
+            tick: 1128,
+            attacker_steamid: Some(101),
+            attacker_name: Some("donk".into()),
+            attacker_side: Some("terrorist".into()),
+            victim_steamid: Some(202),
+            victim_name: Some("NiKo".into()),
+            victim_side: Some("counter-terrorist".into()),
+            victim_x: Some(500.0),
+            victim_y: Some(200.0),
+            victim_z: Some(0.0),
+            weapon: "weapon_ak47".into(),
+            headshot: true,
+            thrusmoke: true,
+            assist_flash: true,
+            penetrated: 1,
+            ..Default::default()
+        };
+        let kills = extract_round_kills(&[&kill], 1000, 2000, dt);
+        assert_eq!(kills.len(), 1);
+        let k = &kills[0];
+        assert!((k.t - 2.0).abs() < 1e-4);
+        assert_eq!((k.attacker.as_deref(), k.attacker_side, k.victim.as_str(), k.victim_side, k.weapon.as_str()), (Some("donk"), Some(Side::T), "NiKo", Some(Side::Ct), "ak47"));
+        assert!((k.headshot, k.thrusmoke, k.assisted_flash, k.penetrated) == (true, true, true, true));
+
+        // Direct kill shot locks onto victim head (+60 u); knife swing is ignored; miss projects along aim ray.
+        let hit_shot = awpy::Shot {
+            tick: 1128,
+            steamid: Some(101),
+            name: Some("donk".into()),
+            side: Some("terrorist".into()),
+            x: Some(100.0),
+            y: Some(200.0),
+            z: Some(0.0),
+            pitch: Some(0.0),
+            yaw: Some(0.0),
+            weapon: "weapon_ak47".into(),
+            ..Default::default()
+        };
+        let knife_shot = awpy::Shot { tick: 1130, weapon: "weapon_knife_butterfly".into(), ..hit_shot.clone() };
+        let miss_shot = awpy::Shot { tick: 1200, pitch: Some(0.0), yaw: Some(90.0), ..hit_shot.clone() };
+        let shots = extract_round_shots(&[&hit_shot, &knife_shot, &miss_shot], &[&kill], &[], &[], 1000, 2000, dt);
+        assert_eq!(shots.len(), 2, "knife swing filtered out: {shots:?}");
+        assert_eq!(shots[0].target, [500.0, 200.0, 60.0], "headshot kill locks onto victim head");
+        assert!((shots[1].target[1] - (200.0 + 1200.0)).abs() < 1.0, "miss projects along +Y aim: {:?}", shots[1]);
+
+        // Rapid automatic burst thinning & hard cap preserve hit shots and stay within cap.
+        let mk_shot = |t: f64| ShotEvent { t, origin: [0.0, 0.0, 64.0], target: [500.0, 0.0, 64.0], side: Side::T, weapon: "mp9".into() };
+        let shooter = Some(PlayerKey::Steam(101));
+        let mut burst = Vec::new();
+        for i in 0..40 {
+            let t = i as f64 * 0.05; // 20 shots/sec
+            let is_hit = i == 7 || i == 25;
+            burst.push((mk_shot(t), is_hit, shooter.clone()));
+        }
+        let thinned = sample_and_cap_shots(burst, 10);
+        assert!(thinned.len() <= 10);
+        assert!(thinned.iter().any(|s| (s.t - 0.35).abs() < 1e-9), "hit shot #7 preserved");
+        assert!(thinned.iter().any(|s| (s.t - 1.25).abs() < 1e-9), "hit shot #25 preserved");
+        assert!(thinned.windows(2).all(|w| w[1].t >= w[0].t), "time order preserved");
     }
 }

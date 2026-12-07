@@ -565,12 +565,15 @@ impl Sandbox {
         let colliders = self.collider.get();
         let sight = colliders.as_deref().map(|c| &c.sight);
         let show_players = !self.scene.scene.players.is_empty();
+        let show_tracers = !self.scene.scene.shots.is_empty();
         Some(sim::show(
             gpu,
             map,
             &placed,
             &self.scene.scene.players,
             &self.scene.scene.bomb,
+            &self.scene.scene.kills,
+            &self.scene.scene.shots,
             sight,
             t,
             eye,
@@ -584,6 +587,7 @@ impl Sandbox {
                 show_players,
                 xray_players: false,
                 show_hud: false,
+                show_tracers,
             },
         ))
     }

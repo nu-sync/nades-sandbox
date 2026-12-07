@@ -95,9 +95,12 @@ pub struct VideoRequest {
     /// Whether to draw X-ray outlines/silhouettes for players through walls (defaults to `tactical`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xray_players: Option<bool>,
-    /// Whether to draw the round clock / score / bomb HUD overlay (defaults to `tactical || scene.round.is_some()`).
+    /// Whether to draw the round clock / score / bomb HUD overlay (defaults to `tactical || scene.round.is_some() || !scene.kills.is_empty()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_hud: Option<bool>,
+    /// Whether to draw short-lived 3D gunfire bullet tracer lines (defaults to `tactical || !scene.shots.is_empty()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_tracers: Option<bool>,
 }
 
 /// Default flash marker linger duration when `tactical` is true and `flash_hold_seconds` is omitted.
@@ -446,9 +449,14 @@ impl VideoRequest {
         self.xray_players.unwrap_or(self.tactical)
     }
 
-    /// Whether the round HUD overlay should be drawn (defaults to `tactical || scene.round.is_some()`).
+    /// Whether the round HUD overlay should be drawn (defaults to `tactical || scene.round.is_some() || !scene.kills.is_empty()`).
     pub fn show_hud_enabled(&self) -> bool {
-        self.show_hud.unwrap_or(self.tactical || self.scene.round.is_some())
+        self.show_hud.unwrap_or(self.tactical || self.scene.round.is_some() || !self.scene.kills.is_empty())
+    }
+
+    /// Whether 3D bullet tracer lines should be drawn (defaults to `tactical || !scene.shots.is_empty()`).
+    pub fn show_tracers_enabled(&self) -> bool {
+        self.show_tracers.unwrap_or(self.tactical || !self.scene.shots.is_empty())
     }
 
     pub fn validated(mut self) -> Result<Self, ControlError> {
@@ -697,6 +705,7 @@ mod tests {
             show_players: None,
             xray_players: None,
             show_hud: None,
+            show_tracers: None,
         }
         .validated()
         .unwrap();
@@ -824,6 +833,7 @@ mod tests {
         assert!(req.show_players_enabled());
         assert!(req.xray_players_enabled());
         assert!(req.show_hud_enabled());
+        assert!(req.show_tracers_enabled());
 
         // Custom OrbitPoint (height up to 2500, fov 20..=110) on a throw-less scene
         let empty_scene = serde_json::json!({"map": "de_mirage"});
@@ -838,8 +848,9 @@ mod tests {
         assert!(!custom_orbit.show_players_enabled());
         assert!(!custom_orbit.xray_players_enabled());
         assert!(!custom_orbit.show_hud_enabled());
+        assert!(!custom_orbit.show_tracers_enabled());
         let plain_json = serde_json::to_string(&custom_orbit).unwrap();
-        assert!(!plain_json.contains("tactical") && !plain_json.contains("flash_hold_seconds") && !plain_json.contains("show_players") && !plain_json.contains("xray_players") && !plain_json.contains("show_hud"));
+        assert!(!plain_json.contains("tactical") && !plain_json.contains("flash_hold_seconds") && !plain_json.contains("show_players") && !plain_json.contains("xray_players") && !plain_json.contains("show_hud") && !plain_json.contains("show_tracers"));
 
         // Overview works on a throw-less scene when players exist and include_players is true
         let players_only = serde_json::json!({
@@ -865,7 +876,8 @@ mod tests {
             "flash_hold_seconds": 3.5,
             "show_players": false,
             "xray_players": false,
-            "show_hud": false
+            "show_hud": false,
+            "show_tracers": false
         }))
         .unwrap()
         .validated()
@@ -874,6 +886,7 @@ mod tests {
         assert!(!overridden.show_players_enabled());
         assert!(!overridden.xray_players_enabled());
         assert!(!overridden.show_hud_enabled());
+        assert!(!overridden.show_tracers_enabled());
 
         // Non-tactical scene with round still enables HUD by default
         let with_round = serde_json::from_value::<VideoRequest>(serde_json::json!({

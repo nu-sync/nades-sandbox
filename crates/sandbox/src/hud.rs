@@ -2,7 +2,7 @@
 //! mouse buttons. A key held is light with dark letters, a key up a dim box. A demo records no keys: the direction
 //! keys are the way the player moves against their view (`nades-demo`).
 
-use nades_control::scene::{BombSample, BombState, Input, RoundMeta, ScenePlayer, Side, bomb_at};
+use nades_control::scene::{BombSample, BombState, Input, KillEvent, RoundMeta, ScenePlayer, Side, bomb_at};
 use nades_render::hud::{Rect, text, text_width};
 
 pub const T_COLOR: [u8; 3] = [245, 175, 55];
@@ -17,6 +17,19 @@ const MUTED: [u8; 3] = [145, 152, 165];
 const PILL_BG: [u8; 3] = [10, 12, 16];
 const BLIND_BG: [u8; 3] = [255, 242, 130];
 const BLIND_FG: [u8; 3] = [20, 20, 20];
+const WEAPON_BG: [u8; 3] = [36, 42, 54];
+const HS_BG: [u8; 3] = [212, 52, 48];
+const SMOKE_BG: [u8; 3] = [172, 184, 200];
+const SMOKE_FG: [u8; 3] = [16, 20, 26];
+const WALL_BG: [u8; 3] = [225, 128, 48];
+const WALL_FG: [u8; 3] = [18, 18, 18];
+
+/// How long a kill stays visible in the top-right killfeed (seconds).
+pub const KILLFEED_HOLD_SECONDS: f64 = 5.0;
+/// Fade-out duration at the tail of [`KILLFEED_HOLD_SECONDS`].
+const KILLFEED_FADE_SECONDS: f64 = 0.7;
+/// Maximum simultaneous rows in the top-right killfeed stack.
+const MAX_KILLFEED_ROWS: usize = 5;
 
 /// The keys' cells, in key widths from the block's left and rows from its top, and how wide each is.
 const KEYS: [(Input, &str, f32, f32, f32); 9] = [
@@ -307,6 +320,203 @@ pub fn caption(out: &mut Vec<Rect>, line: &str, size: (u32, u32)) {
     text(out, trimmed, ((x + accent_w + pad_x).round(), (y + pad_y).round()), dot, WHITE, 0.95);
 }
 
+/// Crisp uppercase short weapon tag for killfeed pills (`AK47`, `M4A1-S`, `AWP`, `HE`, `MOLLY`, ...).
+pub fn weapon_tag(weapon: &str) -> String {
+    let lower = weapon.trim().to_ascii_lowercase();
+    let base = lower.strip_prefix("weapon_").unwrap_or(&lower);
+    let known = match base {
+        "ak47" => Some("AK47"),
+        "m4a1_silencer" | "m4a1_silencer_off" => Some("M4A1-S"),
+        "m4a1" => Some("M4A4"),
+        "usp_silencer" | "usp_silencer_off" => Some("USP-S"),
+        "hkp2000" => Some("P2000"),
+        "glock" => Some("GLOCK"),
+        "deagle" => Some("DEAGLE"),
+        "awp" => Some("AWP"),
+        "ssg08" => Some("SSG08"),
+        "galilar" => Some("GALIL"),
+        "famas" => Some("FAMAS"),
+        "aug" => Some("AUG"),
+        "sg556" => Some("SG553"),
+        "mp9" => Some("MP9"),
+        "mac10" => Some("MAC10"),
+        "mp7" => Some("MP7"),
+        "mp5sd" => Some("MP5"),
+        "ump45" => Some("UMP45"),
+        "p90" => Some("P90"),
+        "bizon" => Some("BIZON"),
+        "p250" => Some("P250"),
+        "tec9" => Some("TEC9"),
+        "fiveseven" => Some("5-7"),
+        "cz75a" => Some("CZ75"),
+        "elite" => Some("DUALS"),
+        "revolver" => Some("R8"),
+        "xm1014" => Some("XM1014"),
+        "mag7" => Some("MAG7"),
+        "nova" => Some("NOVA"),
+        "sawedoff" => Some("SAWED"),
+        "m249" => Some("M249"),
+        "negev" => Some("NEGEV"),
+        "scar20" => Some("SCAR20"),
+        "g3sg1" => Some("G3SG1"),
+        "taser" => Some("ZEUS"),
+        "hegrenade" => Some("HE"),
+        "inferno" | "molotov" => Some("MOLLY"),
+        "incgrenade" => Some("INC"),
+        "flashbang" => Some("FLASH"),
+        "smokegrenade" => Some("SMOKE"),
+        "decoy" => Some("DECOY"),
+        "planted_c4" | "c4" => Some("C4"),
+        "world" | "worldent" => Some("WORLD"),
+        s if s.starts_with("knife") || s.starts_with("bayonet") => Some("KNIFE"),
+        _ => None,
+    };
+    if let Some(tag) = known {
+        tag.to_string()
+    } else {
+        base.replace('_', "-").to_ascii_uppercase().chars().take(8).collect()
+    }
+}
+
+/// Top-right compact killfeed stack (auto-expiring after [`KILLFEED_HOLD_SECONDS`], up to 5 rows):
+/// `<ATTACKER> [WEAPON] [HS] [SMOKE] [FLASH] [WALL] <VICTIM>` with team colors.
+/// Anchored cleanly top-right below `round_pill` so it never collides with the top-center pill,
+/// future top-center defuse bar, or future mid-right roster strips.
+pub fn killfeed(out: &mut Vec<Rect>, kills: &[KillEvent], t: f64, size: (u32, u32)) {
+    if kills.is_empty() || !t.is_finite() {
+        return;
+    }
+    let active: Vec<&KillEvent> = kills
+        .iter()
+        .filter(|k| k.t <= t && (t - k.t) <= KILLFEED_HOLD_SECONDS)
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let visible = if active.len() > MAX_KILLFEED_ROWS {
+        &active[active.len() - MAX_KILLFEED_ROWS..]
+    } else {
+        &active[..]
+    };
+
+    let u = unit(size);
+    let dot = (1.6 * u).round().max(1.0);
+    let pad_x = (7.0 * u).round();
+    let pad_y = (4.0 * u).round();
+    let badge_pad_x = (4.0 * u).round();
+    let badge_pad_y = (2.0 * u).round();
+    let elem_gap = (6.0 * u).round();
+    let badge_gap = (3.0 * u).round();
+    let accent_w = (3.0 * u).round().max(2.0);
+    let row_h = 7.0 * dot + 2.0 * pad_y;
+    let row_gap = (4.0 * u).round();
+    let right_edge = (size.0 as f32 - 16.0 * u).round();
+    // Placed cleanly below top-center round_pill (y ≈ 14..46 * u) so long rows never touch it.
+    let mut y = (54.0 * u).round();
+    let max_row_w = (size.0 as f32 * 0.46).max(160.0 * u);
+
+    let side_text = |s: Option<Side>| match s {
+        Some(Side::T) => T_TEXT,
+        Some(Side::Ct) => CT_TEXT,
+        None => WHITE,
+    };
+    let side_accent = |s: Option<Side>| match s {
+        Some(Side::T) => T_COLOR,
+        Some(Side::Ct) => CT_COLOR,
+        None => MUTED,
+    };
+
+    for k in visible {
+        let age = (t - k.t).max(0.0);
+        let remaining = (KILLFEED_HOLD_SECONDS - age).max(0.0);
+        let fade = if remaining < KILLFEED_FADE_SECONDS {
+            (remaining / KILLFEED_FADE_SECONDS).clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        };
+        if fade <= 0.02 {
+            continue;
+        }
+
+        let wtag = weapon_tag(&k.weapon);
+        let mut badges: Vec<(&str, [u8; 3], [u8; 3])> = Vec::with_capacity(5);
+        badges.push((&wtag, WEAPON_BG, WHITE));
+        if k.headshot {
+            badges.push(("HS", HS_BG, WHITE));
+        }
+        if k.thrusmoke {
+            badges.push(("SMOKE", SMOKE_BG, SMOKE_FG));
+        }
+        if k.assisted_flash {
+            badges.push(("FLASH", BLIND_BG, BLIND_FG));
+        }
+        if k.penetrated {
+            badges.push(("WALL", WALL_BG, WALL_FG));
+        }
+
+        let badge_widths: Vec<f32> = badges.iter().map(|(label, _, _)| text_width(label, dot) + 2.0 * badge_pad_x).collect();
+        let badges_total_w: f32 = badge_widths.iter().sum::<f32>() + (badges.len().saturating_sub(1) as f32) * badge_gap;
+
+        let raw_attacker = k.attacker.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let mut name_cap = 12usize;
+        let (attacker_str, victim_str) = loop {
+            let att = raw_attacker.map(|s| truncate_label(s, name_cap));
+            let vic = truncate_label(&k.victim, name_cap);
+            let att_w = att.as_deref().map_or(0.0, |s| text_width(s, dot) + elem_gap);
+            let vic_w = text_width(&vic, dot);
+            let row_w = accent_w + pad_x + att_w + badges_total_w + elem_gap + vic_w + pad_x;
+            if row_w <= max_row_w || name_cap <= 6 {
+                break (att, vic);
+            }
+            name_cap -= 2;
+        };
+
+        let att_w = attacker_str.as_deref().map_or(0.0, |s| text_width(s, dot));
+        let vic_w = text_width(&victim_str, dot);
+        let row_w = accent_w
+            + pad_x
+            + if attacker_str.is_some() { att_w + elem_gap } else { 0.0 }
+            + badges_total_w
+            + elem_gap
+            + vic_w
+            + pad_x;
+        let x0 = (right_edge - row_w).round().max(8.0 * u);
+        let x1 = x0 + row_w;
+        let y0 = y;
+        let y1 = y0 + row_h;
+        if y1 > size.1 as f32 - 8.0 * u {
+            break;
+        }
+
+        // Row pill + left attacker team accent bar.
+        out.push(Rect { at: [x0, y0, x1, y1], color: PILL_BG, alpha: 0.80 * fade });
+        out.push(Rect { at: [x0, y0, x0 + accent_w, y1], color: side_accent(k.attacker_side), alpha: 0.96 * fade });
+
+        let text_y = (y0 + pad_y).round();
+        let mut cursor = x0 + accent_w + pad_x;
+        if let Some(att) = attacker_str.as_deref() {
+            text(out, att, (cursor.round(), text_y), dot, side_text(k.attacker_side), 0.98 * fade);
+            cursor += att_w + elem_gap;
+        }
+
+        let badge_y0 = (text_y - badge_pad_y).max(y0 + 1.0);
+        let badge_y1 = (text_y + 7.0 * dot + badge_pad_y).min(y1 - 1.0);
+        for (i, ((label, bg, fg), &bw)) in badges.iter().zip(&badge_widths).enumerate() {
+            let bx0 = cursor.round();
+            out.push(Rect { at: [bx0, badge_y0, bx0 + bw, badge_y1], color: *bg, alpha: 0.92 * fade });
+            text(out, label, ((bx0 + badge_pad_x).round(), text_y), dot, *fg, 0.98 * fade);
+            cursor += bw;
+            if i + 1 < badges.len() {
+                cursor += badge_gap;
+            }
+        }
+
+        cursor += elem_gap;
+        text(out, &victim_str, (cursor.round(), text_y), dot, side_text(k.victim_side), 0.98 * fade);
+        y = y1 + row_gap;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +615,67 @@ mod tests {
         assert!(exploded.iter().any(|r| r.color == EXPLODED_COLOR));
         assert!(!exploded.iter().any(|r| r.color == BOMB_RED));
         assert!(exploded.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
+    }
+
+    #[test]
+    fn killfeed_stacks_top_right_expires_after_hold_and_clears_round_pill() {
+        let size = (1280, 720);
+        assert_eq!(weapon_tag("weapon_m4a1_silencer"), "M4A1-S");
+        assert_eq!(weapon_tag("ak47"), "AK47");
+        assert_eq!(weapon_tag("knife_karambit"), "KNIFE");
+        assert_eq!(weapon_tag("hegrenade"), "HE");
+
+        let mk = |t: f64, att: Option<&str>, vic: &str, weapon: &str, hs: bool, smoke: bool, flash: bool, wall: bool| KillEvent {
+            t,
+            attacker: att.map(str::to_string),
+            attacker_side: att.map(|_| Side::T),
+            victim: vic.into(),
+            victim_side: Some(Side::Ct),
+            weapon: weapon.into(),
+            headshot: hs,
+            thrusmoke: smoke,
+            assisted_flash: flash,
+            penetrated: wall,
+        };
+        let kills = vec![
+            mk(1.0, Some("donk"), "NiKo", "ak47", true, true, true, true),
+            mk(4.0, Some("sh1ro"), "m0NESY", "awp", false, false, false, false),
+            mk(5.0, None, "huNter-", "planted_c4", false, false, false, false),
+            mk(5.2, Some("chopper"), "malbsMd", "m4a1_silencer", true, false, false, false),
+            mk(5.4, Some("magixx"), "Snax", "deagle", true, false, true, false),
+            mk(5.6, Some("zont1x"), "HeavyGod", "mp9", false, true, false, false),
+            mk(5.8, Some("donk"), "karrigan", "ak47", true, false, false, false),
+        ];
+
+        // At t = 2.0: only first kill is active, showing HS, SMOKE, FLASH, WALL badges.
+        let mut r1 = Vec::new();
+        killfeed(&mut r1, &kills, 2.0, size);
+        let bgs1: Vec<&Rect> = r1.iter().filter(|r| r.color == PILL_BG).collect();
+        assert_eq!(bgs1.len(), 1);
+        assert!(r1.iter().any(|r| r.color == HS_BG));
+        assert!(r1.iter().any(|r| r.color == SMOKE_BG));
+        assert!(r1.iter().any(|r| r.color == BLIND_BG));
+        assert!(r1.iter().any(|r| r.color == WALL_BG));
+        assert!(r1.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 50.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
+
+        // Verify zero overlap with top-center round_pill.
+        let mut pill = Vec::new();
+        let round = RoundMeta { number: Some(9), t_team: Some("Natus Vincere".into()), ct_team: Some("FURIA".into()), t_score: Some(0), ct_score: Some(8), ..RoundMeta::default() };
+        round_pill(&mut pill, Some(&round), &[], &[], 2.0, size);
+        let pill_bg = pill.iter().find(|r| r.color == PILL_BG).unwrap();
+        assert!(bgs1[0].at[1] > pill_bg.at[3], "killfeed must sit strictly below round_pill: kf={:?} pill={:?}", bgs1[0].at, pill_bg.at);
+
+        // At t = 5.9: 7 kills happened within 5s, capped to MAX_KILLFEED_ROWS (5), strictly stacked vertically.
+        let mut r2 = Vec::new();
+        killfeed(&mut r2, &kills, 5.9, size);
+        let bgs2: Vec<&Rect> = r2.iter().filter(|r| r.color == PILL_BG).collect();
+        assert_eq!(bgs2.len(), MAX_KILLFEED_ROWS);
+        assert!(bgs2.windows(2).all(|w| w[1].at[1] > w[0].at[3]), "killfeed rows stack without overlap");
+        assert!(r2.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
+
+        // At t = 12.0 (> 5s after last kill at 5.8): all expired.
+        let mut r3 = Vec::new();
+        killfeed(&mut r3, &kills, 12.0, size);
+        assert!(r3.is_empty());
     }
 }
