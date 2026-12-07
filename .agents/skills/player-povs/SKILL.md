@@ -73,7 +73,8 @@ just demo-video match.dem 22 throw.mp4                                     # tha
 
 The scene's first throw is the player's; the rest are the round's other grenades. Its clock starts with the earliest
 of them, so the release is at `throws[0].start` seconds (plus 0.1 for a jump-throw), which is what `--time` takes. In the window, `--scene throw.json`
-and key 5 give the same view live. As a video request it is the shot `[{"move": "player", "throw": 0, "until_aim": true},
+and key 5 give the same view live. A throw that left at a speed its movement does not
+imply carries it as `speed`: a jump-throw with W held says 30 and "W jump-throw" in its label (S71). As a video request it is the shot `[{"move": "player", "throw": 0, "until_aim": true},
 {"move": "lineup", "throw": 0, "after_player": true}]`; the player move alone plays the eye to the track's end.
 
 For several throws, or to hand someone something to judge, make a review page:
