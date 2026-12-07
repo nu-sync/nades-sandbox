@@ -45,7 +45,7 @@ pub fn load(device: &wgpu::Device, queue: &wgpu::Queue, path: PathBuf, camera: O
             let loaded = open_cached(&path).map(|(pack, scene)| {
                 let map = match shared {
                     Some(sp) => Map::new_paced_shared(&device, &queue, pack, &scene, crate::SURFACE_FORMAT, sp, &|_| {}),
-                    None => Map::new_paced(&device, &queue, pack, &scene, crate::SURFACE_FORMAT, &|_| {}),
+                    None => Map::new_paced(&device, &queue, pack, &scene, crate::assets::shared_textures(), crate::SURFACE_FORMAT, &|_| {}),
                 };
                 nades_render::wait_unlocked(&device, &queue);
                 let view = camera.map_or_else(|| middle(&scene), |(eye, pitch, yaw, fov)| View::from_cs(eye.map(|v| v as f32), pitch as f32, yaw as f32, fov as f32));

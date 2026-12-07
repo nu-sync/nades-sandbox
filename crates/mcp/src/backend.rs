@@ -169,8 +169,22 @@ impl Backend {
                 false,
             ));
         }
-        pack.scene()
+        let scene = pack
+            .scene()
             .map_err(|e| error("pack_invalid", e.to_string(), false))?;
+        if scene.has_shared_textures() {
+            let shared_path = nades_config::shared_textures_pack(&self.0.config.packs_dir);
+            let shared_pack = Pack::open(&shared_path).map_err(|e| {
+                error(
+                    "pack_invalid",
+                    format!("Missing or invalid shared textures pack {}: {e}", shared_path.display()),
+                    false,
+                )
+            })?;
+            shared_pack
+                .shared_textures()
+                .map_err(|e| error("pack_invalid", e.to_string(), false))?;
+        }
         if let Ok(mut cache) = self.0.preflight_cache.lock() {
             cache.insert(path.clone(), (len, mtime, map.to_owned()));
         }

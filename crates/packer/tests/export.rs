@@ -182,7 +182,7 @@ fn lightmap_coordinates_agree_across_uv_seams() {
         let model = glam::Mat4::from_cols_array(&d.model);
         let quantized = |i: usize| -> [i16; 3] { std::array::from_fn(|k| i16::from_le_bytes([positions[i * 8 + k * 2], positions[i * 8 + k * 2 + 1]])) };
         let world = |i: usize| model.transform_point3(glam::Vec3::from_array(quantized(i).map(|c| f32::from(c) / 32767.0)));
-        let coordinates = |i: usize| glam::Vec2::new(f32::from_le_bytes(uv[i * 8..i * 8 + 4].try_into().unwrap()), f32::from_le_bytes(uv[i * 8 + 4..i * 8 + 8].try_into().unwrap()));
+        let coordinates = |i: usize| glam::Vec2::new(f32::from(u16::from_le_bytes([uv[i * 4], uv[i * 4 + 1]])) / 65535.0, f32::from(u16::from_le_bytes([uv[i * 4 + 2], uv[i * 4 + 3]])) / 65535.0);
         let index = |k: usize| -> usize {
             match d.index_format {
                 nades_pack::scene::IndexFormat::U16 => usize::from(u16::from_le_bytes([indices[k * 2], indices[k * 2 + 1]])),

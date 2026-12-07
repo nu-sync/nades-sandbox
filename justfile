@@ -56,10 +56,11 @@ map +maps: build
     ./target/release/nades-pack setup {{ maps }}
     for m in {{ maps }}; do ./target/release/nades-pack "$m"; done
 
-# Fetch and pack every pool map, and the shared effects pack.
+# Fetch and pack every pool map, deduplicate shared textures, and build the shared effects pack.
 maps: build
     ./target/release/nades-pack setup {{ pool }}
     for m in {{ pool }}; do ./target/release/nades-pack "$m"; done
+    ./target/release/nades-pack --shared-textures
     ./target/release/nades-pack --effects
 
 # Fetch what maps need from Steam's CS2 depot (DepotDownloader), once before their first pack.
@@ -73,6 +74,10 @@ pack $map='de_cache': build
 # Build the shared effects pack (the smoke noise and the fire's flipbooks) from the game's pak01.
 effects: build
     ./target/release/nades-pack --effects
+
+# Deduplicate textures shared by 2+ packed maps into <packs>/shared/textures.pack.
+shared-textures: build
+    ./target/release/nades-pack --shared-textures
 
 # Everything a player's view needs, from nothing: fetches the view models' archives and builds their pack. Run it again at any time; `just viewmodel --grenades-only` is the small one (4.3 GB instead of 17).
 viewmodel *args: build
@@ -101,6 +106,7 @@ doctor:
         echo "packed maps:"
         for p in "$packs"/*.pack; do [ -e "$p" ] && printf '  %-12s %s\n' "$(basename "$p" .pack)" "$(du -h "$p" | cut -f1)"; done
         ok "shared effects pack" "$packs/shared/effects.pack"
+        ok "shared textures pack (just shared-textures)" "$packs/shared/textures.pack"
         ok "shared view-model pack (just viewmodel)" "$packs/shared/viewmodel.pack"
     fi
 

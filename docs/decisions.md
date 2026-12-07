@@ -2336,3 +2336,69 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
 - **Checks:** `cargo clippy --release --workspace --all-targets -- -D warnings`, `just check-windows`, `just format-check`,
   `nv12_vs_ffmpeg`, workspace unit/integration tests + ignored local pack/BVH/GPU tests, and `nades-mcp --example verify`
   (all 60+ live-window checks) passing.
+
+## S73 · Pack Format v4: spatial draw clustering, compact vertex streams, cross-map shared textures, and WebP stills
+
+- **Decision:** bump `nades_pack::VERSION` from 3 to 4 with four coordinated changes: (1) spatial draw clustering in
+  the packer (`cluster_triangles` / `cluster_instances` on opaque and alpha-tested draws, splitting index/instance
+  ranges only with zero vertex duplication) paired with per-frame reversed-Z frustum culling in `Map::render_scene`,
+  (2) compact vertex streams (`unorm16 × 2` quantized `uv0`/`uv1` with `Float32` fallback when span exceeds `16.0`,
+  `unorm16 × 2` `lightmap.uv`, `unorm8 × 4` `paint`), (3) cross-map `<packs>/shared/textures.pack` deduplicating
+  textures shared by ≥2 maps on disk and sharing a single GPU `wgpu::Texture` across resident maps via
+  `SharedPipelines::shared_textures` (plus pack-time single-map content-hash dedupe, removing S64's 6-thread runtime
+  `compare_textures` page-faults), and (4) WebP still encoding (lossy Q=88 via FFmpeg `libwebp` with pure-Rust lossless
+  `image-webp` fallback) as the default still format for `lineup_render` while keeping `.png` for explicit `.png` paths,
+  `view_render`, and `frame_capture`. Also add `nades-pack upgrade` to upgrade existing v3 packs in place (~9 s for all
+  7 maps + `effects.pack` + `viewmodel.pack`) without re-downloading Steam depots.
+- **Why:** after S72 made BVH traversal, smoke/post shaders, and video encoding lean, the map draw bundle itself was
+  the largest remaining GPU, VRAM, and disk cost. Monolithic map-spanning draws forced Metal to shade off-screen
+  geometry; v3 stored 4× `f32` paint and 2× `f32` UVs/lightmap UVs; and 235 common `pak01` textures were duplicated
+  across the 7 pool maps on disk and in resident VRAM.
+- **Design choices:**
+  - **Direct frustum-culled `MapDraw` list over spatial `wgpu::RenderBundle` cells:** pre-baking ~64 spatial
+    `wgpu::RenderBundle` cells per map added ~152–177 MB of CPU `wgpu` resource-tracker overhead across 7 resident maps
+    (each bundle clones tracked refs to all 600–800 bindless textures in `scene_group`). Drawing visible opaque/mask
+    clusters sorted by `(stage, double_sided, index_format)` (and blended draws in original order) directly via
+    `pass.draw_indexed` reclaimed the ~152 MB overhead and enabled exact per-cluster AABB culling (`NADES_NO_CULL=1`
+    disables culling for verification).
+  - **Lossy WebP via FFmpeg `libwebp` + pure-Rust fallback:** `image-webp` in Rust only encodes lossless VP8L (−15–18%
+    size). Piping packed RGB to `ffmpeg -c:v libwebp -quality 88 -compression_level 4` in the existing background still
+    threads achieves ~−90% bytes at 38.9 dB PSNR, automatically falling back to pure-Rust lossless `image-webp` when
+    FFmpeg lacks `libwebp`.
+- **Measured** (alternated against `main` `64f3e9c` Pack v3 on macOS, medians):
+  - **Disk footprint (7 pool maps + `shared/textures.pack`):** 6,034.0 MB → 5,116.8 MB (**−917.2 MB / −15.2%**);
+    `shared/textures.pack` holds 235 shared textures (131.8 MB). Upgraded from v3 in 9.06 s.
+  - **`--bench-offscreen` 2880×1800 GPU frame time (`n = 5`, load 11.9 / 11.3 / 13.7):**
+    `de_ancient` 4.470 ms → 3.237 ms (**−27.6%**), `de_inferno` 5.186 ms → 4.078 ms (**−21.4%**),
+    `de_cache` 4.155 ms → 3.441 ms (**−17.2%**), `de_mirage` 1.626 ms → 1.409 ms (**−13.3%**).
+    At 1920×1080 on `de_ancient` (330 frames): 4.000 ms → 2.664 ms (**−33.4%**).
+  - **Resident 7-map session (`--bench-maps all:2`, `n = 3` alternated, load 8.2 / 12.0 / 12.7):**
+    `held_mb` 5,813.3 MB → 5,257.8 MB (**−555.5 MB / −9.6%**), `graphics_mb` 4,659.7 MB → 4,528.0 MB (**−131.7 MB /
+    −2.8%**), `footprint_mb` 5,398.6 MB → 5,315.9 MB (−82.7 MB / −1.5%), `peak_footprint_mb` 5,454.4 MB → 5,336.0 MB
+    (−118.4 MB / −2.2%), `settled_ms` 525.4 ms → 524.0 ms (−0.3%), warm map switch 8.3 ms → 7.8 ms (−5.8%).
+  - **MCP `lineup_render` 1080p60 (`n = 5` alternated, load 10.2–14.4):**
+    - `de_ancient` (1,387 frames): wall 5.33 s → 4.65 s (**−12.7%**), `frames_s` 5.15 s → 4.42 s (**−14.1%**), GPU
+      `wait_s` 3.42 s → 0.82 s (**−76.0%**), startup 0.17 s → 0.15 s (−7.7%), 5 stills 18,080 KB (`.png`) → 2,519 KB
+      (`.webp`, **−86.1%**).
+    - `de_mirage` (1,239 frames, encoder-bound): wall 4.18 s → 4.17 s (−0.1%), startup 0.16 s → 0.15 s (−8.7%), GPU
+      `wait_s` 0.17 s → 0.14 s (−17.0%), renderer peak 1,148 MB → 1,125 MB (−2.0%), 5 stills 14,709 KB → 1,619 KB
+      (**−89.0%**).
+    - Single-run cross-check on `de_cache` (wall 5.94 s → 4.81 s, **−19.0%**, `wait_s` 1.41 s → 0.52 s, **−63.1%**) and
+      `de_inferno` (wall 6.04 s → 4.80 s, **−20.5%**, `wait_s` 2.84 s → 1.30 s, **−54.2%**). On the heaviest maps
+      (`de_ancient`, `de_inferno`), faster frame submission overlaps async upload + `drawn.bvh` + Metal `owned unmapped`
+      parameter buffers transiently during flight (peak ~2.4–2.5 GB vs ~1.9–2.2 GB), while steady-state offscreen peak
+      is unchanged (`de_ancient` 1,000f: 1,381 → 1,421 MB, CPU max RSS 105.0 → 58.8 MB; `de_inferno` 330f: 1,553 →
+      1,579 MB, CPU max RSS 167.9 → 71.2 MB).
+  - **Single stills (`de_mirage`, `n = 5`, load 7.2 / 8.6 / 11.9):**
+    1080p `.png` 68.2 ms → 66.5 ms (−2.4%), `.webp` 3,178 KB → 317 KB (**−90.0%**);
+    4K `.png` 104.4 ms → 101.6 ms (−2.7%), `.webp` 11,118 KB → 952 KB (**−91.4%**).
+  - **Startup guard (`--exit-after-first-frame`, `n = 7` alternated, load 5.8 / 9.1 / 12.5):**
+    `first_frame` 98.8 ms → 98.0 ms (−0.8%), `window:visible` 122.9 ms → 120.5 ms (−2.0%), `peak_footprint_mb`
+    1,646.6 MB → 1,642.4 MB (−0.3%).
+  - **Visual parity (1280×720 across Mirage smoke, Anubis molotov, Cache, Ancient, Inferno):**
+    culled vs `NADES_NO_CULL=1` is bit-identical (`max = 0, mean = 0.000000`) on all deterministic scenes; v3 vs v4
+    mean RGB diff is `0.0031–0.0532/255` (99.94–99.99% pixels within ±2).
+- **Checks:** `just format-check`, `cargo clippy --release --workspace --all-targets -- -D warnings`, `just check-windows`,
+  `cargo test --release --workspace` (excluding pre-existing untracked `.claude/worktrees/w-jumpthrow/` check),
+  `cargo test --release -p nades-pack -- --ignored`, `cargo test --release -p nades-sandbox --bin nades-sandbox -- --ignored --skip lineup_probe`,
+  `nv12_vs_ffmpeg`, and `nades-mcp --example verify` (all 65 live-window checks) passing.

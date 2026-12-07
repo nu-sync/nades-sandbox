@@ -270,8 +270,15 @@ esac
     // no normals or tangents in this export: up and across, 8 bytes a vertex
     assert_eq!(&wall_draw.frames.of(geometry)[..8], &[0, 127, 0, 0, 127, 0, 0, 127]);
     let lm = wall_draw.lightmap.unwrap().uv.of(geometry);
-    assert_eq!(f32::from_le_bytes(lm[8..12].try_into().unwrap()), 32768.0 / 65535.0);
-    assert_eq!(&wall_draw.uv0.of(geometry)[8..12], &4.0f32.to_le_bytes());
+    assert_eq!(u16::from_le_bytes([lm[4], lm[5]]), 32768);
+    match wall_draw.uv0.encoding {
+        nades_pack::scene::UvEncoding::Unorm16 { offset, scale } => {
+            let bytes = wall_draw.uv0.span.of(geometry);
+            let u1 = f32::from(u16::from_le_bytes([bytes[4], bytes[5]])) / 65535.0 * scale[0] + offset[0];
+            assert!((u1 - 4.0).abs() < 1e-4, "decoded u1 = {u1}");
+        }
+        nades_pack::scene::UvEncoding::Float32 => panic!("expected Unorm16 for span <= 16"),
+    }
     // instances: two keep the winding, the mirrored one gets the triangles reversed
     assert_eq!((kept.instances.unwrap().count, mirrored.instances.unwrap().count), (2, 1));
     assert_eq!(kept.world_transforms(geometry)[1], glam::Mat4::from_scale_rotation_translation(glam::Vec3::splat(2.0), glam::Quat::IDENTITY, glam::Vec3::new(0.0, 0.0, 5.0)).to_cols_array());

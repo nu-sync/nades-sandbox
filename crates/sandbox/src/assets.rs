@@ -311,6 +311,28 @@ pub fn effects() -> (Vec<u8>, bool, Option<nades_render::throw::Flipbooks>) {
     }
 }
 
+/// The cross-map shared textures pack (`<packs>/shared/textures.pack`), mapped once per process when present.
+pub fn shared_textures() -> Option<std::sync::Arc<nades_render::map::SharedTextureSource>> {
+    static SHARED: OnceLock<Option<std::sync::Arc<nades_render::map::SharedTextureSource>>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let path = nades_config::shared_textures_pack(packs());
+            if !path.is_file() {
+                return None;
+            }
+            match nades_pack::Pack::open(&path)
+                .and_then(|pack| nades_render::map::SharedTextureSource::open(Box::leak(Box::new(pack))))
+            {
+                Ok(src) => Some(src),
+                Err(e) => {
+                    eprintln!("shared textures: {} ({e:#}; `nades-pack --shared-textures` builds it)", path.display());
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
 /// The game's view models from the shared view-model pack, for the player view; none (said once on stderr) where the
 /// pack is not built, and the player view then shows no hands.
 pub fn view_models() -> Option<std::sync::Arc<nades_pack::viewmodel::ViewModels>> {

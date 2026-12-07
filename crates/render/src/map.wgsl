@@ -86,8 +86,11 @@ struct Slot {
     material: u32,
     probe_offset: u32,
     probe_count: u32,
-    _pad0: u32,
+    // bit 0: uv0 is Float32 (else Unorm16 * uv0_xform.zw + uv0_xform.xy); bit 1: uv1 is Float32
+    uv_flags: u32,
     _pad1: u32,
+    uv0_xform: vec4<f32>,
+    uv1_xform: vec4<f32>,
 }
 
 struct Material {
@@ -186,16 +189,25 @@ fn vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Var
     out.normal = slot.normal_matrix * normal.xyz;
     // a tangent turns like a position's direction, its handedness kept
     out.tangent = vec4<f32>((slot.world * vec4<f32>(tangent.xyz, 0.0)).xyz, select(1.0, -1.0, tangent.w < 0.0));
-    let uv0 = pair(slot.uv0 + 2u * v);
+    var uv0: vec2<f32>;
+    if (slot.uv_flags & 1u) != 0u {
+        uv0 = pair(slot.uv0 + 2u * v);
+    } else {
+        uv0 = unpack2x16unorm(geometry[slot.uv0 + v]) * slot.uv0_xform.zw + slot.uv0_xform.xy;
+    }
     var uv1 = uv0;
     if slot.uv1 != NONE {
-        uv1 = pair(slot.uv1 + 2u * v);
+        if (slot.uv_flags & 2u) != 0u {
+            uv1 = pair(slot.uv1 + 2u * v);
+        } else {
+            uv1 = unpack2x16unorm(geometry[slot.uv1 + v]) * slot.uv1_xform.zw + slot.uv1_xform.xy;
+        }
     }
     out.uv = vec4<f32>(uv0, uv1);
     out.lightmap_uv = vec2<f32>(0.0);
     out.lit = 0u;
     if slot.lightmap != NONE {
-        out.lightmap_uv = pair(slot.lightmap + 2u * v);
+        out.lightmap_uv = unpack2x16unorm(geometry[slot.lightmap + v]);
         out.lit = 1u;
     }
     out.color = vec4<f32>(1.0);
@@ -204,8 +216,7 @@ fn vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Var
     }
     out.paint = vec4<f32>(0.0);
     if slot.paint != NONE {
-        let at = slot.paint + 4u * v;
-        out.paint = vec4<f32>(bitcast<f32>(geometry[at]), bitcast<f32>(geometry[at + 1u]), bitcast<f32>(geometry[at + 2u]), bitcast<f32>(geometry[at + 3u]));
+        out.paint = unpack4x8unorm(geometry[slot.paint + v]);
     }
     out.material = slot.material;
     out.probe_range = vec2<u32>(slot.probe_offset, slot.probe_count);

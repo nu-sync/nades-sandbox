@@ -24,6 +24,7 @@ image-webp.workspace = true
 memmap2.workspace = true
 meshopt.workspace = true
 png.workspace = true
+postcard.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

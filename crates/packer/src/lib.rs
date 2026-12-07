@@ -34,7 +34,9 @@ pub mod physics;
 pub mod post;
 pub mod resample;
 pub mod setup;
+pub mod shared_textures;
 pub mod textures;
+pub mod upgrade;
 pub mod world;
 
 use std::borrow::Cow;
@@ -673,10 +675,110 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     for (p, t) in planned.iter_mut().zip(records) {
         p.texture = t;
     }
-    let textures_section = textures::fill(&planned, &chunks, &game)?;
-    stage("fill the Textures section");
+    let filled_section = textures::fill(&planned, &chunks, &game)?;
 
-    let textures: Vec<_> = planned.into_iter().map(|p| p.texture).collect();
+    // Exact content-hash dedupe (eliminating S64's runtime compare_textures page faults) + automatic
+    // sharing against an existing `<packs>/shared/textures.pack` if one is present beside `inputs.out`.
+    let existing_shared_keys: std::collections::HashSet<[u64; 2]> = inputs
+        .out
+        .parent()
+        .map(nades_config::shared_textures_pack)
+        .filter(|p| p.is_file())
+        .and_then(|p| nades_pack::Pack::open(&p).ok())
+        .and_then(|p| p.shared_textures().ok())
+        .map(|st| st.entries.into_iter().map(|e| e.key).collect())
+        .unwrap_or_default();
+
+    let mut by_content: HashMap<[u64; 2], usize> = HashMap::new();
+    let mut kept_after_hash: Vec<usize> = Vec::with_capacity(planned.len());
+    let mut hash_remap: Vec<u32> = Vec::with_capacity(planned.len());
+    let mut kept_keys: Vec<[u64; 2]> = Vec::with_capacity(planned.len());
+    for (i, p) in planned.iter().enumerate() {
+        let t = &p.texture;
+        let base = chunks[t.local_chunk().expect("local") as usize].offset;
+        let key = nades_pack::shared_textures::texture_key(
+            t,
+            t.mips.iter().map(|m| &filled_section[(base + m.offset) as usize..(base + m.offset + m.len()) as usize]),
+        );
+        let mapped = *by_content.entry(key).or_insert_with(|| {
+            let pos = kept_after_hash.len();
+            kept_after_hash.push(i);
+            kept_keys.push(key);
+            pos
+        });
+        hash_remap.push(mapped as u32);
+    }
+    let any_deduped_or_shared = kept_after_hash.len() < planned.len() || kept_keys.iter().any(|k| existing_shared_keys.contains(k));
+    let (textures, chunks, textures_section) = if any_deduped_or_shared {
+        let remap2 = |t: &mut Option<u32>| {
+            if let Some(i) = t {
+                *i = hash_remap[*i as usize];
+            }
+        };
+        for m in &mut materials {
+            remap2(&mut m.base_color);
+            remap2(&mut m.normal);
+            remap2(&mut m.occlusion);
+            match &mut m.shading {
+                Shading::Environment(e) => {
+                    for l in &mut e.layers {
+                        remap2(&mut l.color);
+                        remap2(&mut l.normal);
+                        remap2(&mut l.height);
+                    }
+                }
+                Shading::Layered(l) => {
+                    remap2(&mut l.color2);
+                    remap2(&mut l.modulation);
+                }
+                Shading::Generic | Shading::Effects(_) | Shading::Unlit { .. } | Shading::Black => {}
+            }
+        }
+        let remap_lm2 = |l: Lightmaps| Lightmaps { irradiance: hash_remap[l.irradiance as usize], directional: l.directional.map(|t| hash_remap[t as usize]), shadows: l.shadows.map(|t| hash_remap[t as usize]), ..l };
+        let mut new_textures: Vec<nades_pack::scene::Texture> = kept_after_hash
+            .iter()
+            .zip(&kept_keys)
+            .map(|(&orig_i, &key)| {
+                let mut t = planned[orig_i].texture.clone();
+                if existing_shared_keys.contains(&key) {
+                    let base = t.mips.first().map_or(0, |m| m.offset);
+                    for m in &mut t.mips {
+                        m.offset -= base;
+                    }
+                    t.storage = nades_pack::scene::TextureStorage::Shared { key };
+                } else {
+                    t.storage = nades_pack::scene::TextureStorage::Local { chunk: 0 };
+                }
+                t
+            })
+            .collect();
+        let new_chunks = textures::assign_chunks(&mut new_textures, CHUNK_TARGET);
+        let new_len = new_chunks.last().map_or(0, |c| c.offset + c.len) as usize;
+        let mut new_section = vec![0u8; new_len];
+        for (new_i, &orig_i) in kept_after_hash.iter().enumerate() {
+            let dst_t = &new_textures[new_i];
+            let Some(dst_chunk) = dst_t.local_chunk() else { continue };
+            let src_t = &planned[orig_i].texture;
+            let src_base = chunks[src_t.local_chunk().expect("local") as usize].offset;
+            let dst_base = new_chunks[dst_chunk as usize].offset;
+            for (dm, sm) in dst_t.mips.iter().zip(&src_t.mips) {
+                let d0 = (dst_base + dm.offset) as usize;
+                let s0 = (src_base + sm.offset) as usize;
+                let n = dm.len() as usize;
+                new_section[d0..d0 + n].copy_from_slice(&filled_section[s0..s0 + n]);
+            }
+        }
+        let _ = remap_lm2; // applied below via lightmaps/probes/skybox_lightmaps/sky
+        (new_textures, new_chunks, new_section)
+    } else {
+        (planned.into_iter().map(|p| p.texture).collect(), chunks, filled_section)
+    };
+    let remap_lm2 = |l: Lightmaps| Lightmaps { irradiance: hash_remap[l.irradiance as usize], directional: l.directional.map(|t| hash_remap[t as usize]), shadows: l.shadows.map(|t| hash_remap[t as usize]), ..l };
+    let lightmaps = if any_deduped_or_shared { lightmaps.map(remap_lm2) } else { lightmaps };
+    let probes = if any_deduped_or_shared { probes.map(|p| nades_pack::scene::Probes { irradiance: hash_remap[p.irradiance as usize], shadows: p.shadows.map(|t| hash_remap[t as usize]), ..p }) } else { probes };
+    let skybox_lightmaps = if any_deduped_or_shared { skybox_lightmaps.map(remap_lm2) } else { skybox_lightmaps };
+    let sky = if any_deduped_or_shared { sky.map(|s| Sky { texture: hash_remap[s.texture as usize], ..s }) } else { sky };
+    stage("fill the Textures section");
     let mut counts = counts.into_iter();
     let map_draws = counts.next().expect("the map's draws");
     let sky_draws = counts.next();
@@ -711,17 +813,7 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
         shading,
         skipped: skipped.into_iter().map(|(reason, count)| Skipped { reason, count }).collect(),
     };
-    let texcoord2_outside = all_draws
-        .iter()
-        .filter(|d| d.lightmap.is_some_and(|l| l.from == nades_pack::scene::UvSet::Texcoord2))
-        .filter(|d| {
-            let uv = d.lightmap.expect("filtered").uv.of(&geometry.bytes);
-            uv.chunks_exact(4).any(|c| {
-                let x = f32::from_le_bytes(c.try_into().expect("4 bytes"));
-                !(-0.001..=1.001).contains(&x)
-            })
-        })
-        .count() as u32;
+    let texcoord2_outside = sum(|d| d.texcoord2_outside);
     let missing_uv0 = sum(|d| d.missing_uv0);
     let missing_frames = sum(|d| d.missing_frames);
     let skybox = match (skybox_file, sky_draws) {

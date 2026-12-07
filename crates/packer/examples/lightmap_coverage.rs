@@ -73,7 +73,7 @@ fn main() -> Result<()> {
     for d in &scene.draws {
         let Some(l) = d.lightmap else { continue };
         let uv = l.uv.of(pack.geometry());
-        let at = |k: usize| (f32::from_le_bytes(uv[k * 8..k * 8 + 4].try_into().unwrap()), f32::from_le_bytes(uv[k * 8 + 4..k * 8 + 8].try_into().unwrap()));
+        let at = |k: usize| (f32::from(u16::from_le_bytes([uv[k * 4], uv[k * 4 + 1]])) / 65535.0, f32::from(u16::from_le_bytes([uv[k * 4 + 2], uv[k * 4 + 3]])) / 65535.0);
         let idx = d.indices.of(pack.geometry());
         let index = |k: usize| match d.index_format {
             nades_pack::scene::IndexFormat::U16 => usize::from(u16::from_le_bytes([idx[k * 2], idx[k * 2 + 1]])),
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
         let Some(l) = d.lightmap else { continue };
         let uv = l.uv.of(pack.geometry());
         let n = d.vertex_count as usize;
-        let at = |k: usize| (f32::from_le_bytes(uv[k * 8..k * 8 + 4].try_into().unwrap()), f32::from_le_bytes(uv[k * 8 + 4..k * 8 + 8].try_into().unwrap()));
+        let at = |k: usize| (f32::from(u16::from_le_bytes([uv[k * 4], uv[k * 4 + 1]])) / 65535.0, f32::from(u16::from_le_bytes([uv[k * 4 + 2], uv[k * 4 + 3]])) / 65535.0);
         let off = (0..n).filter(|&k| { let (u, v) = at(k); !charted(u, v) }).count();
         let dark = (0..n).filter(|&k| { let (u, v) = at(k); lit(u, v) < 0.002 }).count();
         let set = if l.from == UvSet::Texcoord1 { 0 } else { 1 };

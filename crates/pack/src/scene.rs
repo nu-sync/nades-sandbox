@@ -139,14 +139,20 @@ use serde::{Deserialize, Serialize};
 
 /// Bytes per vertex in [`Draw::positions`]: snorm16 × 4.
 pub const POSITION_STRIDE: u64 = 8;
-/// Bytes per vertex in [`Draw::uv0`], [`Draw::uv1`] and [`LightmapUv::uv`]: f32 × 2.
+/// Bytes per vertex in an unquantized `Float32` UV stream: f32 × 2.
 pub const UV_STRIDE: u64 = 8;
+/// Bytes per vertex in a quantized `Unorm16` UV stream or [`LightmapUv::uv`]: unorm16 × 2.
+pub const UV_UNORM16_STRIDE: u64 = 4;
+/// Bytes per vertex in [`LightmapUv::uv`]: unorm16 × 2 in [0, 1].
+pub const LIGHTMAP_UV_STRIDE: u64 = 4;
 /// Bytes per vertex in [`Draw::frames`]: the normal and the tangent, snorm8 × 4 each.
 pub const FRAME_STRIDE: u64 = 8;
 /// Bytes per vertex in [`Draw::colors`]: unorm8 × 4.
 pub const COLOR_STRIDE: u64 = 4;
-/// Bytes per vertex in [`Draw::paint`]: f32 × 4.
-pub const PAINT_STRIDE: u64 = 16;
+/// Bytes per vertex in [`Draw::paint`]: unorm8 × 4 in [0, 1] (layer 2, layer 3, wetness, softness).
+pub const PAINT_STRIDE: u64 = 4;
+/// Maximum per-axis UV span for `UvEncoding::Unorm16` (16.0 / 65535 ≈ 0.00024, ~1/4 texel on 1024 px).
+pub const QUANTIZED_UV_MAX_SPAN: f32 = 16.0;
 /// Bytes per instance in [`Instances::transforms`]: a column-major 4×4 f32 matrix.
 pub const INSTANCE_STRIDE: u64 = 64;
 /// Every span in the Geometry section starts on this boundary.
@@ -205,11 +211,36 @@ pub enum UvSet {
     Texcoord2,
 }
 
+/// Encoding of a draw's texture coordinate stream (`uv0` or `uv1`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum UvEncoding {
+    /// Quantized `unorm16 × 2` (4 bytes/vertex): `uv = unorm16 * scale + offset`.
+    Unorm16 { offset: [f32; 2], scale: [f32; 2] },
+    /// Full `f32 × 2` (8 bytes/vertex) fallback for draws with large UV tiling spans.
+    Float32,
+}
+
+impl UvEncoding {
+    pub fn stride(self) -> u64 {
+        match self {
+            Self::Unorm16 { .. } => UV_UNORM16_STRIDE,
+            Self::Float32 => UV_STRIDE,
+        }
+    }
+}
+
+/// A texture coordinate stream span and its vertex encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct UvSpan {
+    pub span: Span,
+    pub encoding: UvEncoding,
+}
+
 /// A draw's lightmap coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LightmapUv {
-    /// f32 × 2 per vertex, `vertex_count` of them, in [0, 1]; v = 0 is the lightmap's first row. Shared by every
-    /// instance of an instanced draw.
+    /// unorm16 × 2 per vertex (`LIGHTMAP_UV_STRIDE` = 4 bytes), `vertex_count` of them, in [0, 1]; v = 0 is the
+    /// lightmap's first row. Shared by every instance of an instanced draw.
     pub uv: Span,
     pub from: UvSet,
 }
@@ -239,17 +270,17 @@ pub struct Draw {
     pub vertex_count: u32,
     /// snorm16 × 4 per vertex: x, y, z in [-1, 1] before `model`, w stored as 32767 (1.0).
     pub positions: Span,
-    /// f32 × 2 per vertex: TEXCOORD_0, the base colour's coordinates.
-    pub uv0: Span,
-    /// f32 × 2 per vertex: TEXCOORD_1, when the primitive has it.
-    pub uv1: Option<Span>,
+    /// TEXCOORD_0, the base colour's coordinates (quantized unorm16×2 or f32×2).
+    pub uv0: UvSpan,
+    /// TEXCOORD_1, when the primitive has it (quantized unorm16×2 or f32×2).
+    pub uv1: Option<UvSpan>,
     /// The lightmap coordinates, or none: such a draw is lit without the lightmaps.
     pub lightmap: Option<LightmapUv>,
     /// snorm8 × 4 normal, then snorm8 × 4 tangent with the bitangent's sign in w, per vertex.
     pub frames: Span,
     /// unorm8 × 4 per vertex: COLOR_0, or none (white).
     pub colors: Option<Span>,
-    /// f32 × 4 per vertex: `_TEXCOORD_4`, the vertex paint, or none (zero).
+    /// unorm8 × 4 per vertex: `_TEXCOORD_4`, the vertex paint in [0, 1], or none (zero).
     pub paint: Option<Span>,
     /// `index_count` indices of `index_format`, three per counter-clockwise triangle.
     pub indices: Span,
@@ -603,6 +634,15 @@ pub enum Semantic {
     ProbeShadows,
 }
 
+/// Where a texture's mip bytes live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextureStorage {
+    /// Inside this pack's own `Textures` section, in `Scene::chunks[chunk]`.
+    Local { chunk: u32 },
+    /// Inside `<packs>/shared/textures.pack`, identified by its 128-bit content+descriptor key.
+    Shared { key: [u64; 2] },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Texture {
     /// The export's image name, or the game path or VPK entry; for debugging.
@@ -618,8 +658,8 @@ pub struct Texture {
     pub layers: u32,
     /// A 3D texture of `layers` slices (one mip): the light probes' atlases.
     pub volume: bool,
-    /// An index into [`Scene::chunks`]: every mip is inside it.
-    pub chunk: u32,
+    /// Where the mip bytes are stored (locally in a chunk of this pack, or in `<packs>/shared/textures.pack`).
+    pub storage: TextureStorage,
     /// Largest first; every level down to the smallest the source stores.
     pub mips: Vec<Mip>,
     pub source: TextureSource,
@@ -633,6 +673,20 @@ impl Texture {
 
     pub fn is_cube(&self) -> bool {
         self.layers == 6 && !self.volume
+    }
+
+    pub fn local_chunk(&self) -> Option<u32> {
+        match self.storage {
+            TextureStorage::Local { chunk } => Some(chunk),
+            TextureStorage::Shared { .. } => None,
+        }
+    }
+
+    pub fn shared_key(&self) -> Option<[u64; 2]> {
+        match self.storage {
+            TextureStorage::Shared { key } => Some(key),
+            TextureStorage::Local { .. } => None,
+        }
     }
 }
 
@@ -938,11 +992,12 @@ impl Scene {
         postcard::from_bytes(bytes)
     }
 
-    /// Mip `mip` of texture `texture` (every layer), from the Textures section.
+    /// Mip `mip` of local texture `texture` (every layer), from the Textures section.
     pub fn mip_bytes<'a>(&self, textures: &'a [u8], texture: u32, mip: usize) -> &'a [u8] {
         let t = &self.textures[texture as usize];
+        let chunk = t.local_chunk().expect("mip_bytes called on a shared texture");
         let m = &t.mips[mip];
-        let at = (self.chunks[t.chunk as usize].offset + m.offset) as usize;
+        let at = (self.chunks[chunk as usize].offset + m.offset) as usize;
         &textures[at..at + m.len() as usize]
     }
 
@@ -951,11 +1006,17 @@ impl Scene {
         &textures[self.chunks[chunk as usize].range()]
     }
 
-    /// The indices of the textures in chunk `chunk`: a run, since textures are in chunk order.
+    /// The indices of the local textures in chunk `chunk` (empty if none).
     pub fn chunk_textures(&self, chunk: u32) -> Range<u32> {
-        let start = self.textures.partition_point(|t| t.chunk < chunk);
-        let end = self.textures.partition_point(|t| t.chunk <= chunk);
+        let first = self.textures.iter().position(|t| t.local_chunk() == Some(chunk));
+        let Some(start) = first else { return 0..0 };
+        let end = start + self.textures[start..].iter().take_while(|t| t.local_chunk() == Some(chunk)).count();
         start as u32..end as u32
+    }
+
+    /// Whether any texture in this scene is stored in `<packs>/shared/textures.pack`.
+    pub fn has_shared_textures(&self) -> bool {
+        self.textures.iter().any(|t| t.shared_key().is_some())
     }
 
     /// Every draw: the map's, then the 3D skybox's.
@@ -995,13 +1056,13 @@ impl Scene {
                 Ok(())
             };
             stream("positions", &d.positions, POSITION_STRIDE)?;
-            stream("uv0", &d.uv0, UV_STRIDE)?;
+            stream("uv0", &d.uv0.span, d.uv0.encoding.stride())?;
             stream("frames", &d.frames, FRAME_STRIDE)?;
             if let Some(s) = &d.uv1 {
-                stream("uv1", s, UV_STRIDE)?;
+                stream("uv1", &s.span, s.encoding.stride())?;
             }
             if let Some(lightmap) = &d.lightmap {
-                stream("lightmap uv", &lightmap.uv, UV_STRIDE)?;
+                stream("lightmap uv", &lightmap.uv, LIGHTMAP_UV_STRIDE)?;
             }
             if let Some(s) = &d.colors {
                 stream("colours", s, COLOR_STRIDE)?;
@@ -1052,14 +1113,24 @@ impl Scene {
                 return fail(format!("chunk {i} ends past the Textures section ({textures_len} bytes)"));
             }
         }
+        let mut last_local_chunk: Option<u32> = None;
         for (i, t) in self.textures.iter().enumerate() {
             let what = |field: String| format!("texture {i} ({}) {field}", t.name);
-            let Some(chunk) = self.chunks.get(t.chunk as usize) else {
-                return fail(what(format!("names chunk {} of {}", t.chunk, self.chunks.len())));
+            let local_chunk = match t.storage {
+                TextureStorage::Local { chunk: chunk_idx } => {
+                    let Some(chunk) = self.chunks.get(chunk_idx as usize) else {
+                        return fail(what(format!("names chunk {chunk_idx} of {}", self.chunks.len())));
+                    };
+                    if let Some(prev) = last_local_chunk
+                        && chunk_idx < prev
+                    {
+                        return fail(what(format!("is in chunk {chunk_idx}, before the texture ahead of it")));
+                    }
+                    last_local_chunk = Some(chunk_idx);
+                    Some((chunk_idx, chunk))
+                }
+                TextureStorage::Shared { .. } => None,
             };
-            if i > 0 && t.chunk < self.textures[i - 1].chunk {
-                return fail(what(format!("is in chunk {}, before the texture ahead of it", t.chunk)));
-            }
             if t.srgb && !t.format.has_srgb() {
                 return fail(what(format!("is sRGB in {:?}, which has no sRGB form", t.format)));
             }
@@ -1086,8 +1157,10 @@ impl Scene {
                 if !m.bytes_per_row.is_multiple_of(ROW_ALIGN) || m.bytes_per_row < row || !m.offset.is_multiple_of(u64::from(ROW_ALIGN)) {
                     return fail(what(format!("mip {level} rows are {} bytes at {} ({row} needed, {ROW_ALIGN}-aligned)", m.bytes_per_row, m.offset)));
                 }
-                if m.offset + m.len() > chunk.len {
-                    return fail(what(format!("mip {level} ends past chunk {}", t.chunk)));
+                if let Some((chunk_idx, chunk)) = local_chunk
+                    && m.offset + m.len() > chunk.len
+                {
+                    return fail(what(format!("mip {level} ends past chunk {chunk_idx}")));
                 }
             }
         }
@@ -1224,28 +1297,29 @@ mod tests {
     fn sample() -> (Scene, Vec<u8>, Vec<u8>) {
         let mut geometry = Vec::new();
         let positions: Vec<u8> = [[0i16, 0, 0, 32767], [32767, 0, 0, 32767], [0, 32767, 0, 32767]].iter().flatten().flat_map(|c| c.to_le_bytes()).collect();
-        let uv: Vec<u8> = [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0].iter().flat_map(|c| c.to_le_bytes()).collect();
+        let uv_q: Vec<u8> = [0u16, 0, 65535, 0, 0, 65535].iter().flat_map(|c| c.to_le_bytes()).collect();
         let frames: Vec<u8> = (0..3).flat_map(|_| [0u8, 127, 0, 0, 127, 0, 0, 127]).collect();
         let colors = vec![255u8; 12];
-        let paint: Vec<u8> = (0..12).flat_map(|k| (k as f32 / 12.0).to_le_bytes()).collect();
+        let paint: Vec<u8> = (0..12u8).map(|k| (k as f32 / 12.0 * 255.0).round() as u8).collect();
         let indices: Vec<u8> = [0u16, 1, 2].iter().flat_map(|c| c.to_le_bytes()).collect();
         let transforms: Vec<u8> = [translation(10.0, 0.0, 0.0), translation(0.0, 0.0, -5.0)].iter().flatten().flat_map(|c| c.to_le_bytes()).collect();
         let p = put(&mut geometry, &positions);
-        let u = put(&mut geometry, &uv);
-        let l = put(&mut geometry, &uv);
+        let u = put(&mut geometry, &uv_q);
+        let l = put(&mut geometry, &uv_q);
         let f = put(&mut geometry, &frames);
         let c = put(&mut geometry, &colors);
         let pa = put(&mut geometry, &paint);
         let i = put(&mut geometry, &indices);
         let t = put(&mut geometry, &transforms);
         let bounds = Bounds { min: [0.0; 3], max: [1.0, 1.0, 0.0] };
+        let uv_unit = UvEncoding::Unorm16 { offset: [0.0, 0.0], scale: [1.0, 1.0] };
         let draw = Draw {
             name: "triangle".into(),
             model: translation(1.0, 2.0, 3.0),
             vertex_count: 3,
             positions: p,
-            uv0: u,
-            uv1: Some(l),
+            uv0: UvSpan { span: u, encoding: uv_unit },
+            uv1: Some(UvSpan { span: l, encoding: uv_unit }),
             lightmap: Some(LightmapUv { uv: l, from: UvSet::Texcoord2 }),
             frames: f,
             colors: Some(c),
@@ -1271,7 +1345,7 @@ mod tests {
         for (k, b) in textures_bytes.iter_mut().enumerate() {
             *b = (k % 253) as u8;
         }
-        let texture = |name: &str, format, srgb, semantic, (width, height, layers), chunk, mips, source| Texture { name: name.into(), format, srgb, semantic, width, height, layers, volume: false, chunk, mips, source };
+        let texture = |name: &str, format, srgb, semantic, (width, height, layers), chunk, mips, source| Texture { name: name.into(), format, srgb, semantic, width, height, layers, volume: false, storage: TextureStorage::Local { chunk }, mips, source };
         let vpk = |entry: &str| TextureSource::MapVpk { vpk: "maps/de_test.vpk".into(), entry: entry.into() };
         let environment = Environment { layers: vec![layer(Some(0), 1), layer(Some(0), 2)], new_blending: true, tint: [1.0, 0.5, 0.25], tint_amount: 1.0 };
         let effects = Effects { additive: true, masks: [Some([1.0, 1.0, 0.1, 0.0]), None, None], color_boost: 2.0, opacity: 1.0, fade: [10.0, 1.0, 0.0, 1.0], fresnel: [0.001, 1.0, 0.0, 1.0], feather: [0.5, 1.0] };
@@ -1345,7 +1419,7 @@ mod tests {
         assert_eq!(draw.world_transforms(pack.geometry()), vec![translation(1.0, 2.0, 3.0)]);
         assert_eq!(back.draws[1].world_transforms(pack.geometry()), vec![translation(11.0, 2.0, 3.0), translation(1.0, 2.0, -2.0)]);
         assert_eq!((back.draws[1].instance_count(), back.draws[1].triangles()), (2, 2));
-        assert_eq!((back.chunk_textures(0), back.chunk_textures(1), back.chunk_textures(2)), (0..1, 1..4, 4..4));
+        assert_eq!((back.chunk_textures(0), back.chunk_textures(1), back.chunk_textures(2)), (0..1, 1..4, 0..0));
         assert_eq!(back.all_draws().count(), 3);
         assert_eq!(back.materials[0].textures(), vec![0, 0, 2, 0, 2]);
     }
@@ -1353,12 +1427,12 @@ mod tests {
     /// The Scene section is postcard: a change to any of its types changes the bytes a pack holds. This hash of the
     /// sample scene's bytes moves with them, and when it does, `VERSION` must move too, or old packs would be misread.
     #[test]
-    fn the_scene_layout_is_format_3() {
+    fn the_scene_layout_is_format_4() {
         let bytes = sample().0.to_bytes();
         let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         assert_eq!(
             (crate::VERSION, bytes.len(), hash),
-            (3, 1543, 0x58bd_b9d2_4189_8707),
+            (4, 1632, 15_859_320_577_563_425_385),
             "the Scene section's layout changed: bump nades_pack::VERSION, then update the length and hash here"
         );
     }
@@ -1372,9 +1446,9 @@ mod tests {
         let broken: Vec<(&str, Breaks)> = vec![
             ("a missing material", Box::new(|s| s.draws[0].material = 7)),
             ("a span past the section", Box::new(|s| s.draws[0].indices.offset = 1 << 20)),
-            ("an unaligned span", Box::new(|s| s.draws[0].uv0.offset += 8)),
+            ("an unaligned span", Box::new(|s| s.draws[0].uv0.span.offset += 8)),
             ("streams of different lengths", Box::new(|s| s.draws[0].vertex_count = 4)),
-            ("a short paint stream", Box::new(|s| s.draws[0].paint.as_mut().unwrap().len = 12)),
+            ("a short paint stream", Box::new(|s| s.draws[0].paint.as_mut().unwrap().len = 8)),
             ("a short frame stream", Box::new(|s| s.draws[0].frames.len = 16)),
             ("a partial triangle", Box::new(|s| s.draws[0].index_count = 2)),
             ("a short instance table", Box::new(|s| s.draws[1].instances.as_mut().unwrap().count = 3)),
