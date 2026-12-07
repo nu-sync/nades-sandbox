@@ -159,10 +159,29 @@ pub fn build_fire(flames: Vec<Flame>, kind: FireKind) -> Option<Fire> {
             }
         }
     }
-    let n = flames.len() as f64;
-    let centre = flames.iter().fold([0.0; 3], |c, f| [c[0] + f.pos[0] / n, c[1] + f.pos[1] / n, c[2] + f.pos[2] / n]);
     let end = flames.iter().map(|f| f.end).fold(f64::NEG_INFINITY, f64::max);
+    let centre = active_centre(&flames, origin, end);
     Some(Fire { kind, flames, origin, end, edge, centre })
+}
+
+/// Centroid of flames that actually ignite before `dur` (`f.start <= dur`), falling back to the origin flame.
+fn active_centre(flames: &[Flame], origin: usize, dur: f64) -> V3 {
+    let mut sum = [0.0; 3];
+    let mut count = 0usize;
+    for f in flames {
+        if f.start <= dur {
+            sum[0] += f.pos[0];
+            sum[1] += f.pos[1];
+            sum[2] += f.pos[2];
+            count += 1;
+        }
+    }
+    if count == 0 {
+        flames[origin].pos
+    } else {
+        let n = count as f64;
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    }
 }
 
 impl Fire {
@@ -188,7 +207,7 @@ impl Fire {
     /// Every sprite alive `t` seconds after detonation.
     pub fn sprites_at(&self, t: f64) -> Vec<Sprite> {
         let mut out = Vec::new();
-        if t < 0.0 {
+        if self.end <= 0.0 || t < 0.0 {
             return out;
         }
         let cap = self.cap_at(t);
@@ -396,6 +415,9 @@ impl Fire {
     /// The ground under each flame: a dim burning film fading out over the fire's last two seconds, and a scorch over
     /// 10 s that is still there once the fire is out.
     pub fn patches_at(&self, t: f64) -> Vec<Patch> {
+        if self.end <= 0.0 {
+            return Vec::new();
+        }
         let late = 1.0 - clamp01((self.authored(t) - 5.0) / 2.0);
         let cap = self.cap_at(t);
         self.flames
@@ -421,7 +443,7 @@ impl Fire {
     /// The fire's light, relative to one burning flame: the square root of how many burn, flickering, plus the
     /// break's flash.
     pub fn light_at(&self, t: f64) -> f64 {
-        if t < 0.0 {
+        if self.end <= 0.0 || t < 0.0 {
             return 0.0;
         }
         let burning = self.flames.iter().filter(|f| f.start <= t && t < f.end).count() as f64;
@@ -447,14 +469,15 @@ impl Fire {
         t.min(2.5).min(self.end - 0.05).max(0.0)
     }
 
-    /// Seconds the view shows: until the flecks and steam have gone.
+    /// Seconds the view shows: until the flecks and steam have gone (0 when extinguished on impact).
     pub fn lasts(&self) -> f64 {
-        self.end + AFTERMATH
+        if self.end <= 0.0 { 0.0 } else { self.end + AFTERMATH }
     }
 
     /// A copy of this fire put out at `end` seconds after detonation (clamping `self.end`, every flame's `end`, and
-    /// every rim edge's `end` to `end`). Flames that had not yet caught by `end` emit no sprites, embers, or ground
-    /// patches, and active flames fade out cleanly over [`END_CAP`] followed by embers and steam.
+    /// every rim edge's `end` to `end`, and recomputing `centre` over flames with `f.start <= end`). Flames that had
+    /// not yet caught by `end` emit no sprites, embers, or ground patches, and active flames fade out cleanly over
+    /// [`END_CAP`] followed by embers and steam.
     pub fn capped(&self, end: f64) -> Self {
         let end = end.max(0.0).min(self.end);
         let mut out = self.clone();
@@ -465,6 +488,7 @@ impl Fire {
         for e in &mut out.edge {
             e.end = e.end.min(end);
         }
+        out.centre = active_centre(&out.flames, out.origin, end);
         out
     }
 }
@@ -1041,5 +1065,25 @@ mod tests {
         // After extinguishment + END_CAP, only embers and steam remain
         let after = cap.sprites_at(1.5);
         assert!(!after.is_empty() && after.iter().all(|s| matches!(s.layer, Layer::Ember | Layer::Steam)));
+        // Centre excludes the unignited flame at x = 100 (start = 2.0 > 1.0)
+        assert_eq!(cap.centre, [25.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn fire_centre_ignores_unignited_flames_and_zero_duration_suppresses_all_effects() {
+        let short = build_fire(vec![flame(0.0, 0.0, 1.0), flame(50.0, 0.5, 1.0), flame(400.0, 2.0, 1.0)], FireKind::Molotov).unwrap();
+        assert_eq!(short.centre, [25.0, 0.0, 0.0]);
+
+        let zero_built = build_fire(vec![flame(0.0, 0.0, 0.0), flame(80.0, 0.5, 0.0)], FireKind::Incendiary).unwrap();
+        let zero_capped = short.capped(0.0);
+        for f in [zero_built, zero_capped] {
+            assert_eq!(f.centre, [0.0, 0.0, 0.0]);
+            assert_eq!(f.lasts(), 0.0);
+            for t in [0.0, 0.05, 0.25, 1.0] {
+                assert!(f.sprites_at(t).is_empty(), "zero-duration fire must emit no burst/ember sprites at {t}");
+                assert!(f.patches_at(t).is_empty(), "zero-duration fire must emit no ground patches at {t}");
+                assert_eq!(f.light_at(t), 0.0, "zero-duration fire must emit no light at {t}");
+            }
+        }
     }
 }

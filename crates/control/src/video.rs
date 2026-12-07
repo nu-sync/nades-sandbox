@@ -334,6 +334,8 @@ pub enum ShotMove {
         height: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         radius: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fov: Option<f64>,
     },
     /// The thrower's eye as `throw` leaves the hand, for `seconds`.
     Thrower {
@@ -489,7 +491,7 @@ impl VideoRequest {
                             "An orbit_point's focus is within ±65536, radius 16–4000, height -2000–2500, turn within ±3600°, and fov 20–110°.",
                         ));
                     }
-                    ShotMove::Overview { throws, include_players, degrees, start_degrees, height, radius, .. } => {
+                    ShotMove::Overview { throws, include_players, degrees, start_degrees, height, radius, fov, .. } => {
                         if throws.iter().any(|&k| k >= self.scene.throws.len()) {
                             return Err(invalid("An overview move names a throw the scene does not have."));
                         }
@@ -504,9 +506,10 @@ impl VideoRequest {
                             || start_degrees.is_some_and(|d| !d.is_finite())
                             || height.is_some_and(|h| !h.is_finite() || !(-2000.0..=2500.0).contains(&h))
                             || radius.is_some_and(|r| !r.is_finite() || !(16.0..=4000.0).contains(&r))
+                            || fov.is_some_and(|f| !f.is_finite() || !(20.0..=110.0).contains(&f))
                         {
                             return Err(invalid(
-                                "An overview's radius is 16–4000, height -2000–2500, and turn within ±3600°.",
+                                "An overview's radius is 16–4000, height -2000–2500, turn within ±3600°, and fov 20–110°.",
                             ));
                         }
                     }
@@ -812,6 +815,7 @@ mod tests {
                 start_degrees: None,
                 height: None,
                 radius: None,
+                fov: None,
             }
         );
         assert_eq!((req.shot[0].throw(), req.shot[0].seconds()), (None, Some(8.0)));
@@ -844,13 +848,14 @@ mod tests {
         });
         let ov_players = serde_json::from_value::<VideoRequest>(serde_json::json!({
             "scene": players_only,
-            "shot": [{"move": "overview", "height": 400, "radius": 700, "start_degrees": 20}]
+            "shot": [{"move": "overview", "height": 400, "radius": 700, "start_degrees": 20, "fov": 68}]
         }))
         .unwrap()
         .validated()
         .unwrap();
         assert!(ov_players.show_players_enabled());
         assert!(!ov_players.show_hud_enabled());
+        assert!(matches!(ov_players.shot[0], ShotMove::Overview { fov: Some(f), .. } if (f - 68.0).abs() < 1e-9));
 
         // Explicit tactical overrides take precedence
         let overridden = serde_json::from_value::<VideoRequest>(serde_json::json!({
@@ -888,6 +893,8 @@ mod tests {
         assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "orbit_point", "focus": [0,0,0], "height": 2600}]})), "invalid_video");
         assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "orbit_point", "focus": [0,0,0], "radius": 10}]})), "invalid_video");
         assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview", "throws": [5]}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview", "fov": 15}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview", "fov": 120}]})), "invalid_video");
         assert_eq!(bad(serde_json::json!({"scene": empty_scene, "shot": [{"move": "overview"}]})), "invalid_video");
         assert_eq!(bad(serde_json::json!({"scene": players_only, "shot": [{"move": "overview", "include_players": false}]})), "invalid_video");
         assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview"}], "flash_hold_seconds": 10.5})), "invalid_video");
