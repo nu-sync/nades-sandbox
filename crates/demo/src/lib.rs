@@ -147,6 +147,10 @@ pub struct RoundSceneReport {
     pub from_round_seconds: f64,
     pub to_round_seconds: f64,
     pub at_round_seconds: Option<f64>,
+    /// Matched player exported at high frequency (64 Hz) when `--spectate` was requested.
+    pub spectate_player: Option<String>,
+    /// Sample count emitted for `spectate_player`.
+    pub spectate_samples: Option<usize>,
 }
 
 /// A demo opened for its throws and rounds.
@@ -556,6 +560,13 @@ impl Demo {
     /// Export round `round_num` (or a window inside it) as a Scene v3 file with all overlapping throws, all 10 players'
     /// world tracks (16 Hz + state changes), bomb timeline, and round metadata.
     pub fn round_scene(&self, round_num: i32, window: RoundWindow) -> Result<(Scene, RoundSceneReport)> {
+        self.round_scene_with_spectate(round_num, window, None)
+    }
+
+    /// Export round `round_num` (or a window inside it) as a Scene v3 file; when `spectate` is `Some(query)`,
+    /// exports the matching player's pose track at full tick rate (64 Hz on 64-tick demos, stepping automatically
+    /// only if a very long round would exceed [`MAX_SAMPLES`]) while keeping all other players at 16 Hz.
+    pub fn round_scene_with_spectate(&self, round_num: i32, window: RoundWindow, spectate: Option<&str>) -> Result<(Scene, RoundSceneReport)> {
         // Prefer non-knife rounds so a knife round numbered 1 never shadows live Round 1.
         let (round_idx, round) = self
             .rounds
@@ -656,6 +667,11 @@ impl Demo {
             .chain(WEAPONS)
             .collect();
 
+        let spectate_query = spectate.map(str::trim).filter(|s| !s.is_empty());
+        let spectate_lower = spectate_query.map(str::to_lowercase);
+        // Full 64-Hz (stride 1) for any window fitting within MAX_SAMPLES; widen stride minimally for extreme spans.
+        let spectate_stride = spectate_stride_for_span(window_end_tick - origin_tick);
+
         let mut world_keys: Option<WorldKeys> = None;
         let mut weapon_def_keys: HashMap<i32, Option<u64>> = HashMap::new();
         let mut players: HashMap<PlayerKey, WorldPlayerAccum> = HashMap::new();
@@ -733,6 +749,7 @@ impl Demo {
 
             // ── Players ──
             let is_stride = (tick - origin_tick) % WORLD_STRIDE == 0 || tick == origin_tick || tick == window_end_tick;
+            let is_spectate_stride = (tick - origin_tick) % spectate_stride == 0 || tick == origin_tick || tick == window_end_tick;
             // (feet, name, alive, has_kit)
             let mut pawn_pos_by_id: HashMap<awpy::EntityId, ([f64; 3], Option<String>, bool, bool)> = HashMap::new();
             let mut defusing_pawn: Option<(String, bool)> = None;
@@ -762,6 +779,7 @@ impl Demo {
                 }
                 pawn_pos_by_id.insert(pawn.id(), (raw_feet, Some(clean_name.clone()), alive, has_kit));
 
+                let is_spectate_candidate = spectate_lower.as_deref().is_some_and(|q| clean_name.to_lowercase().contains(q));
                 let cur_flash_dur = pawn.get_f32(keys.flash_duration);
                 let entry = players.entry(key.clone()).or_insert_with(|| WorldPlayerAccum::new(clean_name, player_side, cur_flash_dur));
                 entry.side = player_side;
@@ -831,7 +849,8 @@ impl Demo {
                     || (alive && entry.prev_primary_weapon != primary_weapon)
                     || (alive && entry.prev_utility != utility);
 
-                let want_emit = state_changed || (alive && is_stride) || (!alive && tick == window_end_tick);
+                let stride_hit = if is_spectate_candidate { is_spectate_stride } else { is_stride };
+                let want_emit = state_changed || (alive && stride_hit) || (!alive && tick == window_end_tick);
                 if want_emit && entry.samples.len() < MAX_SAMPLES && entry.samples.last().is_none_or(|s| t > s.t) {
                     entry.samples.push(WorldPlayerSample {
                         t,
@@ -1074,6 +1093,26 @@ impl Demo {
         });
         scene_players.truncate(MAX_PLAYERS);
 
+        // Validate `--spectate` against the exported players by name (exact match wins over substring; downsample any
+        // extra substring candidates if an exact match existed so only the one spectated player stays at 64 Hz).
+        let (spectate_player, spectate_samples) = if let Some(query) = spectate_query {
+            let matched_idx = nades_control::scene::resolve_player_in(
+                &scene_players,
+                &nades_control::scene::PlayerRef::Name(query.to_string()),
+            )
+            .map_err(|e| anyhow::anyhow!("--spectate {query:?} in round {round_num}: {}", e.message))?;
+            if let Some(q_lower) = spectate_lower.as_deref() {
+                for (i, p) in scene_players.iter_mut().enumerate() {
+                    if i != matched_idx && p.name.to_lowercase().contains(q_lower) {
+                        downsample_world_samples(&mut p.samples, f64::from(WORLD_STRIDE) * self.tick_seconds);
+                    }
+                }
+            }
+            (Some(scene_players[matched_idx].name.clone()), Some(scene_players[matched_idx].samples.len()))
+        } else {
+            (None, None)
+        };
+
         let throws: Vec<SceneThrow> = included.iter().map(|t| self.other(t, origin_tick)).collect();
         let kills = extract_round_kills(&round_kills, origin_tick, window_end_tick, self.tick_seconds);
         let shots = extract_round_shots(&round_shots, &round_kills, &round_damages, &scene_players, origin_tick, window_end_tick, self.tick_seconds);
@@ -1109,6 +1148,8 @@ impl Demo {
             from_round_seconds: round_dp(f64::from(window_start_tick - ref_tick) * self.tick_seconds, 2),
             to_round_seconds: round_dp(f64::from(window_end_tick - ref_tick) * self.tick_seconds, 2),
             at_round_seconds: req_at_sec,
+            spectate_player,
+            spectate_samples,
         };
         Ok((scene, report))
     }
@@ -1618,6 +1659,48 @@ fn sample_and_cap_shots(mut raw: Vec<(ShotEvent, bool, Option<PlayerKey>)>, cap:
     }
     out.sort_by(|a, b| a.t.total_cmp(&b.t));
     out
+}
+
+/// Tick stride for a `--spectate` player: 1 (full 64 Hz on 64-tick demos) whenever the span fits inside
+/// [`MAX_SAMPLES`], widening minimally for extreme spans so the track never silently truncates early.
+fn spectate_stride_for_span(span_ticks: i32) -> i32 {
+    let span = span_ticks.max(1);
+    if span < MAX_SAMPLES as i32 {
+        1
+    } else {
+        (f64::from(span) / (MAX_SAMPLES as f64 - 64.0)).ceil().max(2.0) as i32
+    }
+}
+
+/// Downsamples a non-selected player track back to `min_dt` spacing while preserving first/last samples
+/// and all discrete state transitions (alive, health, weapon, flash onset/clear).
+fn downsample_world_samples(samples: &mut Vec<WorldPlayerSample>, min_dt: f64) {
+    if samples.len() <= 2 {
+        return;
+    }
+    let last_idx = samples.len() - 1;
+    let mut kept: Vec<WorldPlayerSample> = Vec::with_capacity(samples.len() / 4 + 2);
+    for (i, s) in samples.iter().enumerate() {
+        let keep = if i == 0 || i == last_idx {
+            true
+        } else if let Some(prev) = kept.last() {
+            let state_changed = prev.alive != s.alive
+                || prev.health != s.health
+                || prev.weapon != s.weapon
+                || prev.primary_weapon != s.primary_weapon
+                || prev.utility != s.utility
+                || (s.flashed > 0.0 && prev.flashed == 0.0)
+                || (s.flashed == 0.0 && prev.flashed > 0.0)
+                || (s.flashed > prev.flashed + 0.05);
+            state_changed || (s.alive && s.t - prev.t >= min_dt - 1e-4)
+        } else {
+            true
+        };
+        if keep {
+            kept.push(s.clone());
+        }
+    }
+    *samples = kept;
 }
 
 /// How long a smoke stands and a fire burns, seconds, at the longest: a throw whose effect could still be on the map
@@ -2189,7 +2272,6 @@ mod tests {
         assert_eq!(PlayerKey::from_parts(Some(0), Some("BOT Gabe")), Some(PlayerKey::Bot("BOT Gabe".into())));
         assert_eq!(PlayerKey::from_parts(None, Some("")), None);
     }
-
     #[test]
     fn weapon_normalization_and_firearm_filtering_exclude_knives_and_grenades() {
         assert_eq!(normalize_weapon_name("weapon_ak47"), "ak47");
@@ -2287,5 +2369,33 @@ mod tests {
         assert_eq!(firearm_slot_priority("knife_butterfly"), 0);
         assert_eq!(firearm_slot_priority("smokegrenade"), 0);
         assert_eq!(firearm_slot_priority("c4"), 0);
+    }
+
+    #[test]
+    fn spectate_stride_stays_64hz_within_max_samples_and_downsample_preserves_state_changes() {
+        assert_eq!(spectate_stride_for_span(640), 1);
+        assert_eq!(spectate_stride_for_span(8000), 1);
+        assert_eq!(spectate_stride_for_span(12800), 2);
+
+        let mut samples: Vec<WorldPlayerSample> = (0..=16)
+            .map(|i| WorldPlayerSample {
+                t: f64::from(i) / 64.0,
+                feet: [f64::from(i), 0.0, 0.0],
+                eye: 64.0,
+                pitch: 0.0,
+                yaw: 0.0,
+                alive: true,
+                health: if i >= 5 { 80 } else { 100 },
+                flashed: 0.0,
+                weapon: Some(if i >= 10 { "awp" } else { "knife" }.into()),
+                primary_weapon: None,
+                utility: PlayerUtility::default(),
+            })
+            .collect();
+        downsample_world_samples(&mut samples, 4.0 / 64.0);
+        // Preserves start (0), health drop (5), weapon switch (10), and end (16), while thinning intermediate ticks
+        let ticks: Vec<i32> = samples.iter().map(|s| (s.t * 64.0).round() as i32).collect();
+        assert!(ticks.contains(&0) && ticks.contains(&5) && ticks.contains(&10) && ticks.contains(&16), "{ticks:?}");
+        assert!(samples.len() <= 8, "thinned from 17 samples to {}", samples.len());
     }
 }

@@ -652,6 +652,85 @@ pub fn team_rosters(out: &mut Vec<Rect>, players: &[ScenePlayer], t: f64, size: 
     bounds
 }
 
+/// Top-left compact spectator POV badge (`<NAME> <HP|DEAD> [<WEAPON>]` plus `BLIND` badge when flashed),
+/// aligned vertically with [`round_pill`] so it never overlaps the center pill or bottom-left caption.
+#[allow(clippy::too_many_arguments)]
+pub fn spectate_badge(
+    out: &mut Vec<Rect>,
+    name: &str,
+    side: Side,
+    alive: bool,
+    health: u8,
+    weapon: Option<&str>,
+    flashed: f32,
+    size: (u32, u32),
+) {
+    let u = unit(size);
+    let dot = (1.6 * u).round().max(1.0);
+    let pad_x = (8.0 * u).round();
+    let pad_y = (6.0 * u).round();
+    let accent_w = (3.0 * u).round().max(2.0);
+    let badge_gap = (4.0 * u).round();
+    let space_w = 5.0 * dot;
+
+    let clean_name = truncate_label(name, 14);
+    let status = if alive { format!("{health}HP") } else { "DEAD".to_string() };
+    let weapon_tag = weapon.filter(|w| alive && !w.is_empty()).map(|w| truncate_label(w, 10));
+
+    let pov_w = text_width("POV", dot);
+    let name_w = text_width(&clean_name, dot);
+    let status_w = text_width(&status, dot);
+    let weapon_w = weapon_tag.as_deref().map_or(0.0, |w| text_width(w, dot));
+
+    let mut inner_w = pov_w + space_w + name_w + space_w + status_w;
+    if weapon_tag.is_some() {
+        inner_w += space_w + weapon_w;
+    }
+    let main_w = accent_w + pad_x + inner_w + pad_x;
+    let blind_w = if alive && flashed > 0.1 { text_width("BLIND", dot) + 2.0 * pad_x } else { 0.0 };
+    let total_w = main_w + if blind_w > 0.0 { badge_gap + blind_w } else { 0.0 };
+    let pill_h = 7.0 * dot + 2.0 * pad_y;
+    let x0 = (20.0 * u).round();
+    // Stay aligned with top-center `round_pill` when there is clear horizontal margin; step below it on narrow frames.
+    let round_pill_left = (size.0 as f32 * 0.25).max(x0 + 160.0 * u);
+    let y0 = if x0 + total_w + 10.0 * u > round_pill_left {
+        (52.0 * u).round()
+    } else {
+        (14.0 * u).round()
+    };
+    let y1 = y0 + pill_h;
+    let text_y = (y0 + pad_y).round();
+
+    let (accent_col, name_col) = match side {
+        Side::T => (T_COLOR, T_TEXT),
+        Side::Ct => (CT_COLOR, CT_TEXT),
+    };
+    let status_col = if !alive || health <= 25 { BOMB_RED } else { WHITE };
+
+    out.push(Rect { at: [x0, y0, x0 + main_w, y1], color: PILL_BG, alpha: 0.78 });
+    out.push(Rect { at: [x0, y0, x0 + accent_w, y1], color: accent_col, alpha: 0.96 });
+
+    let mut cursor = (x0 + accent_w + pad_x).round();
+    text(out, "POV", (cursor, text_y), dot, MUTED, 0.95);
+    cursor += pov_w + space_w;
+    if !clean_name.is_empty() {
+        text(out, &clean_name, (cursor.round(), text_y), dot, name_col, 0.98);
+        cursor += name_w + space_w;
+    }
+    text(out, &status, (cursor.round(), text_y), dot, status_col, 0.98);
+    cursor += status_w;
+    if let Some(w) = weapon_tag {
+        cursor += space_w;
+        text(out, &w, (cursor.round(), text_y), dot, MUTED, 0.95);
+    }
+
+    if blind_w > 0.0 {
+        let bx0 = x0 + main_w + badge_gap;
+        out.push(Rect { at: [bx0, y0, bx0 + blind_w, y1], color: BLIND_BG, alpha: 0.94 });
+        text(out, "BLIND", ((bx0 + pad_x).round(), text_y), dot, BLIND_FG, 1.0);
+    }
+}
+
 /// Bottom-left translucent scenario caption pill.
 pub fn caption(out: &mut Vec<Rect>, line: &str, size: (u32, u32)) {
     let trimmed = line.trim();
@@ -935,6 +1014,13 @@ mod tests {
         caption(&mut cap, round.label.as_deref().unwrap(), size);
         assert!(!cap.is_empty());
         assert!(cap.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
+
+        let mut badge = Vec::new();
+        spectate_badge(&mut badge, "m0NESY", Side::Ct, true, 100, Some("M4A1-S"), 1.2, size);
+        assert!(!badge.is_empty());
+        assert!(badge.iter().any(|r| r.color == CT_COLOR));
+        assert!(badge.iter().any(|r| r.color == BLIND_BG));
+        assert!(badge.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
     }
 
     #[test]

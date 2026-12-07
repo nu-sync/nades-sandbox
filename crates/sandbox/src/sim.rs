@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec3;
-use nades_control::scene::{BombSample, BombState, Click, Grenade, KillEvent, Movement, PlayerSample, Scene, ScenePlayer, SceneThrow, ShotEvent, Side};
+use nades_control::scene::{BombSample, BombState, Click, Grenade, KillEvent, Movement, PlayerSample, Scene, ScenePlayer, SceneThrow, ShotEvent, Side, ViewModel, WorldPlayerSample};
 use nades_render::Gpu;
 use nades_render::map::{FrameEffects, MAX_THROW_LIGHTS, Map, PointLight};
 use nades_render::smoke::{SmokeBlast, SmokeFrame, TINT_CT, TINT_NEUTRAL, TINT_T};
@@ -375,10 +375,20 @@ pub mod views {
         CsView { eye: DVec3::from_array(p.feet) + DVec3::Z * p.eye, pitch: p.pitch.clamp(-89.0, 89.0), yaw: p.yaw, fov: vertical_fov() }
     }
 
+    /// A world player's first-person eye camera at `sample`.
+    pub fn world_eye(sample: &WorldPlayerSample) -> CsView {
+        CsView { eye: DVec3::from_array(sample.feet) + DVec3::Z * sample.eye, pitch: sample.pitch.clamp(-89.0, 89.0), yaw: sample.yaw, fov: vertical_fov() }
+    }
+
+    /// First-person spectator camera for `players[idx]` at scene time `t`.
+    pub fn spectate(players: &[ScenePlayer], idx: usize, t: f64) -> Option<CsView> {
+        players.get(idx)?.at(t).map(|s| world_eye(&s))
+    }
+
     /// `view` of `b` at its local time, `orbit` once it moves.
     pub fn camera(view: ViewName, b: &Built, local: f64, orbit: Option<&Orbit>, collider: Option<&Collider>) -> Option<CsView> {
         match view {
-            ViewName::Free => None,
+            ViewName::Free | ViewName::Spectate => None,
             ViewName::Thrower => Some(b.stage.thrower),
             // the throw's own clock: its detonation less its release is the flight
             ViewName::Player => Some(b.throw.player.as_ref().and_then(|p| p.at(local + b.path.detonation.t - b.path.release.t)).map_or(b.stage.thrower, |p| eye(&p))),
@@ -397,12 +407,22 @@ pub mod views {
 /// A throw on the scene's clock: what it built and when it starts.
 pub type Placed = (Arc<Built>, f64);
 
+/// Active first-person point-of-view mode for a rendered frame (reused by throw POV,
+/// spectator POV, interactive spectate hotkeys, and first-person HUD overlays).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PovTarget {
+    /// First-person POV of throw `k`'s recorded [`PlayerTrack`].
+    Throw(usize),
+    /// First-person spectator POV of [`Scene::players`]`[idx]`.
+    Spectate(usize),
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FrameOptions {
     pub accumulated: u32,
     pub lineup_flash: Option<usize>,
-    /// The throw whose player the camera looks through: what they hold is drawn in their hands.
-    pub pov: Option<usize>,
+    /// Active first-person POV target: draws their held weapon viewmodel and self-culls their 3D figure.
+    pub pov: Option<PovTarget>,
     /// Enables mid-round tactical game-state visualization.
     pub tactical: bool,
     /// Seconds to keep recent flash detonations visible as 3D tactical markers (0 = disabled).
@@ -524,6 +544,198 @@ pub fn active_death_markers(players: &[ScenePlayer], kills: &[KillEvent], t: f64
         }
     }
     out
+}
+
+/// Normalizes a `WorldPlayerSample.weapon` string (canonical `viewmodel.pack` item ID, `weapon_*` class name,
+/// or CS2 display name such as `"AK-47"` / `"M4A1-S"`) to its canonical `viewmodel.pack` item name.
+pub fn normalize_weapon_item(weapon: &str, side: Side) -> Option<String> {
+    let trimmed = weapon.trim().to_ascii_lowercase();
+    let stripped = trimmed.strip_prefix("weapon_").unwrap_or(&trimmed);
+    if stripped.is_empty() {
+        return None;
+    }
+    let mapped = match stripped {
+        "ak47" | "ak-47" | "ak 47" => "ak47",
+        "m4a4" | "m4a1" => "m4a1",
+        "m4a1_silencer" | "m4a1-s" | "m4a1s" | "m4a1_s" => "m4a1_silencer",
+        "usp_silencer" | "usp-s" | "usps" | "usp_s" => "usp_silencer",
+        "hkp2000" | "p2000" => "hkp2000",
+        "glock" | "glock-18" | "glock18" => "glock",
+        "deagle" | "desert eagle" => "deagle",
+        "elite" | "dual berettas" | "dualies" => "elite",
+        "fiveseven" | "five-seven" | "5-7" => "fiveseven",
+        "p250" => "p250",
+        "cz75a" | "cz75-auto" | "cz75" => "cz75a",
+        "tec9" | "tec-9" => "tec9",
+        "revolver" | "r8 revolver" | "r8" => "revolver",
+        "taser" | "zeus x27" | "zeus" => "taser",
+        "awp" => "awp",
+        "ssg08" | "ssg 08" | "scout" => "ssg08",
+        "scar20" | "scar-20" => "scar20",
+        "g3sg1" => "g3sg1",
+        "galilar" | "galil ar" | "galil" => "galilar",
+        "famas" => "famas",
+        "aug" => "aug",
+        "sg556" | "sg 553" | "sg553" => "sg556",
+        "mac10" | "mac-10" => "mac10",
+        "mp9" => "mp9",
+        "mp7" => "mp7",
+        "mp5sd" | "mp5-sd" | "mp5" => "mp5sd",
+        "ump45" | "ump-45" | "ump" => "ump45",
+        "p90" => "p90",
+        "bizon" | "pp-bizon" => "bizon",
+        "nova" => "nova",
+        "xm1014" => "xm1014",
+        "mag7" | "mag-7" => "mag7",
+        "sawedoff" | "sawed-off" => "sawedoff",
+        "m249" => "m249",
+        "negev" => "negev",
+        "smokegrenade" | "smoke" | "smoke grenade" => "smokegrenade",
+        "flashbang" | "flash" => "flashbang",
+        "hegrenade" | "he" | "he grenade" | "high explosive grenade" => "hegrenade",
+        "molotov" | "molly" => "molotov",
+        "incgrenade" | "incendiary" | "incendiary grenade" => "incgrenade",
+        "decoy" | "decoy grenade" => "decoy",
+        "c4" | "c4 explosive" | "bomb" => "c4",
+        "knife" => match side {
+            Side::T => "knife_t",
+            Side::Ct => "knife",
+        },
+        other => other,
+    };
+    Some(mapped.to_string())
+}
+
+/// Compact uppercase weapon name for HUD display (e.g. `"m4a1_silencer"` -> `"M4A1-S"`).
+pub fn weapon_display_name(weapon: &str) -> String {
+    let norm = normalize_weapon_item(weapon, Side::Ct).unwrap_or_default();
+    match norm.as_str() {
+        "ak47" => "AK-47".into(),
+        "m4a1" => "M4A4".into(),
+        "m4a1_silencer" => "M4A1-S".into(),
+        "usp_silencer" => "USP-S".into(),
+        "hkp2000" => "P2000".into(),
+        "glock" => "GLOCK".into(),
+        "deagle" => "DEAGLE".into(),
+        "elite" => "DUALIES".into(),
+        "fiveseven" => "FIVE-SEVEN".into(),
+        "cz75a" => "CZ75".into(),
+        "tec9" => "TEC-9".into(),
+        "revolver" => "R8".into(),
+        "taser" => "ZEUS".into(),
+        "ssg08" => "SSG-08".into(),
+        "scar20" => "SCAR-20".into(),
+        "galilar" => "GALIL".into(),
+        "sg556" => "SG-553".into(),
+        "mac10" => "MAC-10".into(),
+        "mp5sd" => "MP5-SD".into(),
+        "ump45" => "UMP-45".into(),
+        "mag7" => "MAG-7".into(),
+        "sawedoff" => "SAWED-OFF".into(),
+        "smokegrenade" => "SMOKE".into(),
+        "flashbang" => "FLASH".into(),
+        "hegrenade" => "HE".into(),
+        "molotov" => "MOLOTOV".into(),
+        "incgrenade" => "INCENDIARY".into(),
+        "decoy" => "DECOY".into(),
+        "c4" => "C4".into(),
+        s if s == "bayonet" || s.starts_with("knife") => "KNIFE".into(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+/// Default side-appropriate gloves in `viewmodel.pack`.
+pub fn default_gloves(side: Side) -> &'static str {
+    match side {
+        Side::T => "t_gloves",
+        Side::Ct => "ct_gloves",
+    }
+}
+
+/// First-person held weapon viewmodel pose for a spectated world player at scene time `t`:
+/// returns `None` if the player is dead or has no active weapon; gracefully draws nothing when
+/// `viewmodel.pack` is absent or lacks the item.
+pub fn spectate_held(player: &ScenePlayer, t: f64) -> Option<nades_render::viewmodel::Pose> {
+    use nades_render::viewmodel::{Playing, Pose};
+    let sample = player.at(t)?;
+    if !sample.alive {
+        return None;
+    }
+    let item = normalize_weapon_item(sample.weapon.as_deref()?, player.side)?;
+    let view = ViewModel::default();
+    let gloves = Some(default_gloves(player.side).to_string());
+    // Detect mid-track weapon switches so freshly equipped weapons play their draw animation before settling to idle.
+    let first_t = player.samples.first().map_or(0.0, |s| s.t);
+    let k = player.samples.partition_point(|s| s.t <= t);
+    let cur_idx = k.saturating_sub(1).min(player.samples.len().saturating_sub(1));
+    let mut equip_idx = cur_idx;
+    while equip_idx > 0 {
+        let prev = &player.samples[equip_idx - 1];
+        let prev_item = prev.alive.then(|| prev.weapon.as_deref().and_then(|w| normalize_weapon_item(w, player.side))).flatten();
+        if prev_item.as_deref() == Some(item.as_str()) {
+            equip_idx -= 1;
+        } else {
+            break;
+        }
+    }
+    let equip_t = player.samples[equip_idx].t;
+    let since = (t - equip_t).max(0.0);
+    let switched_mid_track = equip_idx > 0 && equip_t > first_t + 1e-6;
+    let (now, before) = if switched_mid_track && since < DRAWN {
+        (Playing { clip: "draw".into(), seconds: since as f32, looped: false }, None)
+    } else if switched_mid_track && since < DRAWN + BLEND {
+        let mix = ((since - DRAWN) / BLEND).clamp(0.0, 1.0) as f32;
+        (
+            Playing { clip: "idle".into(), seconds: (since - DRAWN) as f32, looped: true },
+            Some((Playing { clip: "draw".into(), seconds: DRAWN as f32, looped: false }, mix)),
+        )
+    } else {
+        (Playing { clip: "idle".into(), seconds: t.max(0.0) as f32, looped: true }, None)
+    };
+    Some(Pose {
+        gloves,
+        item,
+        shown: true,
+        now,
+        before,
+        fov: view.fov as f32,
+        offset: view.offset.map(|o| o as f32),
+    })
+}
+
+/// Resolves the held viewmodel pose for any active [`PovTarget`] (throw POV or world-player spectate POV).
+pub fn pov_held(pov: PovTarget, throws: &[Placed], players: &[ScenePlayer], t: f64) -> Option<nades_render::viewmodel::Pose> {
+    match pov {
+        PovTarget::Throw(k) => throws.get(k).and_then(|(b, start)| held(&b.throw, t - b.releases_at(*start))),
+        PovTarget::Spectate(idx) => players.get(idx).and_then(|p| spectate_held(p, t)),
+    }
+}
+
+/// Returns whether `players[player_idx]` should be self-culled from 3D capsules, facing cones, and projected
+/// nameplates because the camera is currently inside that player's first-person POV.
+/// Self-culled players remain included in `hud::round_pill` alive counts.
+pub fn is_self_culled(
+    pov: Option<PovTarget>,
+    throws: &[Placed],
+    player_idx: usize,
+    player: &ScenePlayer,
+    sample: &WorldPlayerSample,
+    t: f64,
+) -> bool {
+    match pov {
+        None => false,
+        Some(PovTarget::Spectate(spectated)) => player_idx == spectated,
+        Some(PovTarget::Throw(k)) => throws.get(k).is_some_and(|(b, start)| {
+            let track = b.throw.player.as_ref();
+            let name_match = track
+                .and_then(|p| p.name.as_deref())
+                .is_some_and(|n| n == player.name && track.and_then(|p| p.side).is_none_or(|s| s == player.side));
+            let pov_eye = b.player_at(*start, t).map(|s| DVec3::from_array(s.feet) + DVec3::Z * s.eye);
+            let p_eye = DVec3::from_array(sample.feet) + DVec3::Z * sample.eye;
+            let near_eye = pov_eye.is_some_and(|e| e.distance(p_eye) < 16.0);
+            name_match || near_eye
+        }),
+    }
 }
 
 /// The game's name for a grenade as an item.
@@ -782,32 +994,20 @@ pub fn show(
     {
         map.throw.set_view_models(models);
     }
-    map.throw.set_held(options.pov.and_then(|k| throws.get(k)).and_then(|(b, start)| held(&b.throw, t - b.releases_at(*start))));
+    map.throw.set_held(options.pov.and_then(|pov| pov_held(pov, throws, players, t)));
     map.throw.set_moment(&gpu.device, &gpu.queue, &marker_moment, eye, size);
 
     // 3D tactical players, bomb beacon, and lingering flash markers
-    let pov_info = options.pov.and_then(|k| throws.get(k)).map(|(b, start)| {
-        let track = b.throw.player.as_ref();
-        let name = track.and_then(|p| p.name.as_deref());
-        let side = track.and_then(|p| p.side);
-        let eye_pos = b.player_at(*start, t).map(|s| DVec3::from_array(s.feet) + DVec3::Z * s.eye);
-        (name, side, eye_pos)
-    });
     let mut tactical_players = Vec::new();
     if options.show_players && !players.is_empty() {
-        for p in players {
+        for (player_idx, p) in players.iter().enumerate() {
             let Some(sample) = p.at(t) else { continue };
             if !sample.alive {
                 // Dead players are rendered as brief fading floor X markers via `active_death_markers`.
                 continue;
             }
-            if let Some((pov_name, pov_side, pov_eye)) = pov_info {
-                let name_match = pov_name.is_some_and(|n| n == p.name && pov_side.is_none_or(|s| s == p.side));
-                let p_eye = DVec3::from_array(sample.feet) + DVec3::Z * sample.eye;
-                let near_eye = pov_eye.is_some_and(|e| e.distance(p_eye) < 16.0);
-                if name_match || near_eye {
-                    continue;
-                }
+            if is_self_culled(options.pov, throws, player_idx, p, &sample, t) {
+                continue;
             }
             tactical_players.push(TacticalPlayer {
                 feet: DVec3::from_array(sample.feet),
@@ -827,7 +1027,10 @@ pub fn show(
         Vec::new()
     };
     let tactical_tracers = if options.show_tracers && !shots.is_empty() {
-        let pov_eye = pov_info.and_then(|(_, _, e)| e);
+        let pov_eye = options.pov.and_then(|pov| match pov {
+            PovTarget::Throw(k) => throws.get(k).and_then(|(b, start)| b.player_at(*start, t)).map(|p| DVec3::from_array(p.feet) + DVec3::Z * p.eye),
+            PovTarget::Spectate(idx) => players.get(idx).and_then(|p| p.at(t)).map(|s| DVec3::from_array(s.feet) + DVec3::Z * s.eye),
+        });
         active_tracers(shots, t, collider, pov_eye, options.xray_players)
     } else {
         Vec::new()
@@ -967,37 +1170,61 @@ pub fn hud(throws: &[Placed], k: usize, t: f64, size: (u32, u32), crosshair: boo
     rects
 }
 
-/// Controls which tactical HUD elements are drawn on a frame.
-#[derive(Debug, Clone, Copy)]
+/// Options controlling what [`tactical_hud`] draws on top of a tactical or spectator POV frame.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct TacticalHudOptions {
     pub show_players: bool,
     pub show_hud: bool,
+    pub xray_players: bool,
     pub show_weapons: bool,
     pub show_roster: bool,
+    /// When spectating `scene.players[idx]`, self-culls their own projected nameplate while keeping them
+    /// in `round_pill` alive totals, draws a compact POV badge (when `show_hud`), and hides wall-occluded
+    /// nameplates when `!xray_players` for honest sightline checks.
+    pub spectate_player: Option<usize>,
+    /// Draws the centered CS2 crosshair (standard for first-person spectator POV).
+    pub crosshair: bool,
 }
 
-/// Tactical mid-round HUD overlay for `scene` at `t` seen through `eye` into a frame `size` pixels across:
-/// top-center round/bomb/score/alive pill, active defuse progress bar, projected 3D player nameplates
-/// (with optional weapon tags and `BLIND` badges), left/right team roster strips, top-right killfeed,
-/// and bottom-left scenario caption.
-pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32, u32), options: TacticalHudOptions) -> Vec<nades_render::hud::Rect> {
+/// Tactical mid-round and spectator POV HUD overlay for `scene` at `t` seen through `eye` into a frame
+/// `size` pixels across: top-center round/bomb/score/alive pill, active defuse progress bar, optional
+/// top-left spectator POV badge, top-right killfeed, left/right team roster strips, projected 3D player
+/// nameplates (self-culled for the spectated player, with optional weapon tags and `BLIND` badges),
+/// optional crosshair, and bottom-left scenario caption.
+pub fn tactical_hud(
+    scene: &Scene,
+    t: f64,
+    eye: &nades_render::View,
+    size: (u32, u32),
+    collider: Option<&Collider>,
+    opts: TacticalHudOptions,
+) -> Vec<nades_render::hud::Rect> {
     let mut rects = Vec::new();
     let mut avoid_rects = Vec::new();
-    if options.show_hud && (scene.round.is_some() || !scene.players.is_empty() || !scene.bomb.is_empty()) {
+    let spectate_sample = opts.spectate_player.and_then(|idx| scene.players.get(idx).and_then(|p| p.at(t).map(|s| (idx, p, s))));
+    let spectate_eye = spectate_sample.as_ref().map(|(_, _, s)| DVec3::from_array(s.feet) + DVec3::Z * s.eye);
+
+    if opts.show_hud && (scene.round.is_some() || !scene.players.is_empty() || !scene.bomb.is_empty()) {
         crate::hud::round_pill(&mut rects, scene.round.as_ref(), &scene.players, &scene.bomb, t, size);
     }
-    if options.show_hud && !scene.bomb.is_empty()
+    if opts.show_hud && !scene.bomb.is_empty()
         && let Some(defuse_rect) = crate::hud::defuse_bar(&mut rects, scene.round.as_ref(), &scene.bomb, t, size)
     {
         avoid_rects.push(defuse_rect);
     }
-    if options.show_hud && !scene.kills.is_empty() {
+    if opts.show_hud && !scene.kills.is_empty() {
         crate::hud::killfeed(&mut rects, &scene.kills, t, size);
     }
-    if options.show_roster && !scene.players.is_empty() {
+    if opts.show_hud
+        && let Some((_, player, sample)) = &spectate_sample
+    {
+        let weapon = sample.weapon.as_deref().map(weapon_display_name);
+        crate::hud::spectate_badge(&mut rects, &player.name, player.side, sample.alive, sample.health, weapon.as_deref(), sample.flashed, size);
+    }
+    if opts.show_roster && !scene.players.is_empty() {
         avoid_rects.extend(crate::hud::team_rosters(&mut rects, &scene.players, t, size));
     }
-    if options.show_players && !scene.players.is_empty() {
+    if opts.show_players && !scene.players.is_empty() {
         let aspect = size.0 as f32 / size.1.max(1) as f32;
         let vp = eye.view_proj(aspect) * nades_render::throw::source_to_scene();
         let (w, h) = (size.0 as f32, size.1 as f32);
@@ -1006,10 +1233,23 @@ pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32,
         let margin_top = (44.0 * u).min(h * 0.2);
         let margin_bottom = (16.0 * u).min(h * 0.2);
         let mut plates = Vec::new();
-        for p in &scene.players {
+        for (idx, p) in scene.players.iter().enumerate() {
+            if opts.spectate_player == Some(idx) {
+                continue;
+            }
             let Some(sample) = p.at(t) else { continue };
             if !sample.alive {
                 continue;
+            }
+            // In honest-sightline spectator POV (`!xray_players`), suppress nameplates occluded behind solid map geometry.
+            if !opts.xray_players
+                && let (Some(cam_eye), Some(c)) = (spectate_eye, collider)
+            {
+                let target_head = DVec3::from_array(sample.feet) + DVec3::Z * sample.eye;
+                let target_chest = DVec3::from_array(sample.feet) + DVec3::Z * (sample.eye * 0.6);
+                if !c.clear_between(cam_eye, target_head) && !c.clear_between(cam_eye, target_chest) {
+                    continue;
+                }
             }
             let head = glam::Vec4::new(sample.feet[0] as f32, sample.feet[1] as f32, (sample.feet[2] + sample.eye + 18.0) as f32, 1.0);
             let clip = vp * head;
@@ -1035,12 +1275,15 @@ pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32,
                 });
             }
         }
-        crate::hud::nameplates(&mut rects, plates, size, options.show_weapons, &avoid_rects);
+        crate::hud::nameplates(&mut rects, plates, size, opts.show_weapons, &avoid_rects);
     }
-    if options.show_hud
+    if opts.show_hud
         && let Some(label) = scene.round.as_ref().and_then(|r| r.label.as_deref())
     {
         crate::hud::caption(&mut rects, label, size);
+    }
+    if opts.crosshair && spectate_sample.as_ref().is_none_or(|(_, _, s)| s.alive) {
+        rects.extend(crate::offscreen::crosshair_paints(size.0, size.1).map(|(at, color)| nades_render::hud::Rect { at: at.map(|v| v as f32), color, alpha: 1.0 }));
     }
     rects
 }
@@ -1327,7 +1570,6 @@ mod tests {
         let placed_rec: Vec<Placed> = vec![(recorded_molly.clone(), 0.0), (smoke_same, smoke_start)];
         assert!(fire_extinguish_local(&recorded_molly, 0.0, &placed_rec, Some(&collider)).is_none());
     }
-
     #[test]
     fn undeployed_smoke_and_zero_duration_fire_suppress_clouds_flames_and_lights() {
         let floor = Collider::new(vec![
@@ -1425,5 +1667,82 @@ mod tests {
         assert_eq!(dm.len(), 1, "only freshly fallen player emits death marker");
         assert!(dm[0].is_ct && (dm[0].age - 1.5).abs() < 1e-4);
         assert!(active_death_markers(&players, &[], 14.1, true).is_empty(), "expired after 4.0 s");
+    }
+
+    #[test]
+    fn spectate_helpers_normalize_weapons_pose_held_items_and_self_cull_cleanly() {
+        assert_eq!(normalize_weapon_item("AK-47", Side::T).as_deref(), Some("ak47"));
+        assert_eq!(normalize_weapon_item("weapon_m4a1_silencer", Side::Ct).as_deref(), Some("m4a1_silencer"));
+        assert_eq!(normalize_weapon_item("M4A1-S", Side::Ct).as_deref(), Some("m4a1_silencer"));
+        assert_eq!(normalize_weapon_item("knife", Side::T).as_deref(), Some("knife_t"));
+        assert_eq!(normalize_weapon_item("knife", Side::Ct).as_deref(), Some("knife"));
+        assert_eq!(normalize_weapon_item("knife_butterfly", Side::Ct).as_deref(), Some("knife_butterfly"));
+        assert_eq!(normalize_weapon_item("   ", Side::T), None);
+        assert_eq!(weapon_display_name("m4a1_silencer"), "M4A1-S");
+        assert_eq!(weapon_display_name("knife_butterfly"), "KNIFE");
+
+        use nades_control::scene::PlayerUtility;
+        let wp = |t: f64, alive: bool, weapon: Option<&str>| WorldPlayerSample {
+            t,
+            feet: [100.0, 200.0, 0.0],
+            eye: 64.0,
+            pitch: -5.0,
+            yaw: 90.0,
+            alive,
+            health: if alive { 100 } else { 0 },
+            flashed: 0.0,
+            weapon: weapon.map(str::to_string),
+            primary_weapon: None,
+            utility: PlayerUtility::default(),
+        };
+        let player = ScenePlayer {
+            name: "m0NESY".into(),
+            side: Side::Ct,
+            samples: vec![
+                wp(0.0, true, Some("knife_butterfly")),
+                wp(2.0, true, Some("hegrenade")),
+                wp(4.0, true, Some("m4a1_silencer")),
+                wp(6.0, false, None),
+            ],
+        };
+        let other = ScenePlayer { name: "TeSeS".into(), side: Side::Ct, samples: vec![wp(0.0, true, Some("ak47"))] };
+
+        // Held since start plays idle; mid-track switch plays draw then settles to idle; dead returns None.
+        let p0 = spectate_held(&player, 0.5).unwrap();
+        assert_eq!((p0.item.as_str(), p0.now.clip.as_str(), p0.gloves.as_deref()), ("knife_butterfly", "idle", Some("ct_gloves")));
+        let p_draw = spectate_held(&player, 2.25).unwrap();
+        assert_eq!((p_draw.item.as_str(), p_draw.now.clip.as_str()), ("hegrenade", "draw"));
+        let p_idle = spectate_held(&player, 3.5).unwrap();
+        assert_eq!((p_idle.item.as_str(), p_idle.now.clip.as_str()), ("hegrenade", "idle"));
+        let p_m4 = spectate_held(&player, 4.1).unwrap();
+        assert_eq!((p_m4.item.as_str(), p_m4.now.clip.as_str()), ("m4a1_silencer", "draw"));
+        assert!(spectate_held(&player, 6.5).is_none());
+
+        // Self-culling hides spectated player index only, never teammates.
+        let sample = player.at(1.0).unwrap();
+        assert!(is_self_culled(Some(PovTarget::Spectate(0)), &[], 0, &player, &sample, 1.0));
+        assert!(!is_self_culled(Some(PovTarget::Spectate(0)), &[], 1, &other, &sample, 1.0));
+        assert!(!is_self_culled(None, &[], 0, &player, &sample, 1.0));
+
+        // Spectate camera tracks world eye.
+        let cam = views::spectate(&[player.clone(), other.clone()], 0, 1.0).unwrap();
+        assert_eq!((cam.eye, cam.pitch, cam.yaw), (DVec3::new(100.0, 200.0, 64.0), -5.0, 90.0));
+
+        // Tactical HUD with spectate_player keeps both alive in round_pill while hiding own nameplate and drawing crosshair.
+        let mut scene = Scene::new("de_mirage");
+        scene.players = vec![player, other];
+        let eye = crate::views::of(&cam);
+        let hud_spectate = tactical_hud(
+            &scene,
+            1.0,
+            &eye,
+            (1280, 720),
+            None,
+            TacticalHudOptions { show_players: true, show_hud: true, xray_players: false, show_weapons: true, show_roster: false, spectate_player: Some(0), crosshair: true },
+        );
+        // Green crosshair arms present
+        assert!(hud_spectate.iter().any(|r| r.color == [50, 250, 50]));
+        // CT accent bar present (round pill + spectate badge)
+        assert!(hud_spectate.iter().any(|r| r.color == crate::hud::CT_COLOR));
     }
 }

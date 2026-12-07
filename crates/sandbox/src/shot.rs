@@ -21,6 +21,8 @@ pub struct Shot {
     sequences: Vec<Option<crate::lineup::Sequence>>,
     /// Precomputed tactical framing rings for `Overview` moves.
     overviews: Vec<Option<Ring>>,
+    /// Resolved player indices in `scene.players` for `Spectate` moves.
+    spectated: Vec<Option<usize>>,
     clip_start: f64,
     /// The camera each move began from, once it has.
     began: Vec<Option<CsView>>,
@@ -34,12 +36,17 @@ impl Shot {
         // a shot that opens through a player's eye opens where their track does
         let clip_start = match moves.first() {
             Some(ShotMove::Player { throw, .. }) => placed[*throw].0.tracked(placed[*throw].1).map_or(clip_start, |(from, _)| from.max(clip_start)),
+            Some(ShotMove::Spectate { player, .. }) => nades_control::scene::resolve_player_in(players, player)
+                .ok()
+                .and_then(|idx| players[idx].span())
+                .map_or(clip_start, |(from, _)| from.max(clip_start)),
             _ => clip_start,
         };
         let mut at = 0.0;
         let mut laid = Vec::new();
         let mut sequences = Vec::new();
         let mut overviews = Vec::new();
+        let mut spectated = Vec::new();
         for m in moves {
             let sequence = match m {
                 ShotMove::Lineup { throw, seconds, after_player } => {
@@ -61,6 +68,10 @@ impl Shot {
                 }
                 _ => None,
             };
+            let spectate_idx = match m {
+                ShotMove::Spectate { player, .. } => nades_control::scene::resolve_player_in(players, player).ok(),
+                _ => None,
+            };
             let seconds = match m {
                 ShotMove::Lineup { .. } => sequence.as_ref().map_or(1.0, crate::lineup::Sequence::seconds),
                 ShotMove::Follow { throw, after_seconds } => {
@@ -72,14 +83,20 @@ impl Shot {
                     let end = if *until_aim { b.releases_at(*start) - b.throw.player.as_ref().map_or(0.0, aim_lead) } else { b.tracked(*start).map_or(0.0, |(_, to)| to) };
                     (end - (clip_start + at)).max(0.1)
                 }
+                ShotMove::Spectate { seconds: Some(s), .. } => *s,
+                ShotMove::Spectate { seconds: None, .. } => {
+                    let end = spectate_idx.and_then(|idx| players[idx].span()).map_or(clip_start + at + 1.0, |(_, to)| to);
+                    (end - (clip_start + at)).max(0.1)
+                }
                 other => other.seconds().unwrap_or(1.0),
             };
             laid.push((at, at + seconds, m.clone()));
             sequences.push(sequence);
             overviews.push(overview);
+            spectated.push(spectate_idx);
             at += seconds;
         }
-        Self { began: vec![None; laid.len()], moves: laid, sequences, overviews, clip_start, last: None }
+        Self { began: vec![None; laid.len()], moves: laid, sequences, overviews, spectated, clip_start, last: None }
     }
 
     /// Its lineup moves' frames checked against what the map draws, in the clip's seconds.
@@ -128,6 +145,21 @@ impl Shot {
         }
     }
 
+    /// The index in `scene.players` being spectated from first person at `elapsed`, if any.
+    pub fn spectate(&self, elapsed: f64) -> Option<usize> {
+        let (k, _) = self.playing(elapsed);
+        self.spectated[k]
+    }
+
+    /// Active first-person POV target at `elapsed` (either a throw's player track or a spectated world player).
+    pub fn pov(&self, elapsed: f64) -> Option<sim::PovTarget> {
+        if let Some(k) = self.player(elapsed) {
+            Some(sim::PovTarget::Throw(k))
+        } else {
+            self.spectate(elapsed).map(sim::PovTarget::Spectate)
+        }
+    }
+
     /// Whether the crosshair shows at `elapsed`: in a lineup move, until its grenade leaves the hand.
     pub fn crosshair(&self, elapsed: f64) -> bool {
         let (k, u) = self.playing(elapsed);
@@ -155,12 +187,13 @@ impl Shot {
     }
 
     /// The camera at `elapsed` seconds into the clip; frames are asked for in order.
-    pub fn camera(&mut self, elapsed: f64, placed: &[Placed], collider: Option<&Collider>) -> CsView {
+    pub fn camera(&mut self, elapsed: f64, placed: &[Placed], players: &[ScenePlayer], collider: Option<&Collider>) -> CsView {
         let clip_start = self.clip_start;
         let (k, _) = self.playing(elapsed);
         let (from, _, m) = self.moves[k].clone();
         let overview_ring = self.overviews[k];
-        let began = *self.began[k].get_or_insert_with(|| self.last.unwrap_or_else(|| first_camera(&m, overview_ring, placed, collider)));
+        let spectate_idx = self.spectated[k];
+        let began = *self.began[k].get_or_insert_with(|| self.last.unwrap_or_else(|| first_camera(&m, overview_ring, spectate_idx, placed, players, clip_start + from, collider)));
         let u = elapsed - from;
         let t = clip_start + elapsed;
         let smooth_orbit = |ring: Ring, seconds: f64, degrees: f64, last: Option<CsView>| -> CsView {
@@ -213,6 +246,9 @@ impl Shot {
                 let (b, start) = &placed[throw];
                 b.player_at(*start, t).map_or(b.stage.thrower, |p| sim::views::eye(&p))
             }
+            ShotMove::Spectate { .. } => spectate_idx
+                .and_then(|idx| sim::views::spectate(players, idx, t))
+                .unwrap_or(CsView { eye: DVec3::Z * 64.0, pitch: 0.0, yaw: 0.0, fov: vertical_fov() }),
             ShotMove::Hold { camera, .. } => {
                 let eye = DVec3::new(camera.position[0].into(), camera.position[1].into(), f64::from(camera.position[2]) + f64::from(camera.eye_height_units));
                 CsView { eye, pitch: camera.pitch_degrees.into(), yaw: camera.yaw_degrees.into(), fov: camera.vertical_fov_degrees.into() }
@@ -254,7 +290,7 @@ pub fn aim_lead(track: &nades_control::scene::PlayerTrack) -> f64 {
 }
 
 /// Where a shot that opens on `m` starts from: an orbit's own start, else its throw's thrower.
-fn first_camera(m: &ShotMove, overview: Option<Ring>, placed: &[Placed], collider: Option<&Collider>) -> CsView {
+fn first_camera(m: &ShotMove, overview: Option<Ring>, spectate_idx: Option<usize>, placed: &[Placed], players: &[ScenePlayer], t: f64, collider: Option<&Collider>) -> CsView {
     match m {
         ShotMove::Hold { camera, .. } => CsView {
             eye: DVec3::new(camera.position[0].into(), camera.position[1].into(), f64::from(camera.position[2]) + f64::from(camera.eye_height_units)),
@@ -273,6 +309,9 @@ fn first_camera(m: &ShotMove, overview: Option<Ring>, placed: &[Placed], collide
         }
         .initial(collider),
         ShotMove::Overview { .. } => overview.map_or(CsView { eye: DVec3::Z * 300.0, pitch: 45.0, yaw: 0.0, fov: vertical_fov() }, |r| r.initial(collider)),
+        ShotMove::Spectate { .. } => spectate_idx
+            .and_then(|idx| sim::views::spectate(players, idx, t))
+            .unwrap_or(CsView { eye: DVec3::Z * 64.0, pitch: 0.0, yaw: 0.0, fov: vertical_fov() }),
         other => placed.get(other.throw().unwrap_or(0)).map_or(CsView { eye: DVec3::Z * 64.0, pitch: 0.0, yaw: 0.0, fov: vertical_fov() }, |(b, _)| b.stage.thrower),
     }
 }
@@ -518,7 +557,7 @@ mod tests {
         let mut shot = Shot::new(&[ShotMove::Player { throw: 0, until_aim: false }], &placed, &[], 0.0, None);
         assert!((shot.seconds() - 6.0).abs() < 1e-9, "{}", shot.seconds());
         assert_eq!(shot.player(1.0), Some(0));
-        let walking = shot.camera(1.0, &placed, None);
+        let walking = shot.camera(1.0, &placed, &[], None);
         assert!(walking.eye.distance(DVec3::new(-100.0, 0.0, 64.0)) < 1e-9 && walking.yaw == 90.0, "{walking:?}");
     }
 
@@ -541,14 +580,14 @@ mod tests {
         let mut shot = Shot::new(&moves, &placed, &[], 0.0, None);
         assert!((shot.scene_time(0.0) - 10.0).abs() < 1e-9, "{}", shot.scene_time(0.0));
         assert_eq!((shot.player(1.9), shot.player(2.1)), (Some(0), None));
-        let before = shot.camera(2.0 - 1e-6, &placed, None);
-        let after = shot.camera(2.0, &placed, None);
+        let before = shot.camera(2.0 - 1e-6, &placed, &[], None);
+        let after = shot.camera(2.0, &placed, &[], None);
         // the recorded eye, not the technique's standing one at the throw's feet
         assert!(after.eye.distance(DVec3::new(7.0, 0.0, 60.0)) < 1e-6 && after.pitch == -12.0, "{after:?}");
         assert!(before.eye.distance(after.eye) < 1e-3 && (before.yaw - after.yaw).abs() < 1e-6);
         // the clock waits at the release while the camera closes in on the aim, then runs
         assert!((shot.scene_time(2.0) - 12.0).abs() < 1e-9 && (shot.scene_time(4.0) - 12.0).abs() < 1e-9);
-        assert!(shot.camera(4.0, &placed, None).fov < after.fov && shot.crosshair(4.0));
+        assert!(shot.camera(4.0, &placed, &[], None).fov < after.fov && shot.crosshair(4.0));
         let end = shot.seconds();
         assert!(shot.scene_time(end) > 14.0 && !shot.crosshair(end - 0.1));
     }
@@ -573,14 +612,14 @@ mod tests {
         // the track, and so the shot, opens a second before the release; the cut is at the aim
         let cut = 1.0 - 0.25;
         // the close-up: from the ground, the clock held, nothing of the player on the frame
-        let close = shot.camera(cut + 2.0, &placed, None);
+        let close = shot.camera(cut + 2.0, &placed, &[], None);
         assert!((close.eye.z - 64.0).abs() < 1e-9 && close.fov < nades_scene::camera::vertical_fov() && shot.player(cut + 2.0).is_none());
         assert!((shot.scene_time(cut + 2.0) - 4.75).abs() < 1e-9, "{}", shot.scene_time(cut + 2.0));
         // then the jump through their eye until the grenade leaves the hand
         let release = (0..2000).map(|i| cut + f64::from(i) / 100.0).find(|e| (shot.scene_time(*e) - 5.0).abs() < 0.006).expect("the release");
         let jumping = release - 0.1;
         assert_eq!(shot.player(jumping), Some(0));
-        let air = shot.camera(jumping, &placed, None);
+        let air = shot.camera(jumping, &placed, &[], None);
         assert!(air.eye.z > 64.0 + 20.0 && air.fov == nades_scene::camera::vertical_fov(), "{air:?}");
         assert!(shot.player(release + 0.05).is_none());
     }
@@ -605,7 +644,7 @@ mod tests {
         let mut eyes = Vec::new();
         let mut elapsed = 0.0;
         while elapsed < shot.seconds() {
-            eyes.push((elapsed, shot.camera(elapsed, &placed, None)));
+            eyes.push((elapsed, shot.camera(elapsed, &placed, &[], None)));
             elapsed += 1.0 / 30.0;
         }
         // once eased in, the orbit holds its radius and height and looks at the focus, going once round
@@ -654,7 +693,7 @@ mod tests {
                         (shot, swapped) = (plan(Some(&sight)), true);
                     }
                     let elapsed = i as f64 / fps;
-                    (shot.camera(elapsed, &placed, Some(&sight)), shot.scene_time(elapsed), shot.crosshair(elapsed), shot.lineup_throw(elapsed))
+                    (shot.camera(elapsed, &placed, &[], Some(&sight)), shot.scene_time(elapsed), shot.crosshair(elapsed), shot.lineup_throw(elapsed))
                 })
                 .collect::<Vec<_>>()
         };
@@ -712,15 +751,68 @@ mod tests {
         ];
         let mut shot = Shot::new(&moves, &[], &players, 0.0, None);
         assert!((shot.seconds() - 8.0).abs() < 1e-9);
-        let c0 = shot.camera(0.0, &[], None);
+        let c0 = shot.camera(0.0, &[], &players, None);
         assert!((c0.fov - 82.0).abs() < 1e-6);
         assert!((c0.eye - DVec3::new(600.0, -50.0, 300.0)).length() < 1e-3, "{c0:?}");
-        let c_mid = shot.camera(6.0, &[], None);
+        let c_mid = shot.camera(6.0, &[], &players, None);
         assert!((c_mid.fov - 66.0).abs() < 1e-6, "overview must honor custom fov: {}", c_mid.fov);
         // Looking roughly toward the players' centroid (0, 50, 32)
         let focus = DVec3::new(0.0, 50.0, 32.0);
         assert!(forward(c_mid.pitch, c_mid.yaw).dot((focus - c_mid.eye).normalize()) > 0.99);
         let auto = frame_active_camera(&[], &players, 0.0, None);
         assert!(forward(auto.pitch, auto.yaw).dot((focus - auto.eye).normalize()) > 0.99);
+    }
+
+    #[test]
+    fn spectate_move_tracks_world_player_eye_switches_pov_and_respects_span() {
+        use nades_control::scene::{PlayerRef, PlayerUtility, Side, WorldPlayerSample};
+        let wp = |t: f64, x: f64, yaw: f64| WorldPlayerSample {
+            t,
+            feet: [x, 0.0, 0.0],
+            eye: 64.0,
+            pitch: -3.0,
+            yaw,
+            alive: true,
+            health: 100,
+            flashed: 0.0,
+            weapon: Some("m4a1_silencer".into()),
+            primary_weapon: None,
+            utility: PlayerUtility::default(),
+        };
+        let players = vec![
+            ScenePlayer {
+                name: "m0NESY".into(),
+                side: Side::Ct,
+                samples: vec![wp(2.0, 0.0, 170.0), wp(4.0, 200.0, -170.0), wp(6.0, 400.0, -150.0)],
+            },
+            ScenePlayer {
+                name: "TeSeS".into(),
+                side: Side::Ct,
+                samples: vec![wp(2.0, -50.0, 45.0), wp(6.0, -50.0, 45.0), wp(10.0, -50.0, 45.0)],
+            },
+        ];
+        // Opens at player track start (2.0) when clip_start=0.0, runs to track end (6.0) => 4.0 s
+        let mut shot = Shot::new(&[ShotMove::Spectate { player: PlayerRef::Name("m0NESY".into()), seconds: None }], &[], &players, 0.0, None);
+        assert!((shot.seconds() - 4.0).abs() < 1e-9, "{}", shot.seconds());
+        assert_eq!(shot.spectate(1.0), Some(0));
+        assert_eq!(shot.pov(1.0), Some(sim::PovTarget::Spectate(0)));
+        assert!((shot.scene_time(1.0) - 3.0).abs() < 1e-9);
+        let mid = shot.camera(1.0, &[], &players, None);
+        assert!((mid.eye - DVec3::new(100.0, 0.0, 64.0)).length() < 1e-6, "{mid:?}");
+        assert!((mid.yaw.abs() - 180.0).abs() < 1e-6, "yaw={}", mid.yaw);
+
+        // Multi-move switch: Spectate(m0NESY, 2s) -> Spectate(1, 3s) -> Overview(2s)
+        let moves = [
+            ShotMove::Spectate { player: PlayerRef::Name("m0n".into()), seconds: Some(2.0) },
+            ShotMove::Spectate { player: PlayerRef::Index(1), seconds: Some(3.0) },
+            ShotMove::Overview { throws: vec![], include_players: true, seconds: 2.0, degrees: 30.0, start_degrees: None, height: None, radius: None, fov: None },
+        ];
+        let mut multi = Shot::new(&moves, &[], &players, 2.0, None);
+        assert!((multi.seconds() - 7.0).abs() < 1e-9);
+        assert_eq!(multi.pov(1.0), Some(sim::PovTarget::Spectate(0)));
+        assert_eq!(multi.pov(3.0), Some(sim::PovTarget::Spectate(1)));
+        assert_eq!(multi.pov(6.0), None);
+        let p1 = multi.camera(3.0, &[], &players, None);
+        assert!((p1.eye - DVec3::new(-50.0, 0.0, 64.0)).length() < 1e-6);
     }
 }

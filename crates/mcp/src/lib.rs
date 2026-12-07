@@ -384,12 +384,14 @@ pub struct VideoParams {
     /// Instead of a shot: timed camera poses (seconds from the clip's start; the first at 0).
     #[serde(default)]
     pub camera_keyframes: Vec<nades_control::video::CameraKeyframe>,
-    /// Instead of a shot or camera: thrower, follow, orbit or player (a tracked player's eye) of `throw` for the whole
-    /// clip.
+    /// Instead of a shot or camera: thrower, follow, orbit, player or spectate.
     #[serde(default)]
     pub view: Option<nades_control::scene::ViewName>,
     #[serde(default)]
     pub throw: Option<usize>,
+    /// Player in `scene.players` to spectate from first person (index or name) when not using `shot`.
+    #[serde(default)]
+    pub spectate: Option<nades_control::scene::PlayerRef>,
     /// An absolute path ending in .mp4 to write the finished video to (its folder must exist); else the MCP's runs
     /// folder. video_status gives the path; a JSON of what happened is written beside it.
     #[serde(default)]
@@ -877,6 +879,7 @@ impl NadesMcp {
             camera_keyframes: Vec::new(),
             view: None,
             throw: None,
+            spectate: None,
             shot: vec![nades_control::video::ShotMove::Lineup { throw: 0, seconds: params.seconds, after_player: false }],
             arcs: false,
             samples: None,
@@ -958,6 +961,7 @@ impl NadesMcp {
             camera_keyframes: params.camera_keyframes,
             view: params.view,
             throw: params.throw,
+            spectate: params.spectate,
             shot: params.shot,
             arcs: params.arcs,
             samples: params.samples,

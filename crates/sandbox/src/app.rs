@@ -581,7 +581,7 @@ impl Sandbox {
             sim::FrameOptions {
                 accumulated: self.accumulated,
                 lineup_flash: None,
-                pov: (!self.free && self.scene.view == ViewName::Player).then(|| self.scene.selected.unwrap_or(0)),
+                pov: (!self.free && self.scene.view == ViewName::Player).then(|| sim::PovTarget::Throw(self.scene.selected.unwrap_or(0))),
                 tactical: false,
                 flash_hold_seconds: 0.0,
                 show_players,
