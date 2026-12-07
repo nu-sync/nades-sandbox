@@ -19,6 +19,10 @@
 //! (`nades-demo` reads one out of a demo). The app follows the track with the `player` view: the player's eye, with
 //! the game's hands and what the track says they `held`, and what they held down; with the track's `flight` the grenade is drawn where it was recorded
 //! flying and goes off where it did, instead of being simulated. A version 1 file reads as before.
+//!
+//! Version 3 adds mid-round game state: top-level `players` ([`ScenePlayer`]), `bomb` ([`BombSample`]) and `round`
+//! ([`RoundMeta`]), plus per-throw `side`, `effect_duration` and `ignites`, and extends the round clock limit to 200 s
+//! and tracks to 8192 samples. Version 1 and 2 files read as before.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -26,15 +30,21 @@ use serde::{Deserialize, Serialize};
 use crate::{ControlError, validate_map_id};
 
 pub const FORMAT: &str = "nades-sandbox-scene";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// The most throws a scene holds.
 pub const MAX_THROWS: usize = 64;
-/// The most samples a player's track holds (64 seconds at CS2's 64 ticks a second).
-pub const MAX_SAMPLES: usize = 4096;
+/// The most samples a player's track holds (8192: covers full 200 s rounds at 16–32 Hz with headroom, or 128 s at 64 Hz).
+pub const MAX_SAMPLES: usize = 8192;
+/// The most world players a scene holds.
+pub const MAX_PLAYERS: usize = 16;
+/// The most bomb samples a scene holds.
+pub const MAX_BOMB_SAMPLES: usize = 4096;
 /// A standing player's eye above their feet, units (46 crouched).
 pub const STANDING_EYE: f64 = 64.0;
-/// The latest start a throw may have, in seconds.
-pub const MAX_START: f64 = 120.0;
+/// The latest start a throw (or scene sample) may have, in seconds (covers full CS2 rounds with bomb plant).
+pub const MAX_START: f64 = 200.0;
+/// The longest optional effect duration override on a throw, in seconds.
+pub const MAX_EFFECT_DURATION: f64 = 60.0;
 /// The fastest a player moves along the view as they let go, units a second (a run is 245).
 pub const MAX_SPEED: f64 = 260.0;
 /// A jump-throw from a standstill with forward held: CS2's air speed cap, `sv_air_max_wishspeed` (S35).
@@ -144,7 +154,7 @@ pub enum Input {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlayerSample {
-    /// Seconds from the moment the grenade leaves the hand: negative before it, within ±120.
+    /// Seconds from the moment the grenade leaves the hand: negative before it, within ±200.
     pub t: f64,
     /// The player's feet in Hammer units.
     pub feet: [f64; 3],
@@ -165,6 +175,325 @@ fn standing_eye() -> f64 {
 
 fn is_standing_eye(eye: &f64) -> bool {
     (*eye - STANDING_EYE).abs() < 1e-9
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn default_health() -> u8 {
+    100
+}
+
+fn is_full_health(v: &u8) -> bool {
+    *v == 100
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn default_round_time() -> f64 {
+    115.0
+}
+
+fn is_default_round_time(v: &f64) -> bool {
+    (*v - 115.0).abs() < 1e-9
+}
+
+fn default_bomb_timer() -> f64 {
+    40.0
+}
+
+fn is_default_bomb_timer(v: &f64) -> bool {
+    (*v - 40.0).abs() < 1e-9
+}
+
+fn is_teleport(a: [f64; 3], b: [f64; 3], dt: f64) -> bool {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    let limit = 512.0 + 1000.0 * dt.max(0.0);
+    dx * dx + dy * dy + dz * dz > limit * limit
+}
+
+/// One player's world state at a moment on the scene clock (version 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorldPlayerSample {
+    /// Seconds on the scene's clock, 0–200.
+    pub t: f64,
+    /// The player's feet in Hammer units (z up).
+    pub feet: [f64; 3],
+    /// The eye above the feet, units: 64 standing, 46 crouched.
+    #[serde(default = "standing_eye", skip_serializing_if = "is_standing_eye")]
+    pub eye: f64,
+    /// Degrees, positive looking down.
+    pub pitch: f64,
+    pub yaw: f64,
+    /// Whether the player is alive at this moment (default true).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub alive: bool,
+    /// Health points (0–100, default 100).
+    #[serde(default = "default_health", skip_serializing_if = "is_full_health")]
+    pub health: u8,
+    /// Remaining flash blind seconds (0.0–10.0, default 0.0).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub flashed: f32,
+    /// Active weapon name, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weapon: Option<String>,
+}
+
+/// A player tracked on the map across the scene (version 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScenePlayer {
+    pub name: String,
+    pub side: Side,
+    /// In strictly increasing time order, at most 8192 samples.
+    #[serde(default)]
+    pub samples: Vec<WorldPlayerSample>,
+}
+
+impl ScenePlayer {
+    /// The scene-clock seconds the player's samples cover.
+    pub fn span(&self) -> Option<(f64, f64)> {
+        Some((self.samples.first()?.t, self.samples.last()?.t))
+    }
+
+    /// The player's state at scene time `t`: linearly interpolates `feet`, `eye`, `pitch`, and short-way `yaw`
+    /// while both bounding samples are alive within a 2 s non-teleport interval, snapping `alive`, `health`, `flashed`
+    /// and `weapon` to the earlier sample. Clamps to the first/last sample outside the track's span; returns `None`
+    /// when `samples` is empty or `t` is not finite.
+    pub fn at(&self, t: f64) -> Option<WorldPlayerSample> {
+        if self.samples.is_empty() || !t.is_finite() {
+            return None;
+        }
+        let k = self.samples.partition_point(|s| s.t <= t);
+        let (Some(a), Some(b)) = (self.samples.get(k.wrapping_sub(1)), self.samples.get(k)) else {
+            return self.samples.get(k.saturating_sub(1).min(self.samples.len() - 1)).cloned();
+        };
+        let dt = b.t - a.t;
+        if !a.alive || !b.alive || dt > 2.0 || is_teleport(a.feet, b.feet, dt) {
+            return Some(WorldPlayerSample { t, ..a.clone() });
+        }
+        let w = ((t - a.t) / dt.max(1e-9)).clamp(0.0, 1.0);
+        let mix = |x: f64, y: f64| x + (y - x) * w;
+        let turn = (b.yaw - a.yaw + 540.0).rem_euclid(360.0) - 180.0;
+        let yaw = (a.yaw + turn * w + 180.0).rem_euclid(360.0) - 180.0;
+        Some(WorldPlayerSample {
+            t,
+            feet: std::array::from_fn(|i| mix(a.feet[i], b.feet[i])),
+            eye: mix(a.eye, b.eye),
+            pitch: mix(a.pitch, b.pitch),
+            yaw,
+            alive: a.alive,
+            health: a.health,
+            flashed: a.flashed,
+            weapon: a.weapon.clone(),
+        })
+    }
+
+    fn validated(self) -> Result<Self, ControlError> {
+        let invalid = |message: &str| ControlError::new("invalid_scene", message, false);
+        if self.name.chars().count() > 64 {
+            return Err(invalid("A scene player's name holds at most 64 characters."));
+        }
+        if self.samples.len() > MAX_SAMPLES {
+            return Err(invalid("A scene player holds at most 8192 samples."));
+        }
+        let sample_ok = |s: &WorldPlayerSample| {
+            s.feet.iter().chain([&s.t, &s.eye, &s.pitch, &s.yaw]).all(|v| v.is_finite())
+                && (0.0..=MAX_START).contains(&s.t)
+                && s.feet.iter().all(|v| v.abs() <= 65_536.0)
+                && (0.0..=96.0).contains(&s.eye)
+                && s.pitch.abs() <= 90.0
+                && s.flashed.is_finite()
+                && (0.0..=10.0).contains(&s.flashed)
+                && s.weapon.as_ref().is_none_or(|w| w.chars().count() <= 64)
+        };
+        if !self.samples.iter().all(sample_ok) {
+            return Err(invalid(
+                "A scene player's samples are finite: t in 0–200 s, feet within ±65536, eye 0–96, pitch within ±90°, flashed 0–10 s, weapon at most 64 characters.",
+            ));
+        }
+        if self.samples.windows(2).any(|w| w[1].t <= w[0].t) {
+            return Err(invalid("A scene player's samples are in strictly increasing time order."));
+        }
+        Ok(self)
+    }
+}
+
+/// The bomb's state in a round (version 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BombState {
+    Carried,
+    Dropped,
+    Planting,
+    Planted,
+    Defused,
+    Exploded,
+}
+
+/// The bomb's position and state at one moment on the scene clock (version 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BombSample {
+    /// Seconds on the scene's clock, 0–200.
+    pub t: f64,
+    /// Position in Hammer units (z up).
+    pub pos: [f64; 3],
+    pub state: BombState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+}
+
+/// The bomb's state at scene time `t`: interpolates `pos` while `Carried` (same carrier) or `Dropped` across intervals
+/// of at most 2 s without teleports, otherwise snaps to the earlier sample. Clamps to the first/last sample outside the
+/// recorded span; returns `None` when `samples` is empty or `t` is not finite.
+pub fn bomb_at(samples: &[BombSample], t: f64) -> Option<BombSample> {
+    if samples.is_empty() || !t.is_finite() {
+        return None;
+    }
+    let k = samples.partition_point(|s| s.t <= t);
+    let (Some(a), Some(b)) = (samples.get(k.wrapping_sub(1)), samples.get(k)) else {
+        return samples.get(k.saturating_sub(1).min(samples.len() - 1)).cloned();
+    };
+    let dt = b.t - a.t;
+    let continuous = a.state == b.state
+        && matches!(a.state, BombState::Carried | BombState::Dropped)
+        && a.carrier == b.carrier
+        && dt <= 2.0
+        && !is_teleport(a.pos, b.pos, dt);
+    if !continuous {
+        return Some(BombSample { t, ..a.clone() });
+    }
+    let w = ((t - a.t) / dt.max(1e-9)).clamp(0.0, 1.0);
+    let mix = |x: f64, y: f64| x + (y - x) * w;
+    Some(BombSample {
+        t,
+        pos: std::array::from_fn(|i| mix(a.pos[i], b.pos[i])),
+        state: a.state,
+        carrier: a.carrier.clone(),
+        site: a.site.clone(),
+    })
+}
+
+fn validate_bomb(samples: &[BombSample]) -> Result<(), ControlError> {
+    let invalid = |message: &str| ControlError::new("invalid_scene", message, false);
+    if samples.len() > MAX_BOMB_SAMPLES {
+        return Err(invalid("A scene holds at most 4096 bomb samples."));
+    }
+    let ok = |s: &BombSample| {
+        s.t.is_finite()
+            && (0.0..=MAX_START).contains(&s.t)
+            && s.pos.iter().all(|v| v.is_finite() && v.abs() <= 65_536.0)
+            && s.carrier.as_ref().is_none_or(|c| c.chars().count() <= 64)
+            && s.site.as_ref().is_none_or(|site| site.chars().count() <= 32)
+    };
+    if !samples.iter().all(ok) {
+        return Err(invalid(
+            "Bomb samples are finite: t in 0–200 s, pos within ±65536, carrier at most 64 characters, site at most 32 characters.",
+        ));
+    }
+    if samples.windows(2).any(|w| w[1].t <= w[0].t) {
+        return Err(invalid("Bomb samples are in strictly increasing time order."));
+    }
+    Ok(())
+}
+
+/// Round clock, scores, team names and bomb timer metadata (version 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoundMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
+    /// Round elapsed seconds at scene `t = 0.0` (default 0.0).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub clock_offset: f64,
+    /// Total round clock duration in seconds (default 115.0).
+    #[serde(default = "default_round_time", skip_serializing_if = "is_default_round_time")]
+    pub round_time: f64,
+    /// Scene clock seconds when the bomb was planted (may be negative if planted before scene `t = 0.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bomb_planted_at: Option<f64>,
+    /// Bomb detonation timer in seconds (default 40.0).
+    #[serde(default = "default_bomb_timer", skip_serializing_if = "is_default_bomb_timer")]
+    pub bomb_timer: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_score: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_score: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t_team: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_team: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl Default for RoundMeta {
+    fn default() -> Self {
+        Self {
+            number: None,
+            clock_offset: 0.0,
+            round_time: default_round_time(),
+            bomb_planted_at: None,
+            bomb_timer: default_bomb_timer(),
+            t_score: None,
+            ct_score: None,
+            t_team: None,
+            ct_team: None,
+            label: None,
+        }
+    }
+}
+
+impl RoundMeta {
+    /// Seconds remaining on the round clock at scene time `t` (clamped at 0).
+    pub fn round_remaining(&self, t: f64) -> f64 {
+        (self.round_time - (self.clock_offset + t)).max(0.0)
+    }
+
+    /// Seconds remaining on the bomb timer at scene time `t`, once planted.
+    pub fn bomb_remaining(&self, t: f64) -> Option<f64> {
+        self.bomb_planted_at.filter(|&p| t >= p).map(|p| (self.bomb_timer - (t - p)).max(0.0))
+    }
+
+    fn validated(self) -> Result<Self, ControlError> {
+        let invalid = |message: &str| ControlError::new("invalid_scene", message, false);
+        if !self.clock_offset.is_finite() || !(-30.0..=MAX_START).contains(&self.clock_offset) {
+            return Err(invalid("round.clock_offset must be finite and within -30–200 seconds."));
+        }
+        if !self.round_time.is_finite() || !(1.0..=600.0).contains(&self.round_time) {
+            return Err(invalid("round.round_time must be finite and 1–600 seconds."));
+        }
+        if self.bomb_planted_at.is_some_and(|p| !p.is_finite() || p.abs() > MAX_START) {
+            return Err(invalid("round.bomb_planted_at must be finite and within ±200 seconds."));
+        }
+        if !self.bomb_timer.is_finite() || !(1.0..=120.0).contains(&self.bomb_timer) {
+            return Err(invalid("round.bomb_timer must be finite and 1–120 seconds."));
+        }
+        if self.t_team.as_ref().is_some_and(|s| s.chars().count() > 64)
+            || self.ct_team.as_ref().is_some_and(|s| s.chars().count() > 64)
+            || self.label.as_ref().is_some_and(|s| s.chars().count() > 120)
+        {
+            return Err(invalid("round team names hold at most 64 characters and round.label at most 120."));
+        }
+        Ok(self)
+    }
 }
 
 /// A player around a throw, as another application recorded them: where they stood and looked from some seconds before
@@ -192,7 +521,7 @@ pub struct PlayerTrack {
     /// without.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewmodel: Option<ViewModel>,
-    /// In time order, at most 4096.
+    /// In time order, at most 8192.
     pub samples: Vec<PlayerSample>,
 }
 
@@ -251,17 +580,17 @@ impl PlayerTrack {
     fn validated(self) -> Result<Self, ControlError> {
         let invalid = |message: &str| ControlError::new("invalid_throw", message, false);
         if self.samples.is_empty() || self.samples.len() > MAX_SAMPLES {
-            return Err(invalid("A player's track holds 1 to 4096 samples."));
+            return Err(invalid("A player's track holds 1 to 8192 samples."));
         }
         let finite = |s: &PlayerSample| s.feet.iter().chain([&s.t, &s.eye, &s.pitch, &s.yaw]).all(|v| v.is_finite());
         if !self.samples.iter().all(|s| finite(s) && s.t.abs() <= MAX_START && s.feet.iter().all(|v| v.abs() <= 65_536.0) && (0.0..=96.0).contains(&s.eye) && s.pitch.abs() <= 90.0) {
-            return Err(invalid("A track's samples are finite: t within ±120 s, feet within ±65536, the eye 0–96 above them, pitch within ±90°."));
+            return Err(invalid("A track's samples are finite: t within ±200 s, feet within ±65536, the eye 0–96 above them, pitch within ±90°."));
         }
         if self.samples.windows(2).any(|w| w[1].t <= w[0].t) {
             return Err(invalid("A track's samples are in time order."));
         }
         if self.flight.len() > MAX_SAMPLES || self.flight.iter().flatten().any(|v| !v.is_finite() || v.abs() > 65_536.0) || self.flight.first().is_some_and(|f| f[0] < 0.0) || self.flight.iter().any(|f| f[0] > MAX_START) || self.flight.windows(2).any(|w| w[1][0] <= w[0][0]) {
-            return Err(invalid("A track's flight is at most 4096 rows of [t, x, y, z], finite, in time order from 0 to at most 120 s."));
+            return Err(invalid("A track's flight is at most 8192 rows of [t, x, y, z], finite, in time order from 0 to at most 200 s."));
         }
         let named = |s: &str| !s.is_empty() && s.len() <= 48 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
         if self.held.len() > 256 || !self.held.iter().all(|h| h.t.is_finite() && h.t.abs() <= MAX_START && named(&h.item)) || self.held.windows(2).any(|w| w[1].t <= w[0].t) || self.gloves.as_deref().is_some_and(|g| !named(g)) {
@@ -299,7 +628,7 @@ pub struct SceneThrow {
     /// held is 30.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
-    /// Seconds on the scene's clock when the throw begins, 0–120.
+    /// Seconds on the scene's clock when the throw begins, 0–200.
     #[serde(default)]
     pub start: f64,
     /// The author's name for the throw.
@@ -308,11 +637,45 @@ pub struct SceneThrow {
     /// The player around the throw, as recorded (version 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player: Option<PlayerTrack>,
+    /// The throwing team (`t` or `ct`), for CS2-style T/CT smoke tinting even without a `player` track (version 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<Side>,
+    /// Optional override for how long the smoke or fire effect lasts in seconds after detonation, 0–60 (version 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_duration: Option<f64>,
+    /// Whether a molotov/incendiary ignites a ground fire on detonation; defaults to true when omitted (version 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignites: Option<bool>,
 }
 
 impl SceneThrow {
     pub fn new(grenade: Grenade, feet: [f64; 3], pitch: f64, yaw: f64) -> Self {
-        Self { grenade, feet, pitch, yaw, crouch: false, movement: Movement::Stand, click: Click::Left, speed: None, start: 0.0, label: None, player: None }
+        Self {
+            grenade,
+            feet,
+            pitch,
+            yaw,
+            crouch: false,
+            movement: Movement::Stand,
+            click: Click::Left,
+            speed: None,
+            start: 0.0,
+            label: None,
+            player: None,
+            side: None,
+            effect_duration: None,
+            ignites: None,
+        }
+    }
+
+    /// The throwing side, preferring `self.side` and falling back to `self.player.side`.
+    pub fn effective_side(&self) -> Option<Side> {
+        self.side.or_else(|| self.player.as_ref().and_then(|p| p.side))
+    }
+
+    /// Whether a molotov/incendiary ignites a ground fire (defaults to `true` when `ignites` is `None`).
+    pub fn ignites_ground(&self) -> bool {
+        self.ignites.unwrap_or(true)
     }
 
     /// The throw with its yaw in [-180, 180), or why it cannot be thrown.
@@ -331,7 +694,10 @@ impl SceneThrow {
             return Err(invalid("Speed must be a number of units a second within ±260."));
         }
         if !(0.0..=MAX_START).contains(&self.start) {
-            return Err(invalid("Start must be 0–120 seconds."));
+            return Err(invalid("Start must be 0–200 seconds."));
+        }
+        if self.effect_duration.is_some_and(|d| !d.is_finite() || !(0.0..=MAX_EFFECT_DURATION).contains(&d)) {
+            return Err(invalid("effect_duration must be finite and 0–60 seconds."));
         }
         if self.label.as_ref().is_some_and(|l| l.chars().count() > 120) {
             return Err(invalid("A label holds at most 120 characters."));
@@ -498,7 +864,14 @@ impl LineupInput {
         if let Some(s) = self.speed {
             technique.speed = Some(s);
         }
-        let throw = SceneThrow { grenade, feet, pitch, yaw, crouch: technique.crouch, movement: technique.movement, click: technique.click, speed: technique.speed, start: 0.0, label: None, player: None }.validated()?;
+        let throw = SceneThrow {
+            crouch: technique.crouch,
+            movement: technique.movement,
+            click: technique.click,
+            speed: technique.speed,
+            ..SceneThrow::new(grenade, feet, pitch, yaw)
+        }
+        .validated()?;
         Ok((map, throw, technique))
     }
 }
@@ -539,7 +912,7 @@ pub struct ThrowInput {
     /// Leave it out for a still jump-throw; 30 for a jump-throw with forward (W) held as they jump.
     #[serde(default)]
     pub speed: Option<f64>,
-    /// Seconds on the scene's clock when the throw begins (0–120, default 0).
+    /// Seconds on the scene's clock when the throw begins (0–200, default 0).
     #[serde(default)]
     pub start: f64,
     #[serde(default)]
@@ -547,6 +920,15 @@ pub struct ThrowInput {
     /// The player around the throw, as another application recorded them (a scene file's `player`).
     #[serde(default)]
     pub player: Option<PlayerTrack>,
+    /// The throwing team (`t` or `ct`), for team-tinted smokes even without a `player` track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<Side>,
+    /// Optional override for how long the smoke or fire effect lasts in seconds after detonation (0–60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_duration: Option<f64>,
+    /// Whether a molotov/incendiary ignites a ground fire on detonation (default true when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignites: Option<bool>,
 }
 
 impl ThrowInput {
@@ -557,13 +939,45 @@ impl ThrowInput {
             (None, Some(feet), Some(pitch), Some(yaw)) => (feet, pitch, yaw),
             _ => return Err(ControlError::new("invalid_throw", "Give the spot as `console` (setpos …; setang …) or as feet, pitch and yaw, not both.", false)),
         };
-        SceneThrow { grenade: self.grenade, feet, pitch, yaw, crouch: self.crouch, movement: self.movement, click: self.click, speed: self.speed, start: self.start, label: self.label, player: self.player }.validated()
+        SceneThrow {
+            grenade: self.grenade,
+            feet,
+            pitch,
+            yaw,
+            crouch: self.crouch,
+            movement: self.movement,
+            click: self.click,
+            speed: self.speed,
+            start: self.start,
+            label: self.label,
+            player: self.player,
+            side: self.side,
+            effect_duration: self.effect_duration,
+            ignites: self.ignites,
+        }
+        .validated()
     }
 }
 
 impl From<SceneThrow> for ThrowInput {
     fn from(t: SceneThrow) -> Self {
-        Self { grenade: t.grenade, console: None, feet: Some(t.feet), pitch: Some(t.pitch), yaw: Some(t.yaw), crouch: t.crouch, movement: t.movement, click: t.click, speed: t.speed, start: t.start, label: t.label, player: t.player }
+        Self {
+            grenade: t.grenade,
+            console: None,
+            feet: Some(t.feet),
+            pitch: Some(t.pitch),
+            yaw: Some(t.yaw),
+            crouch: t.crouch,
+            movement: t.movement,
+            click: t.click,
+            speed: t.speed,
+            start: t.start,
+            label: t.label,
+            player: t.player,
+            side: t.side,
+            effect_duration: t.effect_duration,
+            ignites: t.ignites,
+        }
     }
 }
 
@@ -579,12 +993,27 @@ pub struct SceneInput {
     pub map: String,
     #[serde(default)]
     pub throws: Vec<ThrowInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub players: Vec<ScenePlayer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bomb: Vec<BombSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<RoundMeta>,
 }
 
 impl SceneInput {
     pub fn scene(self) -> Result<Scene, ControlError> {
         let throws = self.throws.into_iter().map(ThrowInput::throw).collect::<Result<Vec<_>, _>>()?;
-        Scene { format: self.format.unwrap_or_else(format), version: self.version.unwrap_or(VERSION), map: self.map, throws }.validated()
+        Scene {
+            format: self.format.unwrap_or_else(format),
+            version: self.version.unwrap_or(VERSION),
+            map: self.map,
+            throws,
+            players: self.players,
+            bomb: self.bomb,
+            round: self.round,
+        }
+        .validated()
     }
 }
 
@@ -629,20 +1058,29 @@ pub struct ThrowReport {
     pub ms: f64,
 }
 
-/// A map and the throws placed on it.
+/// A map and the throws placed on it (plus optional mid-round players, bomb, and round metadata).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
     /// Always "nades-sandbox-scene".
     #[serde(default = "format")]
     pub format: String,
-    /// The format's version: 2 (1 has no player tracks).
+    /// The format's version: 3 (1 has no player tracks; 2 has no world players/bomb/round).
     #[serde(default = "version")]
     pub version: u32,
     /// A map ID such as de_mirage.
     pub map: String,
     #[serde(default)]
     pub throws: Vec<SceneThrow>,
+    /// World players tracked across the scene (version 3, at most 16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub players: Vec<ScenePlayer>,
+    /// Bomb position and state samples (version 3, at most 4096).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bomb: Vec<BombSample>,
+    /// Round clock, scores, team names and bomb timer metadata (version 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<RoundMeta>,
 }
 
 fn format() -> String {
@@ -655,10 +1093,18 @@ fn version() -> u32 {
 
 impl Scene {
     pub fn new(map: &str) -> Self {
-        Self { format: FORMAT.into(), version: VERSION, map: map.into(), throws: Vec::new() }
+        Self {
+            format: FORMAT.into(),
+            version: VERSION,
+            map: map.into(),
+            throws: Vec::new(),
+            players: Vec::new(),
+            bomb: Vec::new(),
+            round: None,
+        }
     }
 
-    /// The scene with every throw checked, or why it cannot be shown.
+    /// The scene with every throw, player, bomb sample and round metadata checked, or why it cannot be shown.
     pub fn validated(mut self) -> Result<Self, ControlError> {
         let invalid = |message: String| ControlError::new("invalid_scene", message, false);
         if self.format != FORMAT {
@@ -671,7 +1117,13 @@ impl Scene {
         if self.throws.len() > MAX_THROWS {
             return Err(invalid(format!("A scene holds at most {MAX_THROWS} throws.")));
         }
+        if self.players.len() > MAX_PLAYERS {
+            return Err(invalid(format!("A scene holds at most {MAX_PLAYERS} players.")));
+        }
         self.throws = self.throws.into_iter().map(SceneThrow::validated).collect::<Result<_, _>>()?;
+        self.players = self.players.into_iter().map(ScenePlayer::validated).collect::<Result<_, _>>()?;
+        validate_bomb(&self.bomb)?;
+        self.round = self.round.map(RoundMeta::validated).transpose()?;
         self.version = VERSION;
         Ok(self)
     }
@@ -739,10 +1191,13 @@ mod tests {
         let mut scene = Scene::new("de_mirage");
         scene.throws.push(SceneThrow { player: Some(track.clone()), ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) });
         let text = scene.to_json();
-        assert!(text.contains("\"version\": 2") && text.contains("\"side\": \"ct\"") && text.contains("\"forward\""));
+        assert!(text.contains("\"version\": 3") && text.contains("\"side\": \"ct\"") && text.contains("\"forward\""));
         assert_eq!(Scene::parse(&text).unwrap(), scene);
-        // a version 1 file has no player and reads as version 2 does
-        assert_eq!(Scene::parse(r#"{"version":1,"map":"de_cache","throws":[{"grenade":"he","feet":[0,0,0],"pitch":0,"yaw":0}]}"#).unwrap().throws[0].player, None);
+        // version 1 and 2 files read as before and upgrade to version 3
+        let v1 = Scene::parse(r#"{"version":1,"map":"de_cache","throws":[{"grenade":"he","feet":[0,0,0],"pitch":0,"yaw":0}]}"#).unwrap();
+        assert_eq!((v1.version, v1.throws[0].player.is_none(), v1.players.is_empty(), v1.bomb.is_empty(), v1.round.is_none()), (3, true, true, true, true));
+        let v2 = Scene::parse(r#"{"version":2,"map":"de_nuke","throws":[{"grenade":"smoke","feet":[1,2,3],"pitch":-10,"yaw":90}]}"#).unwrap();
+        assert_eq!((v2.version, v2.throws[0].side, v2.throws[0].effect_duration, v2.throws[0].ignites), (3, None, None, None));
         // halfway between two samples: halfway along, the yaw across ±180 the short way, the earlier one's inputs
         let half = track.at(-0.5).unwrap();
         assert_eq!((half.feet[0], half.inputs.as_slice()), (50.0, [Input::Forward].as_slice()));
@@ -780,7 +1235,8 @@ mod tests {
     fn a_scene_says_what_is_wrong_with_it() {
         let code = |text: &str| Scene::parse(text).unwrap_err();
         assert!(code(r#"{"format":"other","map":"de_cache"}"#).message.contains("format"));
-        assert!(code(r#"{"version":3,"map":"de_cache"}"#).message.contains("version 3"));
+        assert!(code(r#"{"version":0,"map":"de_cache"}"#).message.contains("version 0"));
+        assert!(code(r#"{"version":4,"map":"de_cache"}"#).message.contains("version 4"));
         assert_eq!(code(r#"{"map":"../x"}"#).code, "invalid_map");
         assert_eq!(code(r#"{"map":"de_cache","throws":[{"grenade":"smoke","feet":[0,0,0],"pitch":95,"yaw":0}]}"#).code, "invalid_throw");
         assert_eq!(code(r#"{"map":"de_cache","throws":[{"grenade":"smoke","feet":[0,0,0],"pitch":0,"yaw":0,"start":-1}]}"#).code, "invalid_throw");
@@ -835,5 +1291,216 @@ mod tests {
         let t = SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0);
         assert!(!serde_json::to_string(&t).unwrap().contains("speed"));
         assert_eq!(lineup(r#"{"map":"mirage","grenade":"rock","lineup":"setpos 1 2 3; setang 4 5"}"#).unwrap_err().code, "invalid_grenade");
+    }
+
+    #[test]
+    fn scene_v3_throw_overrides_and_extended_round_limits() {
+        let mut scene = Scene::new("de_nuke");
+        let mut molly = SceneThrow::new(Grenade::Molotov, [400.0, -900.0, -415.0], -15.0, 45.0);
+        molly.start = 156.5;
+        molly.side = Some(Side::T);
+        molly.effect_duration = Some(2.77);
+        molly.ignites = Some(false);
+        scene.throws.push(molly.clone());
+        let smoke = SceneThrow { start: MAX_START, side: Some(Side::Ct), ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) };
+        scene.throws.push(smoke);
+
+        let text = scene.to_json();
+        assert!(text.contains("\"version\": 3"));
+        assert!(text.contains("\"effect_duration\": 2.77"));
+        assert!(text.contains("\"ignites\": false"));
+        assert_eq!(Scene::parse(&text).unwrap(), scene);
+
+        // SceneInput parses the exact same v3 JSON, and ThrowInput::from preserves all v3 fields
+        let via_input: SceneInput = serde_json::from_str(&text).unwrap();
+        assert_eq!(via_input.scene().unwrap(), scene);
+        let roundtrip_throw = ThrowInput::from(molly.clone()).throw().unwrap();
+        assert_eq!(roundtrip_throw, molly);
+        assert_eq!((molly.effective_side(), molly.ignites_ground()), (Some(Side::T), false));
+
+        // Omitting defaults keeps JSON compact
+        let plain = SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("side") && !plain_json.contains("effect_duration") && !plain_json.contains("ignites"));
+        assert!(plain.ignites_ground());
+
+        // Extended MAX_SAMPLES (up to 8192) and MAX_START (200.0) on PlayerTrack
+        let samples: Vec<PlayerSample> = (0..5000)
+            .map(|i| PlayerSample { t: -100.0 + f64::from(i) * 0.05, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, inputs: vec![] })
+            .collect();
+        let track = PlayerTrack { name: None, side: Some(Side::Ct), flight: vec![], held: vec![], gloves: None, viewmodel: None, samples };
+        let with_track = SceneThrow { player: Some(track), ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) };
+        assert_eq!(with_track.effective_side(), Some(Side::Ct));
+        assert!(with_track.validated().is_ok());
+
+        // Out-of-bounds start and effect_duration are rejected
+        assert_eq!(SceneThrow { start: 200.1, ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) }.validated().unwrap_err().code, "invalid_throw");
+        assert_eq!(SceneThrow { effect_duration: Some(-0.1), ..SceneThrow::new(Grenade::Molotov, [0.0; 3], 0.0, 0.0) }.validated().unwrap_err().code, "invalid_throw");
+        assert_eq!(SceneThrow { effect_duration: Some(60.1), ..SceneThrow::new(Grenade::Molotov, [0.0; 3], 0.0, 0.0) }.validated().unwrap_err().code, "invalid_throw");
+        assert_eq!(SceneThrow { effect_duration: Some(f64::NAN), ..SceneThrow::new(Grenade::Molotov, [0.0; 3], 0.0, 0.0) }.validated().unwrap_err().code, "invalid_throw");
+    }
+
+    #[test]
+    fn scene_v3_world_players_interpolate_and_respect_death_and_gaps() {
+        let wp = |t: f64, x: f64, yaw: f64, alive: bool, hp: u8, flashed: f32, weapon: Option<&str>| WorldPlayerSample {
+            t,
+            feet: [x, 10.0, 0.0],
+            eye: if alive { 64.0 } else { 46.0 },
+            pitch: 5.0,
+            yaw,
+            alive,
+            health: hp,
+            flashed,
+            weapon: weapon.map(str::to_string),
+        };
+        let player = ScenePlayer {
+            name: "donk".into(),
+            side: Side::T,
+            samples: vec![
+                wp(1.0, 0.0, 170.0, true, 100, 0.0, Some("AK-47")),
+                wp(2.0, 100.0, -170.0, true, 82, 2.5, Some("M4A1-S")),
+                wp(2.5, 150.0, -160.0, false, 0, 0.0, None),
+                wp(6.0, 300.0, 0.0, true, 100, 0.0, Some("ak47")),
+                wp(9.5, 400.0, 90.0, true, 100, 0.0, Some("ak47")),
+                wp(9.6, 2500.0, 90.0, true, 100, 0.0, Some("ak47")),
+            ],
+        };
+
+        // Clamping at boundaries and NaN
+        assert!(player.at(f64::NAN).is_none());
+        assert_eq!(player.span(), Some((1.0, 9.6)));
+        assert_eq!(player.at(0.0).unwrap().feet[0], 0.0);
+        assert_eq!(player.at(20.0).unwrap().feet[0], 2500.0);
+
+        // Smooth interpolation while alive, short-way yaw across ±180, discrete fields snapped to earlier sample
+        let mid = player.at(1.5).unwrap();
+        assert!((mid.feet[0] - 50.0).abs() < 1e-9);
+        assert!((mid.yaw.abs() - 180.0).abs() < 1e-9, "got {}", mid.yaw);
+        assert_eq!((mid.alive, mid.health, mid.flashed, mid.weapon.as_deref()), (true, 100, 0.0, Some("AK-47")));
+        let three_quarter = player.at(1.75).unwrap();
+        assert!((three_quarter.yaw - (-175.0)).abs() < 1e-9, "got {}", three_quarter.yaw);
+
+        // No interpolation across death (2.0 alive -> 2.5 dead): snaps to earlier alive sample
+        let before_death = player.at(2.25).unwrap();
+        assert_eq!((before_death.feet[0], before_death.alive, before_death.health, before_death.flashed), (100.0, true, 82, 2.5));
+        // No interpolation while dead (2.5 dead -> 6.0 alive): stays at dead sample
+        let dead = player.at(3.0).unwrap();
+        assert_eq!((dead.feet[0], dead.alive, dead.health), (150.0, false, 0));
+        // No interpolation across > 2 s gap (6.0 -> 9.5, dt = 3.5 s): snaps to 6.0
+        let gap = player.at(7.5).unwrap();
+        assert_eq!((gap.feet[0], gap.yaw), (300.0, 0.0));
+        // No interpolation across teleport (9.5 -> 9.6, jump of 2100 u in 0.1 s): snaps to 9.5
+        let tp = player.at(9.55).unwrap();
+        assert_eq!(tp.feet[0], 400.0);
+
+        // Empty samples returns None
+        let empty = ScenePlayer { name: "ghost".into(), side: Side::Ct, samples: vec![] };
+        assert!(empty.at(1.0).is_none());
+
+        // Round-trip serialization omits default fields (standing eye, alive=true, health=100, flashed=0)
+        let mut scene = Scene::new("de_mirage");
+        scene.players.push(player);
+        let text = scene.to_json();
+        assert_eq!(Scene::parse(&text).unwrap(), scene);
+        // Validation rejects > 16 players, out-of-order samples, flashed > 10, t > 200
+        let mut too_many = Scene::new("de_mirage");
+        too_many.players = (0..17).map(|i| ScenePlayer { name: format!("p{i}"), side: Side::T, samples: vec![] }).collect();
+        assert_eq!(too_many.validated().unwrap_err().code, "invalid_scene");
+
+        let bad_order = Scene {
+            players: vec![ScenePlayer { name: "x".into(), side: Side::T, samples: vec![wp(2.0, 0.0, 0.0, true, 100, 0.0, None), wp(2.0, 1.0, 0.0, true, 100, 0.0, None)] }],
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(bad_order.validated().unwrap_err().code, "invalid_scene");
+
+        let bad_flash = Scene {
+            players: vec![ScenePlayer { name: "x".into(), side: Side::T, samples: vec![wp(1.0, 0.0, 0.0, true, 100, 10.5, None)] }],
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(bad_flash.validated().unwrap_err().code, "invalid_scene");
+
+        let bad_time = Scene {
+            players: vec![ScenePlayer { name: "x".into(), side: Side::T, samples: vec![wp(201.0, 0.0, 0.0, true, 100, 0.0, None)] }],
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(bad_time.validated().unwrap_err().code, "invalid_scene");
+    }
+
+    #[test]
+    fn scene_v3_bomb_and_round_meta_validate_and_query() {
+        let bomb = vec![
+            BombSample { t: 0.0, pos: [0.0, 0.0, 0.0], state: BombState::Carried, carrier: Some("chopper".into()), site: None },
+            BombSample { t: 2.0, pos: [200.0, 0.0, 0.0], state: BombState::Carried, carrier: Some("chopper".into()), site: None },
+            BombSample { t: 3.0, pos: [250.0, 50.0, 0.0], state: BombState::Dropped, carrier: None, site: None },
+            BombSample { t: 4.0, pos: [270.0, 50.0, 0.0], state: BombState::Dropped, carrier: None, site: None },
+            BombSample { t: 5.0, pos: [300.0, 50.0, 0.0], state: BombState::Planting, carrier: Some("magixx".into()), site: Some("B".into()) },
+            BombSample { t: 8.2, pos: [300.0, 50.0, 0.0], state: BombState::Planted, carrier: None, site: Some("B".into()) },
+            BombSample { t: 20.0, pos: [300.0, 50.0, 0.0], state: BombState::Defused, carrier: None, site: Some("B".into()) },
+            BombSample { t: 48.2, pos: [300.0, 50.0, 0.0], state: BombState::Exploded, carrier: None, site: Some("B".into()) },
+        ];
+        assert!(bomb_at(&[], 1.0).is_none());
+        assert!(bomb_at(&bomb, f64::NAN).is_none());
+        // Carried by same carrier within 2 s interpolates smoothly
+        let carried = bomb_at(&bomb, 1.0).unwrap();
+        assert_eq!((carried.pos[0], carried.state, carried.carrier.as_deref()), (100.0, BombState::Carried, Some("chopper")));
+        // State transition (Carried -> Dropped) snaps to earlier sample
+        let before_drop = bomb_at(&bomb, 2.5).unwrap();
+        assert_eq!((before_drop.pos[0], before_drop.state), (200.0, BombState::Carried));
+        // Dropped -> Dropped interpolates
+        let sliding = bomb_at(&bomb, 3.5).unwrap();
+        assert_eq!((sliding.pos[0], sliding.state), (260.0, BombState::Dropped));
+        // Planted snaps and clamps after end
+        let planted = bomb_at(&bomb, 12.0).unwrap();
+        assert_eq!((planted.state, planted.site.as_deref()), (BombState::Planted, Some("B")));
+        assert_eq!(bomb_at(&bomb, 99.0).unwrap().state, BombState::Exploded);
+
+        let round = RoundMeta {
+            number: Some(3),
+            clock_offset: 30.0,
+            round_time: 115.0,
+            bomb_planted_at: Some(8.2),
+            bomb_timer: 40.0,
+            t_score: Some(2),
+            ct_score: Some(0),
+            t_team: Some("Spirit".into()),
+            ct_team: Some("G2".into()),
+            label: Some("Outside smoke wall + Secret molly".into()),
+        };
+        assert!((round.round_remaining(10.0) - 75.0).abs() < 1e-9);
+        assert_eq!(round.bomb_remaining(5.0), None);
+        assert!((round.bomb_remaining(18.2).unwrap() - 30.0).abs() < 1e-9);
+        assert_eq!(round.bomb_remaining(90.0), Some(0.0));
+
+        // RoundMeta defaults deserialize from empty object
+        let default_round: RoundMeta = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_round, RoundMeta::default());
+        assert_eq!(serde_json::to_string(&default_round).unwrap(), "{}");
+
+        // Full v3 scene round-trip and JSON schema generation
+        let mut scene = Scene::new("de_nuke");
+        scene.bomb = bomb;
+        scene.round = Some(round);
+        let text = scene.to_json();
+        assert_eq!(Scene::parse(&text).unwrap(), scene);
+        let via_input: SceneInput = serde_json::from_str(&text).unwrap();
+        assert_eq!(via_input.scene().unwrap(), scene);
+        let _ = schemars::schema_for!(Scene);
+        let _ = schemars::schema_for!(SceneInput);
+
+        // Invalid bomb order and invalid round metadata are refused
+        let bad_bomb = Scene {
+            bomb: vec![
+                BombSample { t: 5.0, pos: [0.0; 3], state: BombState::Dropped, carrier: None, site: None },
+                BombSample { t: 4.0, pos: [0.0; 3], state: BombState::Dropped, carrier: None, site: None },
+            ],
+            ..Scene::new("de_nuke")
+        };
+        assert_eq!(bad_bomb.validated().unwrap_err().code, "invalid_scene");
+
+        let bad_round = Scene {
+            round: Some(RoundMeta { bomb_timer: 0.0, ..RoundMeta::default() }),
+            ..Scene::new("de_nuke")
+        };
+        assert_eq!(bad_round.validated().unwrap_err().code, "invalid_scene");
     }
 }

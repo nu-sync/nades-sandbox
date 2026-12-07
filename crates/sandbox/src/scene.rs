@@ -40,7 +40,13 @@ impl Tool {
     pub fn throw_from(&self, camera: &CsView) -> SceneThrow {
         let height = if self.crouch { EYE_CROUCHED } else { EYE_STANDING };
         let feet = camera.eye - DVec3::Z * height;
-        SceneThrow { grenade: self.grenade, feet: feet.to_array().map(|v| (v * 100.0).round() / 100.0), pitch: camera.pitch.clamp(-89.0, 89.0), yaw: camera.yaw, crouch: self.crouch, movement: self.movement, click: self.click, speed: None, start: self.start, label: None, player: None }
+        SceneThrow {
+            crouch: self.crouch,
+            movement: self.movement,
+            click: self.click,
+            start: self.start,
+            ..SceneThrow::new(self.grenade, feet.to_array().map(|v| (v * 100.0).round() / 100.0), camera.pitch.clamp(-89.0, 89.0), camera.yaw)
+        }
     }
 }
 
@@ -185,7 +191,9 @@ impl SceneState {
 
     /// Where the clock runs to.
     pub fn end(&self) -> f64 {
-        sim::end(&self.placed()).max(self.scene.last_start() + 1.0)
+        let players_end = self.scene.players.iter().filter_map(nades_control::scene::ScenePlayer::span).map(|(_, to)| to).fold(0.0, f64::max);
+        let bomb_end = self.scene.bomb.last().map_or(0.0, |b| b.t);
+        sim::end(&self.placed()).max(self.scene.last_start() + 1.0).max(players_end).max(bomb_end)
     }
 
     /// Plays the clock on by `dt` seconds, stopping at the end.

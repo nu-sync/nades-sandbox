@@ -67,6 +67,24 @@ pub struct SceneShot {
     /// Draw the throws' flight paths (off by default).
     #[serde(default)]
     pub arcs: bool,
+    /// Enables mid-round tactical game-state mode (extended flash markers, 3D players, X-ray outlines, round HUD).
+    #[serde(default)]
+    pub tactical: bool,
+    /// How long flash detonation markers stay visible in seconds (0–10; defaults to 2.0 s when `tactical` is true).
+    #[serde(default)]
+    pub flash_hold_seconds: Option<f64>,
+    /// Whether to draw 3D scene players (defaults to true when `scene.players` is non-empty).
+    #[serde(default)]
+    pub show_players: Option<bool>,
+    /// Whether to draw X-ray outlines/silhouettes for players through walls (defaults to `tactical`).
+    #[serde(default)]
+    pub xray_players: Option<bool>,
+    /// Whether to draw the round clock / score / bomb HUD overlay (defaults to `tactical || scene.round.is_some()`).
+    #[serde(default)]
+    pub show_hud: Option<bool>,
+    /// Auto-frame active throws and alive players when no camera is given.
+    #[serde(default)]
+    pub frame_active: bool,
 }
 
 struct Live {
@@ -835,11 +853,20 @@ impl Backend {
             if !shot.time_seconds.is_finite() || shot.time_seconds < 0.0 {
                 return Err(error("invalid_render", "time_seconds must be finite and nonnegative.", false));
             }
-            if camera.is_none() && shot.throw.is_some_and(|k| k >= scene.throws.len()) {
-                return Err(error("invalid_throw", format!("The scene has {} throws.", scene.throws.len()), false));
+            if shot.flash_hold_seconds.is_some_and(|s| !s.is_finite() || !(0.0..=10.0).contains(&s)) {
+                return Err(error("invalid_render", "flash_hold_seconds must be finite and 0–10.", false));
             }
-            if camera.is_none() && (scene.throws.is_empty() || shot.view == Some(nades_control::scene::ViewName::Free)) {
-                return Err(error("invalid_render", "Give a camera, or a view of one of the scene's throws.", false));
+            if camera.is_none() && shot.frame_active {
+                if scene.throws.is_empty() && scene.players.is_empty() {
+                    return Err(error("invalid_render", "frame_active needs at least one throw or player in the scene.", false));
+                }
+            } else {
+                if camera.is_none() && shot.throw.is_some_and(|k| k >= scene.throws.len()) {
+                    return Err(error("invalid_throw", format!("The scene has {} throws.", scene.throws.len()), false));
+                }
+                if camera.is_none() && (scene.throws.is_empty() || shot.view == Some(nades_control::scene::ViewName::Free)) {
+                    return Err(error("invalid_render", "Give a camera, or a view of one of the scene's throws.", false));
+                }
             }
         } else if camera.is_none() {
             return Err(error("invalid_render", "A map render needs a camera.", false));
@@ -896,6 +923,42 @@ impl Backend {
             }
             if shot.arcs {
                 command.arg("--arcs");
+            }
+            if shot.tactical {
+                command.arg("--tactical");
+            }
+            if let Some(fh) = shot.flash_hold_seconds {
+                command.args(["--flash-hold", &fh.to_string()]);
+            }
+            match shot.show_players {
+                Some(true) => {
+                    command.arg("--players");
+                }
+                Some(false) => {
+                    command.arg("--no-players");
+                }
+                None => {}
+            }
+            match shot.xray_players {
+                Some(true) => {
+                    command.arg("--xray");
+                }
+                Some(false) => {
+                    command.arg("--no-xray");
+                }
+                None => {}
+            }
+            match shot.show_hud {
+                Some(true) => {
+                    command.arg("--hud");
+                }
+                Some(false) => {
+                    command.arg("--no-hud");
+                }
+                None => {}
+            }
+            if shot.frame_active {
+                command.arg("--frame-active");
             }
         }
         command
@@ -1673,8 +1736,8 @@ for line in sys.stdin:
         assert_eq!(failure.code, "invalid_render");
         let shot = |map: &str, throws: usize, throw: Option<usize>| {
             let throw_input = nades_control::scene::ThrowInput::from(nades_control::scene::SceneThrow::new(nades_control::scene::Grenade::Smoke, [0.0; 3], 0.0, 0.0));
-            let scene = nades_control::scene::SceneInput { format: None, version: None, map: map.into(), throws: vec![throw_input; throws] };
-            Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, arcs: false })
+            let scene = nades_control::scene::SceneInput { format: None, version: None, map: map.into(), throws: vec![throw_input; throws], players: Vec::new(), bomb: Vec::new(), round: None };
+            Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, arcs: false, tactical: false, flash_hold_seconds: None, show_players: None, xray_players: None, show_hud: None, frame_active: false })
         };
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_mirage", 1, None), None).await.unwrap_err().code, "invalid_render");
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_cache", 0, None), None).await.unwrap_err().code, "invalid_render");

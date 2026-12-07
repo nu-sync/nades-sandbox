@@ -34,6 +34,7 @@ struct Frame {
 @group(0) @binding(6) var repeated: sampler;
 @group(0) @binding(7) var clamped: sampler;
 @group(1) @binding(0) var scene_depth: texture_2d<f32>;
+@group(1) @binding(1) var smoke_depth: texture_2d<f32>;
 
 const INCH: f32 = 0.0254;
 
@@ -41,6 +42,12 @@ fn scene_depth_at(clip: vec4<f32>) -> f32 {
     let size = vec2<i32>(textureDimensions(scene_depth));
     let pixel = clamp(vec2<i32>(clip.xy), vec2<i32>(0), size - 1);
     return textureLoad(scene_depth, pixel, 0).r;
+}
+
+fn smoke_depth_at(clip: vec4<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(smoke_depth));
+    let pixel = clamp(vec2<i32>(clip.xy), vec2<i32>(0), size - 1);
+    return textureLoad(smoke_depth, pixel, 0).r;
 }
 
 // how far the scene is from the eye at this pixel, in Hammer units along the view (three's perspectiveDepthToViewZ)
@@ -91,8 +98,7 @@ fn flash_vertex(in: FlashIn) -> MeshOut {
     return MeshOut(frame.view_proj * vec4<f32>(world, 1.0), in.color, in.normal, in.params, -view.z);
 }
 
-@fragment
-fn mesh(in: MeshOut) -> @location(0) vec4<f32> {
+fn shade_mesh(in: MeshOut) -> vec4<f32> {
     var rgb = in.color.rgb;
     if in.params.x > 0.5 {
         // a little lit object: the sun on its facing side over a dim sky
@@ -104,6 +110,36 @@ fn mesh(in: MeshOut) -> @location(0) vec4<f32> {
         alpha *= smoothstep(60.0, 260.0, in.depth);
     }
     return vec4<f32>(rgb, alpha);
+}
+
+@fragment
+fn mesh(in: MeshOut) -> @location(0) vec4<f32> {
+    return shade_mesh(in);
+}
+
+// Translucent tactical meshes (flash shock-rings, bomb pulse rings) depth-tested against both map and smoke front.
+@fragment
+fn mesh_depth_tested(in: MeshOut) -> @location(0) vec4<f32> {
+    let bg_d = max(scene_depth_at(in.clip), smoke_depth_at(in.clip));
+    if in.clip.z < bg_d {
+        discard;
+    }
+    return shade_mesh(in);
+}
+
+// Tactical X-ray silhouettes drawn after smoke: visible ONLY where occluded behind walls or thick smoke walls.
+@fragment
+fn mesh_xray(in: MeshOut) -> @location(0) vec4<f32> {
+    let bg_d = max(scene_depth_at(in.clip), smoke_depth_at(in.clip));
+    if in.clip.z >= bg_d * 0.985 - 1e-5 {
+        discard;
+    }
+    var rgb = in.color.rgb;
+    if in.params.x > 0.5 {
+        let n = normalize(in.normal);
+        rgb = rgb * (max(dot(n, frame.sun.xyz), 0.0) * frame.sun.w + 0.55);
+    }
+    return vec4<f32>(rgb, in.color.a);
 }
 
 // --- the grenades' own models (S34): textured, lit by the sun over a dim sky as the other meshes are ---
@@ -319,7 +355,7 @@ fn sprite(in: SpriteOut) -> @location(0) vec4<f32> {
     // the derivatives, taken before any branch
     let duv = vec4<f32>(dpdx(in.uv), dpdy(in.uv));
     let dbook = vec4<f32>(dpdx(in.book_uv), dpdy(in.book_uv));
-    let bg_d = scene_depth_at(in.clip);
+    let bg_d = max(scene_depth_at(in.clip), smoke_depth_at(in.clip));
     if in.clip.z < bg_d {
         discard;
     }
@@ -413,7 +449,9 @@ fn patch_vertex(in: PatchIn) -> PatchOut {
 @fragment
 fn fire_patch(in: PatchOut) -> @location(0) vec4<f32> {
     let dq = vec4<f32>(dpdx(in.quad), dpdy(in.quad));
-    let bg_d = scene_depth_at(in.clip);
+    let scene_d = scene_depth_at(in.clip);
+    let smoke_d = smoke_depth_at(in.clip);
+    let bg_d = max(scene_d, smoke_d);
     if in.clip.z < bg_d {
         discard;
     }
@@ -423,8 +461,11 @@ fn fire_patch(in: PatchOut) -> @location(0) vec4<f32> {
     }
     let o = vec2<f32>(in.patch_data.w * 5.1, in.patch_data.w * 9.7);
     let n = noise4(in.quad * 0.35 + o, dq, 0.35).r;
-    // only where it lies on a surface: a projected decal, not a card over a drop
-    let mask = (1.0 - smoothstep(0.35, 1.0, d + (n - 0.5) * 0.6)) * (1.0 - smoothstep(5.0, 16.0, abs(scene_distance(bg_d) - in.distance)));
+    // only where it lies on a surface: a projected decal, not a card over a drop;
+    // feather cleanly where a smoke wall meets burning ground.
+    let surface_mask = 1.0 - smoothstep(5.0, 16.0, abs(scene_distance(scene_d) - in.distance));
+    let smoke_fade = select(1.0, clamp((scene_distance(smoke_d) - in.distance) / 6.0, 0.0, 1.0), smoke_d > 0.0);
+    let mask = (1.0 - smoothstep(0.35, 1.0, d + (n - 0.5) * 0.6)) * surface_mask * smoke_fade;
     let time = frame.eye.w;
     let flicker = noise4(in.quad * 0.55 + o + vec2<f32>(time * 0.31, -time * 0.23), dq, 0.55).g;
     // a film of burning fuel: deep red to orange, the white of the flames above it

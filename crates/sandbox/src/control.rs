@@ -10,7 +10,7 @@ use winit::event_loop::EventLoopProxy;
 
 #[derive(Debug)]
 pub enum UserEvent {
-    Command(ControlRequest),
+    Command(Box<ControlRequest>),
     Disconnected,
     /// A thread of the sandbox's has something for the window (lineups, a stage, a map, the game's effects).
     Wake,
@@ -120,7 +120,7 @@ impl Control {
                     if !queued.lock().expect("control pending").register(request.id) {
                         break;
                     }
-                    if proxy.send_event(UserEvent::Command(request)).is_err() {
+                    if proxy.send_event(UserEvent::Command(Box::new(request))).is_err() {
                         break;
                     }
                 }

@@ -4,6 +4,7 @@
 //! fixed camera hold for their seconds.
 
 use glam::DVec3;
+use nades_control::scene::ScenePlayer;
 use nades_control::video::ShotMove;
 use nades_scene::camera::{View as CsView, angles_to, forward, vertical_fov};
 use nades_scene::collider::Collider;
@@ -18,6 +19,8 @@ const EASE: f64 = 1.0;
 pub struct Shot {
     moves: Vec<(f64, f64, ShotMove)>,
     sequences: Vec<Option<crate::lineup::Sequence>>,
+    /// Precomputed tactical framing rings for `Overview` moves.
+    overviews: Vec<Option<Ring>>,
     clip_start: f64,
     /// The camera each move began from, once it has.
     began: Vec<Option<CsView>>,
@@ -27,7 +30,7 @@ pub struct Shot {
 impl Shot {
     /// Lays `moves` out for a clip starting at `clip_start` on the scene's clock: a follow lasts until its throw goes off
     /// (and its `after_seconds`), at least a tenth of a second.
-    pub fn new(moves: &[ShotMove], placed: &[Placed], clip_start: f64, collider: Option<&Collider>) -> Self {
+    pub fn new(moves: &[ShotMove], placed: &[Placed], players: &[ScenePlayer], clip_start: f64, collider: Option<&Collider>) -> Self {
         // a shot that opens through a player's eye opens where their track does
         let clip_start = match moves.first() {
             Some(ShotMove::Player { throw, .. }) => placed[*throw].0.tracked(placed[*throw].1).map_or(clip_start, |(from, _)| from.max(clip_start)),
@@ -36,6 +39,7 @@ impl Shot {
         let mut at = 0.0;
         let mut laid = Vec::new();
         let mut sequences = Vec::new();
+        let mut overviews = Vec::new();
         for m in moves {
             let sequence = match m {
                 ShotMove::Lineup { throw, seconds, after_player } => {
@@ -48,6 +52,12 @@ impl Shot {
                     });
                     let entry = entry.filter(|eyes| !eyes.is_empty()).map(|eyes| crate::lineup::Entry { seconds: b.throw.player.as_ref().map_or(0.0, aim_lead), eyes });
                     Some(crate::lineup::Sequence::new(b, *start, collider, *seconds, entry))
+                }
+                _ => None,
+            };
+            let overview = match m {
+                ShotMove::Overview { throws, include_players, degrees, start_degrees, height, radius, .. } => {
+                    Some(plan_overview(throws, *include_players, *degrees, *start_degrees, *height, *radius, placed, players, clip_start + at, collider))
                 }
                 _ => None,
             };
@@ -66,9 +76,10 @@ impl Shot {
             };
             laid.push((at, at + seconds, m.clone()));
             sequences.push(sequence);
+            overviews.push(overview);
             at += seconds;
         }
-        Self { began: vec![None; laid.len()], moves: laid, sequences, clip_start, last: None }
+        Self { began: vec![None; laid.len()], moves: laid, sequences, overviews, clip_start, last: None }
     }
 
     /// Its lineup moves' frames checked against what the map draws, in the clip's seconds.
@@ -148,9 +159,28 @@ impl Shot {
         let clip_start = self.clip_start;
         let (k, _) = self.playing(elapsed);
         let (from, _, m) = self.moves[k].clone();
-        let began = *self.began[k].get_or_insert_with(|| self.last.unwrap_or_else(|| first_camera(&m, placed)));
+        let overview_ring = self.overviews[k];
+        let began = *self.began[k].get_or_insert_with(|| self.last.unwrap_or_else(|| first_camera(&m, overview_ring, placed, collider)));
         let u = elapsed - from;
         let t = clip_start + elapsed;
+        let smooth_orbit = |ring: Ring, seconds: f64, degrees: f64, last: Option<CsView>| -> CsView {
+            let target = ring.at(began, degrees * (u / seconds).clamp(0.0, 1.0), u, collider);
+            // a camera that had to rise over a wall settles there over a few frames rather than jumping
+            // (unless the way there passes a wall: then it goes straight to the clear spot)
+            match last.filter(|_| u > EASE) {
+                Some(last) => {
+                    let eye = last.eye.lerp(target.eye, 0.25);
+                    let clear = collider.is_none_or(|c| if ring.tactical { seen_from_tactical(c, eye, ring.focus, eye.z - ring.focus.z) } else { seen_from(c, eye, ring.focus) });
+                    if clear {
+                        let (pitch, yaw) = angles_to(eye, ring.focus);
+                        CsView { eye, pitch, yaw, fov: target.fov }
+                    } else {
+                        target
+                    }
+                }
+                None => target,
+            }
+        };
         let camera = match m {
             ShotMove::Lineup { .. } => self.sequences[k].as_ref().expect("a lineup move's sequence").camera(u),
             ShotMove::Follow { throw, .. } => {
@@ -159,22 +189,24 @@ impl Shot {
             }
             ShotMove::Orbit { throw, radius, height, seconds, degrees, start_degrees } => {
                 let b = &placed[throw].0;
-                let ring = Ring { focus: b.stage.focus, radius, height, nearest: b.reach() + 60.0, start_degrees };
-                let target = ring.at(began, degrees * (u / seconds).clamp(0.0, 1.0), u, collider);
-                // a camera that had to rise over a wall settles there over a few frames rather than jumping
-                // (unless the way there passes a wall: then it goes straight to the clear spot)
-                match self.last.filter(|_| u > EASE) {
-                    Some(last) => {
-                        let eye = last.eye.lerp(target.eye, 0.25);
-                        if collider.is_none_or(|c| seen_from(c, eye, ring.focus)) {
-                            let (pitch, yaw) = angles_to(eye, ring.focus);
-                            CsView { eye, pitch, yaw, fov: vertical_fov() }
-                        } else {
-                            target
-                        }
-                    }
-                    None => target,
-                }
+                let ring = Ring { focus: b.stage.focus, radius, height, nearest: b.reach() + 60.0, start_degrees, fov: vertical_fov(), tactical: false };
+                smooth_orbit(ring, seconds, degrees, self.last)
+            }
+            ShotMove::OrbitPoint { focus, radius, height, seconds, degrees, start_degrees, fov } => {
+                let ring = Ring {
+                    focus: DVec3::from_array(focus),
+                    radius,
+                    height,
+                    nearest: (radius * 0.35).clamp(48.0, 180.0),
+                    start_degrees,
+                    fov: fov.unwrap_or_else(vertical_fov),
+                    tactical: true,
+                };
+                smooth_orbit(ring, seconds, degrees, self.last)
+            }
+            ShotMove::Overview { seconds, degrees, .. } => {
+                let ring = overview_ring.expect("overview ring planned");
+                smooth_orbit(ring, seconds, degrees, self.last)
             }
             ShotMove::Thrower { throw, .. } => placed[throw].0.stage.thrower,
             ShotMove::Player { throw, .. } => {
@@ -189,6 +221,21 @@ impl Shot {
         self.last = Some(camera);
         camera
     }
+}
+
+/// Auto-frames active throws at `t` (or all throws if none are active) plus alive players in `players` from an
+/// unobstructed elevated tactical vantage.
+pub fn frame_active_camera(placed: &[Placed], players: &[ScenePlayer], t: f64, collider: Option<&Collider>) -> CsView {
+    let active_throws: Vec<usize> = placed
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (b, start))| {
+            let local = b.local(*start, t);
+            (t >= b.releases_at(*start) && local <= b.stage.duration).then_some(k)
+        })
+        .collect();
+    let ring = plan_overview(&active_throws, true, 0.0, None, None, None, placed, players, t, collider);
+    ring.initial(collider)
 }
 
 /// How long before the grenade leaves the hand the player lined the throw up: seconds back to the last sample, in
@@ -207,24 +254,204 @@ pub fn aim_lead(track: &nades_control::scene::PlayerTrack) -> f64 {
 }
 
 /// Where a shot that opens on `m` starts from: an orbit's own start, else its throw's thrower.
-fn first_camera(m: &ShotMove, placed: &[Placed]) -> CsView {
+fn first_camera(m: &ShotMove, overview: Option<Ring>, placed: &[Placed], collider: Option<&Collider>) -> CsView {
     match m {
-        ShotMove::Hold { camera, .. } => CsView { eye: DVec3::new(camera.position[0].into(), camera.position[1].into(), f64::from(camera.position[2]) + f64::from(camera.eye_height_units)), pitch: camera.pitch_degrees.into(), yaw: camera.yaw_degrees.into(), fov: camera.vertical_fov_degrees.into() },
-        other => placed[other.throw().unwrap_or(0)].0.stage.thrower,
+        ShotMove::Hold { camera, .. } => CsView {
+            eye: DVec3::new(camera.position[0].into(), camera.position[1].into(), f64::from(camera.position[2]) + f64::from(camera.eye_height_units)),
+            pitch: camera.pitch_degrees.into(),
+            yaw: camera.yaw_degrees.into(),
+            fov: camera.vertical_fov_degrees.into(),
+        },
+        ShotMove::OrbitPoint { focus, radius, height, start_degrees, fov, .. } => Ring {
+            focus: DVec3::from_array(*focus),
+            radius: *radius,
+            height: *height,
+            nearest: (radius * 0.35).clamp(48.0, 180.0),
+            start_degrees: Some(start_degrees.unwrap_or(45.0)),
+            fov: fov.unwrap_or_else(vertical_fov),
+            tactical: true,
+        }
+        .initial(collider),
+        ShotMove::Overview { .. } => overview.map_or(CsView { eye: DVec3::Z * 300.0, pitch: 45.0, yaw: 0.0, fov: vertical_fov() }, |r| r.initial(collider)),
+        other => placed.get(other.throw().unwrap_or(0)).map_or(CsView { eye: DVec3::Z * 64.0, pitch: 0.0, yaw: 0.0, fov: vertical_fov() }, |(b, _)| b.stage.thrower),
+    }
+}
+
+/// Plans an unobstructed elevated tactical orbit around `throws` (or all `placed` throws when empty) plus alive
+/// `players` at `t` (when `include_players` is true).
+#[allow(clippy::too_many_arguments)]
+fn plan_overview(
+    throws: &[usize],
+    include_players: bool,
+    degrees: f64,
+    start_degrees: Option<f64>,
+    height: Option<f64>,
+    radius: Option<f64>,
+    placed: &[Placed],
+    players: &[ScenePlayer],
+    t: f64,
+    collider: Option<&Collider>,
+) -> Ring {
+    let mut points: Vec<DVec3> = Vec::new();
+    let mut min_reach = 0.0_f64;
+    if !throws.is_empty() {
+        for &k in throws {
+            if let Some((b, _)) = placed.get(k) {
+                points.push(b.stage.focus);
+                min_reach = min_reach.max(b.reach());
+            }
+        }
+    } else {
+        for (b, _) in placed {
+            points.push(b.stage.focus);
+            min_reach = min_reach.max(b.reach());
+        }
+    }
+    if include_players {
+        for p in players {
+            if let Some(s) = p.at(t)
+                && s.alive
+            {
+                points.push(DVec3::from_array(s.feet) + DVec3::Z * (s.eye * 0.5));
+            }
+        }
+    }
+    if points.is_empty() {
+        for p in players {
+            if let Some(s) = p.at(t) {
+                points.push(DVec3::from_array(s.feet) + DVec3::Z * 32.0);
+            }
+        }
+    }
+    let focus = if points.is_empty() { DVec3::ZERO } else { points.iter().copied().sum::<DVec3>() / points.len() as f64 };
+    let max_horiz = points.iter().map(|p| (p.x - focus.x).hypot(p.y - focus.y)).fold(0.0_f64, f64::max);
+    let base_r = radius.unwrap_or_else(|| (max_horiz * 1.45 + min_reach.max(120.0) + 120.0).clamp(380.0, 1400.0));
+    let base_h = height.unwrap_or_else(|| (base_r * 0.52).clamp(200.0, 750.0));
+
+    let (chosen_bearing, chosen_r, chosen_h) = if let Some(c) = collider {
+        let bearings: Vec<f64> = match start_degrees {
+            Some(deg) => vec![deg],
+            None => (0..24).map(|k| f64::from(k) * 15.0).collect(),
+        };
+        let vantages: Vec<(f64, f64, f64)> = match (radius, height) {
+            (Some(_), Some(_)) => vec![(base_r, base_h, 0.3)],
+            (None, Some(_)) => vec![(base_r, base_h, 0.3), ((base_r * 0.8).max(200.0), base_h, 0.0)],
+            _ => vec![
+                (base_r, base_h, 0.3),
+                (base_r, (base_h * 0.65).max(120.0), 0.15),
+                ((base_r * 0.8).max(240.0), (base_h * 0.45).max(96.0), 0.05),
+                (base_r, (base_h + 160.0).min(1200.0), 0.1),
+            ],
+        };
+        let sampled_pts: Vec<DVec3> = if points.len() <= 12 {
+            points.clone()
+        } else {
+            let step = points.len() / 12;
+            points.iter().step_by(step.max(1)).take(12).copied().collect()
+        };
+        let mut best = (f64::NEG_INFINITY, bearings[0], base_r, base_h);
+        for &(r, h, bonus) in &vantages {
+            for &deg in &bearings {
+                let mut score = bonus;
+                for &frac in &[0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let a = (deg + degrees * frac).to_radians();
+                    let eye = focus + DVec3::new(a.cos() * r, a.sin() * r, h);
+                    if seen_from_tactical(c, eye, focus, h) {
+                        score += 2.0;
+                    } else if seen_from_room(c, eye, focus) {
+                        score += 1.0;
+                    }
+                    if (frac == 0.0 || frac == 0.5) && !sampled_pts.is_empty() {
+                        let visible = sampled_pts.iter().filter(|&&pt| c.clear_between(eye, pt)).count();
+                        score += (visible as f64 / sampled_pts.len() as f64) * 1.5;
+                    }
+                }
+                if score > best.0 {
+                    best = (score, deg, r, h);
+                }
+            }
+        }
+        (best.1, best.2, best.3)
+    } else {
+        (start_degrees.unwrap_or(45.0), base_r, base_h)
+    };
+
+    Ring {
+        focus,
+        radius: chosen_r,
+        height: chosen_h,
+        nearest: (min_reach + 60.0).min(chosen_r * 0.5).max(80.0),
+        start_degrees: Some(chosen_bearing),
+        fov: vertical_fov(),
+        tactical: true,
     }
 }
 
 /// An orbit's circle: around `focus`, `radius` out and `height` up, never nearer than `nearest` (what the throw left
 /// reaches that far).
+#[derive(Clone, Copy)]
 struct Ring {
     focus: DVec3,
     radius: f64,
     height: f64,
     nearest: f64,
     start_degrees: Option<f64>,
+    fov: f64,
+    tactical: bool,
 }
 
 impl Ring {
+    /// Initial camera on the ring at `turned = 0`, keeping clear of `collider`.
+    fn initial(&self, collider: Option<&Collider>) -> CsView {
+        let bearing = self.start_degrees.unwrap_or(45.0);
+        let eye = self.resolve_eye(bearing, collider);
+        let (pitch, yaw) = angles_to(eye, self.focus);
+        CsView { eye, pitch, yaw, fov: self.fov }
+    }
+
+    fn resolve_eye(&self, bearing_deg: f64, collider: Option<&Collider>) -> DVec3 {
+        let focus = self.focus;
+        let a = bearing_deg.to_radians();
+        let radius = self.radius.max(self.nearest);
+        let round = DVec3::new(a.cos() * radius, a.sin() * radius, 0.0);
+        let eye = focus + round + DVec3::Z * self.height;
+        let Some(c) = collider else { return eye };
+        if self.tactical {
+            let scales = [1.0, 0.85, 0.7, 0.55].into_iter().map(|f| (radius * f).max(self.nearest)).collect::<Vec<_>>();
+            let deltas = [0.0, 40.0, -40.0, 80.0, -80.0, 120.0, 160.0, 240.0, 320.0];
+            let min_h = if self.height > 24.0 { 24.0 } else { self.height - 80.0 };
+            let find = |strict: bool| {
+                scales.iter().flat_map(|&r| deltas.iter().map(move |&dh| (r, (self.height + dh).max(min_h)))).find_map(|(r, h)| {
+                    let e = focus + round * (r / radius) + DVec3::Z * h;
+                    let ok = if strict { seen_from_tactical(c, e, focus, h) } else { seen_from_room(c, e, focus) };
+                    ok.then_some(e)
+                })
+            };
+            if let Some(clear) = find(true).or_else(|| find(false)) {
+                return clear;
+            }
+            let out = eye - focus;
+            if let Some(d) = c.hit_distance(focus, out.normalize_or_zero(), out.length()) {
+                return focus + out.normalize_or_zero() * (d - 24.0).max(self.nearest.min(out.length()));
+            }
+            return eye;
+        }
+        // the asked-for circle first, rising over walls; then nearer ones, down to what the throw left
+        let scales = [1.0, 0.8, 0.6, 0.45].into_iter().map(|f| (radius * f).max(self.nearest)).collect::<Vec<_>>();
+        let candidates = scales.into_iter().flat_map(|r| (0..=12).map(move |k| (r, f64::from(k) * 40.0)));
+        match candidates.map(|(r, rise)| focus + round * (r / radius) + DVec3::Z * (self.height + rise)).find(|e| seen_from(c, *e, focus)) {
+            Some(clear) => clear,
+            None => {
+                let out = eye - focus;
+                if let Some(d) = c.hit_distance(focus, out.normalize_or_zero(), out.length()) {
+                    focus + out.normalize_or_zero() * (d - 16.0).max(self.nearest.min(out.length()))
+                } else {
+                    eye
+                }
+            }
+        }
+    }
+
     /// The camera `turned` degrees round, the ring having begun from `began`: on `began`'s bearing from the focus (or
     /// `start_degrees`), looking at the focus; easing over its first second from `began`, `u` seconds in. Where a wall
     /// hides the focus the camera rises over it (up to 480 units more), else tries nearer circles, else comes in front of
@@ -235,29 +462,13 @@ impl Ring {
             let d = began.eye - focus;
             if d.x.hypot(d.y) < 1.0 { began.yaw + 180.0 } else { d.y.atan2(d.x).to_degrees() }
         });
-        let a = (bearing + turned).to_radians();
-        let radius = self.radius.max(self.nearest);
-        let round = DVec3::new(a.cos() * radius, a.sin() * radius, 0.0);
-        let mut eye = focus + round + DVec3::Z * self.height;
-        if let Some(c) = collider {
-            // the asked-for circle first, rising over walls; then nearer ones, down to what the throw left
-            let scales = [1.0, 0.8, 0.6, 0.45].into_iter().map(|f| (radius * f).max(self.nearest)).collect::<Vec<_>>();
-            let candidates = scales.into_iter().flat_map(|r| (0..=12).map(move |k| (r, f64::from(k) * 40.0)));
-            match candidates.map(|(r, rise)| focus + round * (r / radius) + DVec3::Z * (self.height + rise)).find(|e| seen_from(c, *e, focus)) {
-                Some(clear) => eye = clear,
-                None => {
-                    let out = eye - focus;
-                    if let Some(d) = c.hit_distance(focus, out.normalize_or_zero(), out.length()) {
-                        eye = focus + out.normalize_or_zero() * (d - 16.0).max(self.nearest.min(out.length()));
-                    }
-                }
-            }
-        }
+        let eye = self.resolve_eye(bearing + turned, collider);
         let w = smoothstep((u / EASE).clamp(0.0, 1.0));
         let looked = began.eye + forward(began.pitch, began.yaw) * began.eye.distance(focus).max(1.0);
         let eye = began.eye.lerp(eye, w);
         let (pitch, yaw) = angles_to(eye, looked.lerp(focus, w));
-        CsView { eye, pitch, yaw, fov: vertical_fov() }
+        let fov = began.fov + (self.fov - began.fov) * w;
+        CsView { eye, pitch, yaw, fov }
     }
 }
 
@@ -267,6 +478,18 @@ impl Ring {
 fn seen_from(c: &Collider, eye: DVec3, focus: DVec3) -> bool {
     const ROOM: f64 = 24.0;
     c.clear_between(eye, focus) && !c.blocked(eye, DVec3::Z, 300.0) && [DVec3::X, DVec3::NEG_X, DVec3::Y, DVec3::NEG_Y, DVec3::NEG_Z].iter().all(|d| !c.blocked(eye, *d, ROOM))
+}
+
+/// 6-axis room clearance + clear LOS to `focus` without the 300 u open-sky check (for high tactical cameras or indoor sites).
+fn seen_from_room(c: &Collider, eye: DVec3, focus: DVec3) -> bool {
+    const ROOM: f64 = 24.0;
+    c.clear_between(eye, focus) && [DVec3::X, DVec3::NEG_X, DVec3::Y, DVec3::NEG_Y, DVec3::Z, DVec3::NEG_Z].iter().all(|d| !c.blocked(eye, *d, ROOM))
+}
+
+/// Tactical visibility check: skips the 300 u upward open-sky check when `height > 200` so high outdoor cameras near
+/// skybox roofs are accepted as long as they have 24 u clearance on all 6 axes and unobstructed LOS to `focus`.
+fn seen_from_tactical(c: &Collider, eye: DVec3, focus: DVec3, height: f64) -> bool {
+    if height > 200.0 { seen_from_room(c, eye, focus) } else { seen_from(c, eye, focus) }
 }
 
 fn smoothstep(x: f64) -> f64 {
@@ -291,7 +514,7 @@ mod tests {
         // the throw starts two seconds in, so the track starts with the scene
         let throw = SceneThrow { start: 2.0, player: Some(track), ..SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -20.0, 90.0) };
         let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 2.0)];
-        let mut shot = Shot::new(&[ShotMove::Player { throw: 0, until_aim: false }], &placed, 0.0, None);
+        let mut shot = Shot::new(&[ShotMove::Player { throw: 0, until_aim: false }], &placed, &[], 0.0, None);
         assert!((shot.seconds() - 6.0).abs() < 1e-9, "{}", shot.seconds());
         assert_eq!(shot.player(1.0), Some(0));
         let walking = shot.camera(1.0, &placed, None);
@@ -314,7 +537,7 @@ mod tests {
         let throw = SceneThrow { start: 12.0, player: Some(track), ..SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -20.0, 90.0) };
         let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 12.0)];
         let moves = [ShotMove::Player { throw: 0, until_aim: true }, ShotMove::Lineup { throw: 0, seconds: None, after_player: true }];
-        let mut shot = Shot::new(&moves, &placed, 0.0, None);
+        let mut shot = Shot::new(&moves, &placed, &[], 0.0, None);
         assert!((shot.scene_time(0.0) - 10.0).abs() < 1e-9, "{}", shot.scene_time(0.0));
         assert_eq!((shot.player(1.9), shot.player(2.1)), (Some(0), None));
         let before = shot.camera(2.0 - 1e-6, &placed, None);
@@ -345,7 +568,7 @@ mod tests {
         let throw = SceneThrow { start: 5.0, player: Some(track), ..SceneThrow::new(Grenade::Molotov, [0.0, 0.0, 0.0], -30.0, 0.0) };
         let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 5.0)];
         let moves = [ShotMove::Player { throw: 0, until_aim: true }, ShotMove::Lineup { throw: 0, seconds: None, after_player: true }];
-        let mut shot = Shot::new(&moves, &placed, 0.0, None);
+        let mut shot = Shot::new(&moves, &placed, &[], 0.0, None);
         // the track, and so the shot, opens a second before the release; the cut is at the aim
         let cut = 1.0 - 0.25;
         // the close-up: from the ground, the clock held, nothing of the player on the frame
@@ -365,7 +588,7 @@ mod tests {
     fn only_lineup_moves_hold_their_own_flash_marker() {
         let placed = placed();
         let moves = [ShotMove::Lineup { throw: 0, seconds: None, after_player: false }, ShotMove::Thrower { throw: 0, seconds: 2.0 }];
-        let shot = Shot::new(&moves, &placed, 0.0, None);
+        let shot = Shot::new(&moves, &placed, &[], 0.0, None);
         assert_eq!(shot.lineup_throw(0.0), Some(0));
         assert_eq!(shot.lineup_throw(shot.seconds() - 1.0), None);
     }
@@ -375,7 +598,7 @@ mod tests {
         let placed = placed();
         let det = placed[0].0.detonates_at(0.5);
         let moves = [ShotMove::Follow { throw: 0, after_seconds: 0.5 }, ShotMove::Orbit { throw: 0, radius: 300.0, height: 100.0, seconds: 4.0, degrees: 360.0, start_degrees: Some(0.0) }];
-        let mut shot = Shot::new(&moves, &placed, 0.0, None);
+        let mut shot = Shot::new(&moves, &placed, &[], 0.0, None);
         assert!((shot.seconds() - (det + 0.5 + 4.0)).abs() < 1e-9);
         let focus = placed[0].0.stage.focus;
         let mut eyes = Vec::new();
@@ -414,7 +637,7 @@ mod tests {
         let placed = vec![(Arc::new(sim::simulate(&throw, None, DVec3::Z)), 0.5)];
         let moves = [ShotMove::Lineup { throw: 0, seconds: None, after_player: false }, ShotMove::Orbit { throw: 0, radius: 300.0, height: 100.0, seconds: 2.0, degrees: 90.0, start_degrees: None }];
         let fps = 60.0;
-        let plan = |collider: Option<&Collider>| Shot::new(&moves, &placed, 0.0, collider);
+        let plan = |collider: Option<&Collider>| Shot::new(&moves, &placed, &[], 0.0, collider);
         let (free, sighted) = (plan(None), plan(Some(&sight)));
         assert!(free.sight_free_until() > 1.0 && free.sight_free_until() == sighted.sight_free_until());
         assert_eq!(free.seconds(), sighted.seconds());
@@ -441,5 +664,37 @@ mod tests {
         }
         // the sight matters after the release: planned without it the chase or the turn would go elsewhere
         assert_ne!(cameras(frames), reference);
+    }
+
+    #[test]
+    fn orbit_point_and_overview_work_on_throwless_player_scenes_and_respect_fov() {
+        use nades_control::scene::{Side, WorldPlayerSample};
+        let players = vec![
+            ScenePlayer {
+                name: "donk".into(),
+                side: Side::T,
+                samples: vec![WorldPlayerSample { t: 0.0, feet: [200.0, 0.0, 0.0], eye: 64.0, pitch: 0.0, yaw: 0.0, alive: true, health: 100, flashed: 0.0, weapon: None }],
+            },
+            ScenePlayer {
+                name: "huNter-".into(),
+                side: Side::Ct,
+                samples: vec![WorldPlayerSample { t: 0.0, feet: [-200.0, 100.0, 0.0], eye: 64.0, pitch: 0.0, yaw: 180.0, alive: true, health: 100, flashed: 0.0, weapon: None }],
+            },
+        ];
+        let moves = [
+            ShotMove::OrbitPoint { focus: [100.0, -50.0, 40.0], radius: 500.0, height: 260.0, seconds: 4.0, degrees: 90.0, start_degrees: Some(0.0), fov: Some(82.0) },
+            ShotMove::Overview { throws: Vec::new(), include_players: true, seconds: 4.0, degrees: 60.0, start_degrees: None, height: None, radius: None },
+        ];
+        let mut shot = Shot::new(&moves, &[], &players, 0.0, None);
+        assert!((shot.seconds() - 8.0).abs() < 1e-9);
+        let c0 = shot.camera(0.0, &[], None);
+        assert!((c0.fov - 82.0).abs() < 1e-6);
+        assert!((c0.eye - DVec3::new(600.0, -50.0, 300.0)).length() < 1e-3, "{c0:?}");
+        let c_mid = shot.camera(6.0, &[], None);
+        // Looking roughly toward the players' centroid (0, 50, 32)
+        let focus = DVec3::new(0.0, 50.0, 32.0);
+        assert!(forward(c_mid.pitch, c_mid.yaw).dot((focus - c_mid.eye).normalize()) > 0.99);
+        let auto = frame_active_camera(&[], &players, 0.0, None);
+        assert!(forward(auto.pitch, auto.yaw).dot((focus - auto.eye).normalize()) > 0.99);
     }
 }

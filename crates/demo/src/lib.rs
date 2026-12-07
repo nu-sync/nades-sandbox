@@ -1,17 +1,24 @@
-//! A CS2 demo's grenade throws, and one of them as a scene file with its player's track (S66): where the player stood
-//! and looked from some seconds before the throw until some seconds after the grenade went off, what they held down,
-//! and where the grenade flew, tick by tick. nades-sandbox plays the scene; it reads no demo itself.
+//! A CS2 demo's grenade throws and full mid-round game states as Scene v3 files (S66):
+//! - `Demo::scene` writes one throw with its player's high-frequency POV track (eye, hands, held items, inputs, flight).
+//! - `Demo::rounds_summary` summarizes every round (duration, winner, score, teams, utility, kills, bomb plant).
+//! - `Demo::round_scene` writes a round or time window as a Scene v3 file with all overlapping throws, all 10 players'
+//!   world tracks (16 Hz + state transitions), bomb timeline, and round metadata.
+//!
+//! nades-sandbox plays the scene; it reads no demo itself (S31).
 //!
 //! A demo records every tick's entities, not the keys: forward, back, left and right are read from which way the
 //! player moves against their view, jump from the pawn's last jump, crouch and walk from its movement state, and the
 //! mouse buttons from the grenade in the hand (its pin pulled, and its throw strength: 1 left, 0 right, between both).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use awpy::Parser;
-use nades_control::scene::{Click, Grenade, Input, Movement, PlayerSample, PlayerTrack, Scene, SceneThrow, Side, ViewModel};
+use awpy::{EventDatasetSelection, Parser};
+use nades_control::scene::{
+    BombSample, BombState, Click, Grenade, Input, MAX_BOMB_SAMPLES, MAX_EFFECT_DURATION, MAX_PLAYERS, MAX_SAMPLES, MAX_START, MAX_THROWS, Movement, PlayerSample, PlayerTrack, RoundMeta, Scene,
+    ScenePlayer, SceneThrow, Side, ViewModel, WorldPlayerSample,
+};
 
 /// One grenade thrown in a demo.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,21 +32,118 @@ pub struct Thrown {
     /// The round it was thrown in, and seconds into it (from the end of the freeze time).
     pub round: Option<i32>,
     pub round_seconds: Option<f64>,
+    /// Index into `Demo::rounds`, disambiguating knife rounds that share round number 1.
+    round_index: Option<usize>,
     /// The tick the grenade left the hand (its projectile's first), and the tick and place it went off: a smoke's
     /// cloud, a fire's start, a flash's or HE's last tick, where a decoy came to rest.
     pub tick: i32,
     pub detonation_tick: i32,
     pub detonation: [f64; 3],
+    /// Recorded effect lifetime after detonation in seconds (fire burn duration or smoke cloud duration), when observed.
+    pub effect_duration: Option<f64>,
+    /// Whether a molotov/incendiary ignited a ground fire (`Some(false)` when it expired mid-air or hit a smoke).
+    pub ignites: Option<bool>,
     /// Where the grenade was at each tick from leaving the hand until it went off.
     flight: Vec<(i32, [f64; 3])>,
 }
 
-/// A demo opened for its throws.
+impl Thrown {
+    /// Last tick at which this throw's projectile or effect is still relevant on the map.
+    fn effect_end_tick(&self, tick_seconds: f64) -> i32 {
+        let extra = if self.ignites == Some(false) {
+            0.0
+        } else if let Some(dur) = self.effect_duration {
+            dur
+        } else {
+            match self.grenade {
+                Grenade::Smoke => SMOKE_LASTS,
+                Grenade::Molotov | Grenade::Incendiary => FIRE_LASTS,
+                Grenade::He => HE_OVERLAP_SECONDS,
+                Grenade::Flash => FLASH_OVERLAP_SECONDS,
+                Grenade::Decoy => 1.0,
+            }
+        };
+        self.detonation_tick + (extra / tick_seconds).ceil() as i32
+    }
+}
+
+/// Networked `m_bIsIncGrenade` flag indexed by `(entity_id, entity_serial)`.
+type IncendiaryFlags = HashMap<(i32, u32), bool>;
+
+/// One tick's resolved bomb observation before downsampling into [`BombSample`].
+struct BombObservation {
+    pos: [f64; 3],
+    state: BombState,
+    carrier: Option<String>,
+    site: Option<String>,
+}
+
+/// Team score, clan name, and round-time snapshot captured at the start of a round.
+#[derive(Debug, Clone, Default)]
+struct RoundSnapshot {
+    t_score: Option<u32>,
+    ct_score: Option<u32>,
+    t_team: Option<String>,
+    ct_team: Option<String>,
+    round_time: Option<f64>,
+}
+
+/// Summary of one round in a demo (for `nades-demo rounds`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundSummary {
+    pub round: i32,
+    pub knife: bool,
+    pub start_tick: Option<i32>,
+    pub freeze_end_tick: Option<i32>,
+    pub end_tick: i32,
+    /// Duration in seconds from freeze-end (falling back to start) to round end.
+    pub duration: f64,
+    pub winner: Option<Side>,
+    pub reason: String,
+    pub t_score: Option<u32>,
+    pub ct_score: Option<u32>,
+    pub t_team: Option<String>,
+    pub ct_team: Option<String>,
+    pub smokes: usize,
+    pub fires: usize,
+    pub flashes: usize,
+    pub hes: usize,
+    pub kills: usize,
+    pub bomb_plant_seconds: Option<f64>,
+    pub bomb_site: Option<String>,
+}
+
+/// Time window selection for [`Demo::round_scene`], in round seconds since freeze-end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RoundWindow {
+    /// Full round from freeze-end (`0.0`) to round end.
+    Full,
+    /// Explicit `[from, to]` window in round seconds.
+    Range { from: f64, to: f64 },
+    /// Window centered around `at` (`[at - before, at + after]`) in round seconds.
+    Around { at: f64, before: f64, after: f64 },
+}
+
+/// Timing and metadata report returned alongside a round [`Scene`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundSceneReport {
+    pub round: i32,
+    pub window_start_scene_t: f64,
+    pub window_end_scene_t: f64,
+    pub peak_scene_t: Option<f64>,
+    pub from_round_seconds: f64,
+    pub to_round_seconds: f64,
+    pub at_round_seconds: Option<f64>,
+}
+
+/// A demo opened for its throws and rounds.
 pub struct Demo {
     parser: Parser,
     pub map: String,
     /// Seconds a tick.
     pub tick_seconds: f64,
+    pub rounds: Vec<awpy::Round>,
+    round_snapshots: Vec<RoundSnapshot>,
     pub throws: Vec<Thrown>,
 }
 
@@ -51,18 +155,125 @@ fn side(name: Option<&str>) -> Option<Side> {
     }
 }
 
+fn team_side(team_num: i64) -> Option<Side> {
+    match team_num {
+        2 => Some(Side::T),
+        3 => Some(Side::Ct),
+        _ => None,
+    }
+}
+
+fn round_dp(v: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    (v * scale).round() / scale
+}
+
+fn round_f32(v: f32, places: i32) -> f32 {
+    let scale = 10f32.powi(places);
+    (v * scale).round() / scale
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn round_ref_tick(r: &awpy::Round) -> i32 {
+    r.freeze_end_tick.or(r.start_tick).unwrap_or(r.end_tick)
+}
+
+fn round_contains_tick(r: &awpy::Round, tick: i32) -> bool {
+    let start = r.start_tick.or(r.freeze_end_tick).unwrap_or(i32::MIN);
+    match r.official_end_tick {
+        Some(off_end) => tick >= start && tick < off_end,
+        None => tick >= start && tick <= r.end_tick,
+    }
+}
+
+fn sq_dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Resolve an entity's world coordinates from its `m_vecOrigin` cell/offset keys, returning `None` when the offset is
+/// absent (instead of silently falling back to `cell_to_world(0, 0) = -16384`).
+fn entity_world_pos(e: &awpy::Entity, cell: [Option<u64>; 3], offset: [Option<u64>; 3]) -> Option<[f64; 3]> {
+    if !offset[0].is_some_and(|k| e.fields.contains_key(&k)) {
+        return None;
+    }
+    let p = e.world_position(cell, offset).map(f64::from);
+    p.iter().all(|v| v.is_finite() && v.abs() <= 65_536.0).then_some(p)
+}
+
+fn origin_keys(ser: Option<&awpy::Serializer>) -> ([Option<u64>; 3], [Option<u64>; 3]) {
+    let of = |axis: &str| ser.and_then(|s| s.resolve_field_key(&format!("CBodyComponent.m_skeletonInstance.m_vecOrigin.{axis}")));
+    (["m_cellX", "m_cellY", "m_cellZ"].map(of), ["m_vecX", "m_vecY", "m_vecZ"].map(of))
+}
+
+/// Stable player identity key across ticks (SteamID for humans, controller name for bots).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PlayerKey {
+    Steam(u64),
+    Bot(String),
+}
+
+impl PlayerKey {
+    fn from_parts(steamid: Option<u64>, name: Option<&str>) -> Option<Self> {
+        match steamid {
+            Some(id) if id != 0 => Some(Self::Steam(id)),
+            _ => name.filter(|n| !n.is_empty()).map(|n| Self::Bot(n.to_string())),
+        }
+    }
+}
+
+/// Aligns a projectile's recorded flight samples to end cleanly at `(detonation_tick, detonation)`.
+fn align_flight_endpoint(flight: &mut Vec<(i32, [f64; 3])>, detonation_tick: i32, detonation: [f64; 3]) {
+    if let Some(&(last_tick, _)) = flight.last() {
+        if last_tick < detonation_tick {
+            flight.push((detonation_tick, detonation));
+        } else if last_tick == detonation_tick
+            && let Some((_, pos)) = flight.last_mut()
+        {
+            *pos = detonation;
+        }
+    } else {
+        flight.push((detonation_tick, detonation));
+    }
+}
+
+/// Classify a `CMolotovProjectile` using its networked `m_bIsIncGrenade` flag when observed, falling back to side.
+fn classify_fire_grenade(is_inc_field: Option<bool>, thrower_side: Option<Side>) -> Grenade {
+    match is_inc_field {
+        Some(true) => Grenade::Incendiary,
+        Some(false) => Grenade::Molotov,
+        None => match thrower_side {
+            Some(Side::Ct) => Grenade::Incendiary,
+            _ => Grenade::Molotov,
+        },
+    }
+}
+
 impl Demo {
     pub fn open(path: &Path) -> Result<Self> {
         let parser = Parser::from_file(path).with_context(|| format!("opening {}", path.display()))?;
         let map = parser.file_header()?.map_name.filter(|m| !m.is_empty()).context("the demo names no map")?;
         let tick_seconds = f64::from(parser.parse_init()?.tick_interval());
         let rounds = parser.rounds()?;
-        let (smokes, fires) = (parser.smokes()?, parser.fires()?);
-        // the projectiles' samples, in tick order: each throw's own, by its entity and first tick
-        let samples = parser.grenades()?;
+        // Single entity pass for all grenade trajectories, fires, and smokes.
+        let proj = parser.projectiles()?;
+
+        // Lightweight pass over just CMolotovProjectile + CCSTeam + CCSGameRulesProxy to read `m_bIsIncGrenade`
+        // (distinguishing CT incendiaries from T molotovs accurately, even on picked-up grenades) and per-round
+        // live team scores / clan names / round clock duration.
+        let (is_incendiary, round_snapshots) = Self::scan_molotov_and_round_meta(&parser, &rounds)?;
+
+        // Group grenade projectile samples by (entity_id, entity_serial, start_tick) in tick order.
         let mut flights: Vec<Vec<&awpy::Grenade>> = Vec::new();
-        let mut index = std::collections::HashMap::new();
-        for s in &samples {
+        let mut index: HashMap<(i32, u32, i32), usize> = HashMap::new();
+        for s in &proj.grenades {
             let key = (s.entity_id, s.entity_serial, s.start_tick);
             let k = *index.entry(key).or_insert_with(|| {
                 flights.push(Vec::new());
@@ -70,44 +281,709 @@ impl Demo {
             });
             flights[k].push(s);
         }
+        flights.sort_by_key(|f| f[0].start_tick);
+
+        let mut used_fires = vec![false; proj.fires.len()];
+        let mut used_smokes = vec![false; proj.smokes.len()];
         let mut throws: Vec<Thrown> = Vec::new();
+
         for flight in &flights {
             let first = flight[0];
-            let Some(grenade) = Grenade::parse(&first.grenade_type) else { continue };
+            let thrower_side = side(first.thrower_side.as_deref());
+            let Some(raw_grenade) = Grenade::parse(&first.grenade_type) else { continue };
+            let grenade = match raw_grenade {
+                Grenade::Molotov | Grenade::Incendiary => classify_fire_grenade(is_incendiary.get(&(first.entity_id, first.entity_serial)).copied(), thrower_side),
+                other => other,
+            };
             let place = |s: &awpy::Grenade| [f64::from(s.x), f64::from(s.y), f64::from(s.z)];
             let key = (first.entity_id, first.entity_serial, first.start_tick);
             let last = *flight.last().expect("a flight has a sample");
-            let (detonation_tick, detonation) = match grenade {
-                Grenade::Smoke => smokes.iter().find(|s| (s.entity_id, s.entity_serial) == (key.0, key.1) && s.start_tick >= key.2).map_or((last.tick, place(last)), |s| (s.start_tick, [f64::from(s.x), f64::from(s.y), f64::from(s.z)])),
-                Grenade::Molotov | Grenade::Incendiary => fires
-                    .iter()
-                    .filter(|f| f.thrower_steamid == first.thrower_steamid && (key.2..=last.tick + 16).contains(&f.start_tick))
-                    .min_by_key(|f| (f.start_tick - last.tick).abs())
-                    .map_or((last.tick, place(last)), |f| (f.start_tick, [f64::from(f.x), f64::from(f.y), f64::from(f.z)])),
+            let flight_end = last.end_tick.max(last.tick);
+
+            let (detonation_tick, detonation, effect_duration, ignites) = match grenade {
+                Grenade::Smoke => {
+                    let matched = proj
+                        .smokes
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, s)| !used_smokes[*i] && (s.entity_id, s.entity_serial) == (key.0, key.1) && s.start_tick >= key.2)
+                        .min_by_key(|(_, s)| s.start_tick);
+                    if let Some((si, s)) = matched {
+                        used_smokes[si] = true;
+                        let dur = (f64::from((s.end_tick - s.start_tick).max(0)) * tick_seconds).clamp(0.0, MAX_EFFECT_DURATION);
+                        let effect_duration = (s.end_tick > s.start_tick).then(|| round_dp(dur, 3));
+                        (s.start_tick, [f64::from(s.x), f64::from(s.y), f64::from(s.z)], effect_duration, None)
+                    } else {
+                        // Smoke never deployed (e.g. round ended mid-flight): suppress phantom cloud.
+                        (flight_end, place(last), Some(0.0), None)
+                    }
+                }
+                Grenade::Molotov | Grenade::Incendiary => {
+                    let last_pos = place(last);
+                    let matched = proj
+                        .fires
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, f)| {
+                            !used_fires[*i]
+                                && ((first.thrower_steamid.is_some() && f.thrower_steamid == first.thrower_steamid)
+                                    || (first.thrower_steamid.is_none() && f.thrower_name == first.thrower_name))
+                                && (key.2..=flight_end + 24).contains(&f.start_tick)
+                        })
+                        .min_by(|(_, a), (_, b)| {
+                            (a.start_tick - flight_end)
+                                .abs()
+                                .cmp(&(b.start_tick - flight_end).abs())
+                                .then_with(|| sq_dist(last_pos, [f64::from(a.x), f64::from(a.y), f64::from(a.z)]).total_cmp(&sq_dist(last_pos, [f64::from(b.x), f64::from(b.y), f64::from(b.z)])))
+                        });
+                    if let Some((fi, f)) = matched {
+                        used_fires[fi] = true;
+                        let dur = (f64::from((f.end_tick - f.start_tick).max(0)) * tick_seconds).clamp(0.0, MAX_EFFECT_DURATION);
+                        (f.start_tick, [f64::from(f.x), f64::from(f.y), f64::from(f.z)], Some(round_dp(dur, 3)), None)
+                    } else {
+                        // Popped mid-air or hit an active smoke: flight renders, no ground fire spawns.
+                        (flight_end, last_pos, None, Some(false))
+                    }
+                }
                 // where it stopped moving
-                Grenade::Decoy => flight.iter().rev().take_while(|s| place(s) == place(last)).last().copied().map_or((last.tick, place(last)), |s| (s.tick, place(s))),
-                Grenade::Flash | Grenade::He => (last.tick, place(last)),
+                Grenade::Decoy => {
+                    let (dt, dp) = flight.iter().rev().take_while(|s| place(s) == place(last)).last().copied().map_or((last.tick, place(last)), |s| (s.tick, place(s)));
+                    (dt, dp, None, None)
+                }
+                Grenade::Flash | Grenade::He => (last.tick, place(last), None, None),
             };
-            let round = rounds.iter().find(|r| r.start_tick.is_some_and(|s| s <= key.2) && key.2 <= r.official_end_tick.unwrap_or(r.end_tick));
+
+            let mut recorded: Vec<(i32, [f64; 3])> = Vec::with_capacity(flight.len() + 1);
+            for s in flight.iter().filter(|s| s.tick <= detonation_tick) {
+                if recorded.last().is_none_or(|&(prev_t, _)| s.tick > prev_t) {
+                    recorded.push((s.tick, place(s)));
+                }
+            }
+            if matches!(grenade, Grenade::Smoke | Grenade::Molotov | Grenade::Incendiary) {
+                align_flight_endpoint(&mut recorded, detonation_tick, detonation);
+            }
+
+            let round_entry = rounds.iter().enumerate().find(|(_, r)| round_contains_tick(r, key.2));
             throws.push(Thrown {
                 k: 0,
                 grenade,
                 player: first.thrower_name.clone(),
                 steamid: first.thrower_steamid,
-                side: side(first.thrower_side.as_deref()),
-                round: round.map(|r| r.round_num),
-                round_seconds: round.and_then(|r| r.freeze_end_tick).map(|f| f64::from(key.2 - f) * tick_seconds),
+                side: thrower_side,
+                round: round_entry.map(|(_, r)| r.round_num),
+                round_seconds: round_entry.and_then(|(_, r)| r.freeze_end_tick.or(r.start_tick)).map(|f| f64::from(key.2 - f) * tick_seconds),
+                round_index: round_entry.map(|(idx, _)| idx),
                 tick: key.2,
                 detonation_tick,
                 detonation,
-                flight: flight.iter().filter(|s| s.tick <= detonation_tick).map(|s| (s.tick, place(s))).collect(),
+                effect_duration,
+                ignites,
+                flight: recorded,
             });
         }
         throws.sort_by_key(|t| t.tick);
         for (k, t) in throws.iter_mut().enumerate() {
             t.k = k;
         }
-        Ok(Self { parser, map, tick_seconds, throws })
+        Ok(Self { parser, map, tick_seconds, rounds, round_snapshots, throws })
+    }
+
+    /// Tiny 3-class pass (`CMolotovProjectile`, `CCSTeam`, `CCSGameRulesProxy`) collecting `m_bIsIncGrenade` per
+    /// molotov/incendiary projectile and live score / team clan / round-time snapshots at each round's freeze-end.
+    fn scan_molotov_and_round_meta(parser: &Parser, rounds: &[awpy::Round]) -> Result<(IncendiaryFlags, Vec<RoundSnapshot>)> {
+        let mut is_incendiary: HashMap<(i32, u32), bool> = HashMap::new();
+        let mut snapshots = vec![RoundSnapshot::default(); rounds.len()];
+        let mut targets: Vec<(i32, usize)> = rounds.iter().enumerate().map(|(i, r)| (round_ref_tick(r), i)).collect();
+        targets.sort_by_key(|&(t, _)| t);
+        let mut next_target = 0usize;
+
+        let classes: HashSet<&str> = ["CMolotovProjectile", "CCSTeam", "CCSGameRulesProxy"].into_iter().collect();
+        let mut keys_resolved = false;
+        let mut inc_key: Option<u64> = None;
+        let mut team_num_key: Option<u64> = None;
+        let mut team_score_key: Option<u64> = None;
+        let mut team_clan_key: Option<u64> = None;
+        let mut round_time_key: Option<u64> = None;
+
+        parser.run_to_end_filtered(&classes, |ctx| {
+            if !keys_resolved {
+                inc_key = ctx.serializers().get("CMolotovProjectile").and_then(|s| s.resolve_field_key("m_bIsIncGrenade"));
+                if let Some(ts) = ctx.serializers().get("CCSTeam") {
+                    team_num_key = ts.resolve_field_key("m_iTeamNum");
+                    team_score_key = ts.resolve_field_key("m_iScore");
+                    team_clan_key = ts.resolve_field_key("m_szClanTeamname");
+                }
+                round_time_key = ctx.serializers().get("CCSGameRulesProxy").and_then(|s| s.resolve_field_key("m_pGameRules.m_iRoundTime"));
+                keys_resolved = true;
+            }
+            let tick = ctx.tick();
+            if inc_key.is_some() {
+                for (_, e) in ctx.entities().iter() {
+                    if e.active && e.class_name.as_ref() == "CMolotovProjectile" {
+                        let entry = is_incendiary.entry((e.index, e.serial)).or_insert(false);
+                        if e.get_bool(inc_key) {
+                            *entry = true;
+                        }
+                    }
+                }
+            }
+            while next_target < targets.len() && tick >= targets[next_target].0 {
+                let r_idx = targets[next_target].1;
+                let snap = &mut snapshots[r_idx];
+                for (_, e) in ctx.entities().iter() {
+                    if !e.active {
+                        continue;
+                    }
+                    match e.class_name.as_ref() {
+                        "CCSTeam" => {
+                            let team = e.get_i64(team_num_key);
+                            let score = u32::try_from(e.get_i64(team_score_key)).ok();
+                            let clan = e.get_string(team_clan_key).filter(|c| !c.is_empty()).map(|c| truncate_chars(&c, 64));
+                            match team {
+                                2 => {
+                                    snap.t_score = score;
+                                    if clan.is_some() {
+                                        snap.t_team = clan;
+                                    }
+                                }
+                                3 => {
+                                    snap.ct_score = score;
+                                    if clan.is_some() {
+                                        snap.ct_team = clan;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        "CCSGameRulesProxy" => {
+                            let rt = e.get_i64(round_time_key);
+                            if (1..=600).contains(&rt) {
+                                snap.round_time = Some(rt as f64);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                next_target += 1;
+            }
+        })?;
+        Ok((is_incendiary, snapshots))
+    }
+
+    /// Decode only the keyframe segment covering `[from_tick, to_tick]` (falling back to a full pass if ticks regress).
+    fn run_window_filtered(&self, from_tick: i32, to_tick: i32, classes: &HashSet<&str>, mut on_tick: impl FnMut(&awpy::Context)) -> Result<()> {
+        let fps = self.parser.full_packet_offsets()?;
+        let monotonic = fps.windows(2).all(|w| w[1].1 >= w[0].1);
+        if monotonic {
+            let start = fps.iter().rfind(|&&(_, t)| t <= from_tick).map(|&(off, _)| off);
+            self.parser.decode_segment(start, to_tick.saturating_add(1), classes, |ctx| {
+                let tick = ctx.tick();
+                if tick >= from_tick && tick <= to_tick {
+                    on_tick(ctx);
+                }
+            })?;
+        } else {
+            self.parser.run_to_end_filtered(classes, |ctx| {
+                let tick = ctx.tick();
+                if tick >= from_tick && tick <= to_tick {
+                    on_tick(ctx);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Summarize every round in the demo: duration, winner/reason, scores, team names, utility counts, kills, and bomb plant.
+    pub fn rounds_summary(&self) -> Result<Vec<RoundSummary>> {
+        let events = self.parser.event_datasets_selected(EventDatasetSelection { kills: true, bomb: true, ..Default::default() })?;
+        let mut summaries = Vec::with_capacity(self.rounds.len());
+        for (idx, r) in self.rounds.iter().enumerate() {
+            let ref_tick = round_ref_tick(r);
+            let duration = round_dp((f64::from((r.end_tick - ref_tick).max(0)) * self.tick_seconds).max(0.0), 2);
+            let (mut smokes, mut fires, mut flashes, mut hes) = (0, 0, 0, 0);
+            for t in self.throws.iter().filter(|t| t.round_index == Some(idx)) {
+                match t.grenade {
+                    Grenade::Smoke => smokes += 1,
+                    Grenade::Molotov | Grenade::Incendiary => fires += 1,
+                    Grenade::Flash => flashes += 1,
+                    Grenade::He => hes += 1,
+                    Grenade::Decoy => {}
+                }
+            }
+            let kills = events.kills.iter().filter(|k| round_contains_tick(r, k.tick)).count();
+            let plant = events.bomb.iter().find(|b| b.event == "finish_plant" && round_contains_tick(r, b.tick));
+            let bomb_plant_seconds = plant.map(|b| round_dp(f64::from(b.tick - ref_tick) * self.tick_seconds, 2));
+            let bomb_site = plant.and_then(|b| b.bombsite.clone());
+            let snap = self.round_snapshots.get(idx);
+            summaries.push(RoundSummary {
+                round: r.round_num,
+                knife: r.is_knife_round,
+                start_tick: r.start_tick,
+                freeze_end_tick: r.freeze_end_tick,
+                end_tick: r.end_tick,
+                duration,
+                winner: side(Some(r.winner_side.as_str())),
+                reason: r.reason_name.clone(),
+                t_score: snap.and_then(|s| s.t_score),
+                ct_score: snap.and_then(|s| s.ct_score),
+                t_team: snap.and_then(|s| s.t_team.clone()),
+                ct_team: snap.and_then(|s| s.ct_team.clone()),
+                smokes,
+                fires,
+                flashes,
+                hes,
+                kills,
+                bomb_plant_seconds,
+                bomb_site,
+            });
+        }
+        Ok(summaries)
+    }
+
+    /// Export round `round_num` (or a window inside it) as a Scene v3 file with all overlapping throws, all 10 players'
+    /// world tracks (16 Hz + state changes), bomb timeline, and round metadata.
+    pub fn round_scene(&self, round_num: i32, window: RoundWindow) -> Result<(Scene, RoundSceneReport)> {
+        // Prefer non-knife rounds so a knife round numbered 1 never shadows live Round 1.
+        let (round_idx, round) = self
+            .rounds
+            .iter()
+            .enumerate()
+            .find(|(_, r)| !r.is_knife_round && r.round_num == round_num)
+            .or_else(|| self.rounds.iter().enumerate().find(|(_, r)| r.round_num == round_num))
+            .with_context(|| format!("the demo has no round {round_num} (available: 1–{})", self.rounds.iter().filter(|r| !r.is_knife_round).count()))?;
+
+        let ticks = |seconds: f64| (seconds / self.tick_seconds).round() as i32;
+        let ref_tick = round_ref_tick(round);
+        let round_floor_tick = round.start_tick.unwrap_or(ref_tick);
+        let round_ceil_tick = round.official_end_tick.map_or(round.end_tick, |o| o.saturating_sub(1).max(round.end_tick));
+
+        let (req_from_sec, req_to_sec, req_at_sec) = match window {
+            RoundWindow::Full => {
+                let default_end = (round.end_tick + ticks(2.0)).min(round_ceil_tick);
+                let dur = (f64::from((default_end - ref_tick).max(1)) * self.tick_seconds).min(MAX_START);
+                (0.0, dur, None)
+            }
+            RoundWindow::Range { from, to } => {
+                if !from.is_finite() || !to.is_finite() || to <= from {
+                    bail!("--from ({from}) must be less than --to ({to})");
+                }
+                (from, to, None)
+            }
+            RoundWindow::Around { at, before, after } => {
+                if !at.is_finite() || !before.is_finite() || !after.is_finite() {
+                    bail!("--at/--before/--after must be finite seconds");
+                }
+                ((at - before).max(0.0), at + after, Some(at))
+            }
+        };
+
+        let mut window_start_tick = (ref_tick + ticks(req_from_sec)).max(round_floor_tick);
+        let mut window_end_tick = (ref_tick + ticks(req_to_sec)).min(round_ceil_tick);
+        if window_end_tick < window_start_tick {
+            window_start_tick = window_start_tick.min(round_ceil_tick);
+            window_end_tick = round_ceil_tick;
+        }
+        let max_span_ticks = (MAX_START / self.tick_seconds).floor() as i32;
+        if window_end_tick - window_start_tick > max_span_ticks {
+            window_end_tick = window_start_tick + max_span_ticks;
+        }
+
+        // All throws of this round that are in flight or whose effect overlaps [window_start_tick, window_end_tick].
+        let mut included: Vec<&Thrown> = self
+            .throws
+            .iter()
+            .filter(|t| t.round_index == Some(round_idx) && !t.flight.is_empty() && t.tick <= window_end_tick && t.effect_end_tick(self.tick_seconds) >= window_start_tick)
+            .take(MAX_THROWS)
+            .collect();
+
+        // Set origin_tick so every included throw has start >= 0.0, while keeping clock_offset >= -30 s and span <= MAX_START.
+        let min_clock_origin = ref_tick - ticks(30.0);
+        let earliest_throw = included.iter().map(|t| t.tick).min();
+        let mut origin_tick = earliest_throw.map_or(window_start_tick, |t| t.min(window_start_tick)).max(min_clock_origin);
+        if window_end_tick - origin_tick > max_span_ticks {
+            // Keep the requested window intact up to MAX_START by clamping origin_tick if an ancient throw exceeded 200 s.
+            origin_tick = (window_end_tick - max_span_ticks).min(window_start_tick);
+        }
+        included.retain(|t| t.tick >= origin_tick);
+        let scene_t = |tick: i32| round_dp(f64::from(tick - origin_tick) * self.tick_seconds, 4);
+
+        // One parallel pass for kills, bomb events, and blinds.
+        let events = self.parser.event_datasets_selected(EventDatasetSelection { kills: true, bomb: true, blinds: true, ..Default::default() })?;
+        let round_kills: Vec<&awpy::Kill> = events.kills.iter().filter(|k| round_contains_tick(round, k.tick)).collect();
+        let round_bomb_events: Vec<&awpy::BombEvent> = events.bomb.iter().filter(|b| round_contains_tick(round, b.tick)).collect();
+
+        // Blinds from earlier in the round up through window_end_tick (so players flashed just before origin_tick carry
+        // their remaining blind into t=0.0).
+        let mut blinds_by_player: HashMap<PlayerKey, Vec<(i32, f32)>> = HashMap::new();
+        for b in events.blinds.iter().filter(|b| b.tick >= round_floor_tick && b.tick <= window_end_tick) {
+            if let Some(key) = PlayerKey::from_parts(b.victim_steamid, b.victim_name.as_deref()) {
+                blinds_by_player.entry(key).or_default().push((b.tick, b.duration));
+            }
+        }
+        // Flash detonation ticks (±1 tick) so we can also catch a shorter re-flash if m_flFlashDuration changes downward.
+        let mut flash_det_ticks: HashSet<i32> = HashSet::new();
+        for t in self.throws.iter().filter(|t| t.round_index == Some(round_idx) && t.grenade == Grenade::Flash) {
+            flash_det_ticks.insert(t.detonation_tick - 1);
+            flash_det_ticks.insert(t.detonation_tick);
+            flash_det_ticks.insert(t.detonation_tick + 1);
+        }
+
+        // Plant / defuse / drop fallback positions from events.
+        let plant_event = round_bomb_events.iter().copied().find(|b| b.event == "finish_plant");
+        let plant_event_pos = plant_event.and_then(|b| Some([f64::from(b.x?), f64::from(b.y?), f64::from(b.z?)]));
+        let plant_event_site = plant_event.and_then(|b| b.bombsite.clone());
+        let defuse_event_tick = round_bomb_events.iter().find(|b| b.event == "defuse").map(|b| b.tick);
+
+        // Build players + bomb + round meta in ONE filtered entity pass over [origin_tick, window_end_tick].
+        let classes: HashSet<&str> = ["CCSPlayerPawn", "CCSPlayerController", "CCSTeam", "CCSGameRulesProxy", "CC4", "CPlantedC4"]
+            .into_iter()
+            .chain(HELD)
+            .chain(WEAPONS)
+            .collect();
+
+        let mut world_keys: Option<WorldKeys> = None;
+        let mut weapon_def_keys: HashMap<i32, Option<u64>> = HashMap::new();
+        let mut players: HashMap<PlayerKey, WorldPlayerAccum> = HashMap::new();
+        let mut seen_controllers: HashMap<PlayerKey, (String, Side)> = HashMap::new();
+        let mut bomb_samples: Vec<BombSample> = Vec::new();
+        let mut last_bomb_pos: Option<[f64; 3]> = None;
+        let mut last_bomb_state: Option<(BombState, Option<String>, Option<String>)> = None;
+        let mut last_bomb_sample_tick: i32 = i32::MIN;
+        let mut observed_plant_tick: Option<i32> = plant_event.map(|b| b.tick);
+        let mut observed_bomb_timer: Option<f64> = None;
+        let mut live_snap = self.round_snapshots.get(round_idx).cloned().unwrap_or_default();
+        let mut captured_live_team = live_snap.t_score.is_some() && live_snap.ct_score.is_some();
+
+        self.run_window_filtered(origin_tick, window_end_tick, &classes, |ctx| {
+            let tick = ctx.tick();
+            let t = scene_t(tick);
+            if !(0.0..=MAX_START).contains(&t) {
+                return;
+            }
+            let keys = world_keys.get_or_insert_with(|| WorldKeys::resolve(ctx));
+
+            // Capture team scores/clans/round_time on the first tick if not already captured at freeze-end.
+            if !captured_live_team || live_snap.round_time.is_none() {
+                for (_, e) in ctx.entities().iter() {
+                    if !e.active {
+                        continue;
+                    }
+                    if e.class_name.as_ref() == "CCSTeam" && !captured_live_team {
+                        let team = e.get_i64(keys.team_num);
+                        let score = u32::try_from(e.get_i64(keys.team_score)).ok();
+                        let clan = e.get_string(keys.team_clan).filter(|c| !c.is_empty()).map(|c| truncate_chars(&c, 64));
+                        match team {
+                            2 => {
+                                live_snap.t_score = score;
+                                if clan.is_some() {
+                                    live_snap.t_team = clan;
+                                }
+                            }
+                            3 => {
+                                live_snap.ct_score = score;
+                                if clan.is_some() {
+                                    live_snap.ct_team = clan;
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if e.class_name.as_ref() == "CCSGameRulesProxy" && live_snap.round_time.is_none() {
+                        let rt = e.get_i64(keys.round_time);
+                        if (1..=600).contains(&rt) {
+                            live_snap.round_time = Some(rt as f64);
+                        }
+                    }
+                }
+                if live_snap.t_score.is_some() && live_snap.ct_score.is_some() {
+                    captured_live_team = true;
+                }
+            }
+
+            // Record every T/CT controller seen so players who died before origin_tick are still represented.
+            if tick == origin_tick || seen_controllers.len() < 10 {
+                for (_, e) in ctx.entities().iter() {
+                    if !e.active || e.class_name.as_ref() != "CCSPlayerController" {
+                        continue;
+                    }
+                    let Some(s) = team_side(e.get_i64(keys.ctrl_team)) else { continue };
+                    let name = e.get_string(keys.ctrl_name).unwrap_or_default();
+                    let sid = e.get_u64(keys.ctrl_steamid);
+                    if let Some(key) = PlayerKey::from_parts(sid, Some(&name)) {
+                        seen_controllers.entry(key).or_insert_with(|| (truncate_chars(&name, 64), s));
+                    }
+                }
+            }
+
+            // ── Players ──
+            let is_stride = (tick - origin_tick) % WORLD_STRIDE == 0 || tick == origin_tick || tick == window_end_tick;
+            let mut pawn_pos_by_id: HashMap<awpy::EntityId, ([f64; 3], Option<String>, bool)> = HashMap::new();
+
+            for (_, pawn) in ctx.entities().iter() {
+                if !pawn.active || pawn.class_name.as_ref() != "CCSPlayerPawn" {
+                    continue;
+                }
+                let ctrl = keys.controller(pawn, ctx.entities());
+                let Some(ctrl) = ctrl else { continue };
+                let Some(player_side) = team_side(pawn.get_i64(keys.pawn_team)).or_else(|| team_side(ctrl.get_i64(keys.ctrl_team))) else {
+                    continue;
+                };
+                let name = ctrl.get_string(keys.ctrl_name).unwrap_or_default();
+                let sid = ctrl.get_u64(keys.ctrl_steamid);
+                let Some(key) = PlayerKey::from_parts(sid, Some(&name)) else { continue };
+                let clean_name = truncate_chars(&name, 64);
+
+                let Some(raw_feet) = entity_world_pos(pawn, keys.cell, keys.offset) else { continue };
+                let health_raw = pawn.get_i64(keys.health);
+                let life_state = pawn.get_i64(keys.life_state);
+                let alive = health_raw > 0 && life_state == 0;
+                let health = if alive { health_raw.clamp(0, 100) as u8 } else { 0 };
+                pawn_pos_by_id.insert(pawn.id(), (raw_feet, Some(clean_name.clone()), alive));
+
+                let cur_flash_dur = pawn.get_f32(keys.flash_duration);
+                let entry = players.entry(key.clone()).or_insert_with(|| WorldPlayerAccum::new(clean_name, player_side, cur_flash_dur));
+                entry.side = player_side;
+
+                // Catch any flashbang impact whose m_flFlashDuration changed (even downward on a shorter re-flash).
+                if alive && flash_det_ticks.contains(&tick) && cur_flash_dur > 0.1 && (cur_flash_dur - entry.prev_flash_dur).abs() > 0.02 {
+                    let list = blinds_by_player.entry(key.clone()).or_default();
+                    if !list.iter().any(|&(bt, _)| (bt - tick).abs() <= 2) {
+                        list.push((tick, cur_flash_dur));
+                    }
+                }
+                entry.prev_flash_dur = cur_flash_dur;
+
+                let flashed = if alive {
+                    blinds_by_player.get(&key).map_or(0.0, |list| {
+                        let rem = list
+                            .iter()
+                            .filter(|&&(bt, _)| bt <= tick)
+                            .map(|&(bt, dur)| dur - (tick - bt) as f32 * self.tick_seconds as f32)
+                            .fold(0.0f32, f32::max)
+                            .clamp(0.0, 10.0);
+                        if rem < 0.005 { 0.0 } else { round_f32(rem, 3) }
+                    })
+                } else {
+                    0.0
+                };
+
+                let weapon = if alive {
+                    pawn.get_handle(keys.weapon)
+                        .and_then(|h| ctx.entities().get_by_handle(h))
+                        .and_then(|w| resolve_weapon_name(ctx, w, &mut weapon_def_keys))
+                } else {
+                    None
+                };
+
+                // Freeze feet at last alive / death location once dead so dead markers never drift.
+                let feet = if alive {
+                    entry.last_alive_feet = Some(raw_feet);
+                    raw_feet
+                } else if entry.prev_alive == Some(true) {
+                    // Exact death tick: keep where they died.
+                    entry.last_alive_feet = Some(raw_feet);
+                    raw_feet
+                } else {
+                    entry.last_alive_feet.unwrap_or(raw_feet)
+                };
+
+                let eye_raw = f64::from(pawn.get_f32(keys.view_offset));
+                let eye = if (1.0..=96.0).contains(&eye_raw) { eye_raw } else { 64.0 };
+                let angles = pawn.get_qangle(keys.angles);
+                let pitch = f64::from(angles[0]).clamp(-90.0, 90.0);
+                let yaw = (f64::from(angles[1]) + 180.0).rem_euclid(360.0) - 180.0;
+
+                let state_changed = entry.samples.is_empty()
+                    || entry.prev_alive != Some(alive)
+                    || entry.prev_health != Some(health)
+                    || (flashed > 0.0 && entry.prev_flashed == 0.0)
+                    || (flashed == 0.0 && entry.prev_flashed > 0.0)
+                    || (flashed > entry.prev_flashed + 0.05)
+                    || (alive && entry.prev_weapon != weapon);
+
+                let want_emit = state_changed || (alive && is_stride) || (!alive && tick == window_end_tick);
+                if want_emit && entry.samples.len() < MAX_SAMPLES && entry.samples.last().is_none_or(|s| t > s.t) {
+                    entry.samples.push(WorldPlayerSample {
+                        t,
+                        feet: feet.map(|v| round_dp(v, 2)),
+                        eye: round_dp(eye, 2),
+                        pitch: round_dp(pitch, 3),
+                        yaw: round_dp(yaw, 3),
+                        alive,
+                        health,
+                        flashed,
+                        weapon: weapon.map(str::to_string),
+                    });
+                }
+                entry.prev_alive = Some(alive);
+                entry.prev_health = Some(health);
+                entry.prev_flashed = flashed;
+                entry.prev_weapon = weapon;
+            }
+
+            // ── Bomb ──
+            let mut planted_entity: Option<&awpy::Entity> = None;
+            let mut c4_entity: Option<&awpy::Entity> = None;
+            for (_, e) in ctx.entities().iter() {
+                if !e.active {
+                    continue;
+                }
+                match e.class_name.as_ref() {
+                    "CPlantedC4" => planted_entity = Some(e),
+                    "CC4" => c4_entity = Some(e),
+                    _ => {}
+                }
+            }
+
+            let cur_bomb: Option<BombObservation> = if let Some(pc4) = planted_entity {
+                observed_plant_tick.get_or_insert(tick);
+                let timer = f64::from(pc4.get_f32(keys.pc4_timer_length));
+                if (1.0..=120.0).contains(&timer) {
+                    observed_bomb_timer = Some(round_dp(timer, 2));
+                }
+                let site = match pc4.get_i64(keys.pc4_site) {
+                    0 => Some("A".to_string()),
+                    1 => Some("B".to_string()),
+                    _ => plant_event_site.clone(),
+                };
+                let state = if pc4.get_bool(keys.pc4_defused) || defuse_event_tick.is_some_and(|dt| tick >= dt) {
+                    BombState::Defused
+                } else if pc4.get_bool(keys.pc4_exploded) || (round.reason_name == "target_bombed" && tick >= round.end_tick) {
+                    BombState::Exploded
+                } else {
+                    BombState::Planted
+                };
+                let pos = plant_event_pos
+                    .or(last_bomb_pos)
+                    .or_else(|| entity_world_pos(pc4, keys.pc4_cell, keys.pc4_offset).filter(|p| p.iter().all(|v| v.abs() < 12_000.0)));
+                pos.map(|pos| BombObservation { pos, state, carrier: None, site })
+            } else if let Some(c4) = c4_entity {
+                let owner = c4
+                    .get_handle(keys.c4_owner)
+                    .filter(|&h| h != awpy::INVALID_ENTITY_HANDLE)
+                    .and_then(|h| ctx.entities().get_by_handle(h))
+                    .filter(|e| e.class_name.as_ref() == "CCSPlayerPawn");
+                if let Some(pawn) = owner {
+                    let pos = pawn_pos_by_id
+                        .get(&pawn.id())
+                        .map(|(p, _, _)| *p)
+                        .or_else(|| entity_world_pos(pawn, keys.cell, keys.offset))
+                        .or(last_bomb_pos);
+                    let carrier = pawn_pos_by_id.get(&pawn.id()).and_then(|(_, n, _)| n.clone()).or_else(|| {
+                        keys.controller(pawn, ctx.entities())
+                            .and_then(|c| c.get_string(keys.ctrl_name))
+                            .filter(|n| !n.is_empty())
+                            .map(|n| truncate_chars(&n, 64))
+                    });
+                    let arming = c4.get_bool(keys.c4_started_arming);
+                    let state = if arming { BombState::Planting } else { BombState::Carried };
+                    pos.map(|pos| BombObservation { pos, state, carrier, site: None })
+                } else {
+                    let drop_pos = round_bomb_events
+                        .iter()
+                        .rev()
+                        .find(|b| b.event == "drop" && b.tick <= tick)
+                        .and_then(|b| Some([f64::from(b.x?), f64::from(b.y?), f64::from(b.z?)]));
+                    let pos = entity_world_pos(c4, keys.c4_cell, keys.c4_offset)
+                        .filter(|p| p.iter().all(|v| v.abs() < 12_000.0))
+                        .or(drop_pos)
+                        .or(last_bomb_pos);
+                    pos.map(|pos| BombObservation { pos, state: BombState::Dropped, carrier: None, site: None })
+                }
+            } else if let Some((BombState::Planted, _, ref site)) = last_bomb_state {
+                // Planted C4 disappeared after round ended: carry final Defused / Exploded state.
+                let final_state = if defuse_event_tick.is_some_and(|dt| tick >= dt) || round.reason_name == "bomb_defused" {
+                    Some(BombState::Defused)
+                } else if round.reason_name == "target_bombed" && tick >= round.end_tick {
+                    Some(BombState::Exploded)
+                } else {
+                    None
+                };
+                final_state.and_then(|state| last_bomb_pos.map(|pos| BombObservation { pos, state, carrier: None, site: site.clone() }))
+            } else {
+                None
+            };
+
+            if let Some(BombObservation { pos, state, carrier, site }) = cur_bomb {
+                let state_key = (state, carrier.clone(), site.clone());
+                let changed = last_bomb_state.as_ref() != Some(&state_key);
+                let moved = last_bomb_pos.is_none_or(|prev| sq_dist(prev, pos) > 0.01);
+                let moving = matches!(state, BombState::Carried | BombState::Planting) || (state == BombState::Dropped && moved);
+                let periodic = moving && (tick - last_bomb_sample_tick >= WORLD_STRIDE || tick == window_end_tick);
+                let endpoint = !moving && tick == window_end_tick && last_bomb_sample_tick < tick;
+                if (changed || periodic || endpoint) && bomb_samples.len() < MAX_BOMB_SAMPLES && bomb_samples.last().is_none_or(|b| t > b.t) {
+                    bomb_samples.push(BombSample { t, pos: pos.map(|v| round_dp(v, 2)), state, carrier, site });
+                    last_bomb_sample_tick = tick;
+                }
+                last_bomb_pos = Some(pos);
+                last_bomb_state = Some(state_key);
+            }
+        })?;
+
+        // Include any T/CT players who died before origin_tick and had no active pawn during the window.
+        for (key, (name, player_side)) in seen_controllers {
+            if players.contains_key(&key) {
+                continue;
+            }
+            let death = round_kills.iter().find(|k| PlayerKey::from_parts(k.victim_steamid, k.victim_name.as_deref()).as_ref() == Some(&key));
+            if let Some(k) = death
+                && let (Some(x), Some(y), Some(z)) = (k.victim_x, k.victim_y, k.victim_z)
+            {
+                let mut accum = WorldPlayerAccum::new(name, player_side, 0.0);
+                let feet = [round_dp(f64::from(x), 2), round_dp(f64::from(y), 2), round_dp(f64::from(z), 2)];
+                accum.samples.push(WorldPlayerSample { t: 0.0, feet, eye: 64.0, pitch: 0.0, yaw: 0.0, alive: false, health: 0, flashed: 0.0, weapon: None });
+                players.insert(key, accum);
+            }
+        }
+
+        let mut scene_players: Vec<ScenePlayer> = players
+            .into_values()
+            .filter(|p| !p.samples.is_empty())
+            .map(|p| ScenePlayer { name: p.name, side: p.side, samples: p.samples })
+            .collect();
+        scene_players.sort_by(|a, b| {
+            let side_ord = |s: Side| match s {
+                Side::T => 0u8,
+                Side::Ct => 1u8,
+            };
+            side_ord(a.side).cmp(&side_ord(b.side)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        scene_players.truncate(MAX_PLAYERS);
+
+        let throws: Vec<SceneThrow> = included.iter().map(|t| self.other(t, origin_tick)).collect();
+
+        let clock_offset = round_dp(f64::from(origin_tick - ref_tick) * self.tick_seconds, 4);
+        let bomb_planted_at = observed_plant_tick.map(|pt| round_dp(f64::from(pt - origin_tick) * self.tick_seconds, 4)).filter(|p| p.abs() <= MAX_START);
+        let label = match (&live_snap.t_team, &live_snap.ct_team) {
+            (Some(t_name), Some(ct_name)) => format!("{t_name} vs {ct_name}, round {round_num}"),
+            _ => format!("round {round_num}"),
+        };
+        let round_meta = RoundMeta {
+            number: u32::try_from(round.round_num).ok(),
+            clock_offset,
+            round_time: live_snap.round_time.unwrap_or(115.0),
+            bomb_planted_at,
+            bomb_timer: observed_bomb_timer.unwrap_or(40.0),
+            t_score: live_snap.t_score,
+            ct_score: live_snap.ct_score,
+            t_team: live_snap.t_team,
+            ct_team: live_snap.ct_team,
+            label: Some(truncate_chars(&label, 120)),
+        };
+
+        let scene = Scene { throws, players: scene_players, bomb: bomb_samples, round: Some(round_meta), ..Scene::new(&self.map) }
+            .validated()
+            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
+
+        let report = RoundSceneReport {
+            round: round.round_num,
+            window_start_scene_t: scene_t(window_start_tick),
+            window_end_scene_t: scene_t(window_end_tick),
+            peak_scene_t: req_at_sec.map(|a| scene_t((ref_tick + ticks(a)).clamp(window_start_tick, window_end_tick))),
+            from_round_seconds: round_dp(f64::from(window_start_tick - ref_tick) * self.tick_seconds, 2),
+            to_round_seconds: round_dp(f64::from(window_end_tick - ref_tick) * self.tick_seconds, 2),
+            at_round_seconds: req_at_sec,
+        };
+        Ok((scene, report))
     }
 
     /// Throw `k` as a scene: the throw, with its player's track from `before` seconds before the grenade leaves the
@@ -121,13 +997,10 @@ impl Demo {
         let classes: HashSet<&str> = ["CCSPlayerPawn", "CCSPlayerController"].into_iter().chain(HELD).chain(WEAPONS).collect();
         let (mut gloves, mut view) = (None, None);
         let mut pawn_keys: Option<PawnKeys> = None;
-        let mut weapon_def_keys: std::collections::HashMap<String, Option<u64>> = std::collections::HashMap::new();
+        let mut weapon_def_keys: HashMap<i32, Option<u64>> = HashMap::new();
         let mut cached_pawn: Option<i32> = None;
-        self.parser.run_to_end_filtered(&classes, |ctx| {
+        self.run_window_filtered(from, to, &classes, |ctx| {
             let tick = ctx.tick();
-            if tick < from || tick > to {
-                return;
-            }
             let keys = pawn_keys.get_or_insert_with(|| PawnKeys::resolve(ctx));
             let is_thrower = |e: &awpy::Entity| {
                 e.class_name.as_ref() == "CCSPlayerPawn"
@@ -156,18 +1029,7 @@ impl Demo {
                 };
                 Some(Held { pin: flag("m_bPinPulled"), strength, jump_throw: flag("m_bJumpThrow") })
             });
-            let item = active_weapon.and_then(|w| {
-                let class = w.class_name.as_ref();
-                let key = match weapon_def_keys.get(class) {
-                    Some(&k) => k,
-                    None => {
-                        let k = ctx.serializers().get(class).and_then(|s| s.resolve_field_key("m_AttributeManager.m_Item.m_iItemDefinitionIndex"));
-                        weapon_def_keys.insert(class.to_string(), k);
-                        k
-                    }
-                }?;
-                item_name(w.get_i64(Some(key)))
-            });
+            let item = active_weapon.and_then(|w| resolve_weapon_name(ctx, w, &mut weapon_def_keys));
             if view.is_none() {
                 gloves = glove_name(pawn.get_i64(keys.gloves));
                 let fov = f64::from(pawn.get_f32(keys.viewmodel_fov));
@@ -195,7 +1057,6 @@ impl Demo {
         raw.truncate(died);
         let Some(release) = raw.iter().rposition(|r| r.tick <= thrown.tick) else { bail!("{} was not alive in the demo when throw {k} left the hand", thrown.player.as_deref().unwrap_or("the thrower")) };
         let seconds = |tick: i32| f64::from(tick - thrown.tick) * self.tick_seconds;
-        let round = |v: f64, places: i32| (v * 10f64.powi(places)).round() / 10f64.powi(places);
         let mut jumped_until = i32::MIN;
         let samples: Vec<PlayerSample> = raw
             .iter()
@@ -218,7 +1079,7 @@ impl Demo {
                     inputs.extend((h.strength > 0.25).then_some(Input::Attack));
                     inputs.extend((h.strength < 0.75).then_some(Input::Attack2));
                 }
-                PlayerSample { t: round(seconds(r.tick), 6), feet: r.feet.map(|v| round(v, 2)), eye: round(if r.eye > 0.0 { r.eye } else { 64.0 }, 2), pitch: round(r.angles[0].clamp(-90.0, 90.0), 3), yaw: round(r.angles[1], 3), inputs }
+                PlayerSample { t: round_dp(seconds(r.tick), 6), feet: r.feet.map(|v| round_dp(v, 2)), eye: round_dp(if r.eye > 0.0 { r.eye } else { 64.0 }, 2), pitch: round_dp(r.angles[0].clamp(-90.0, 90.0), 3), yaw: round_dp(r.angles[1], 3), inputs }
             })
             .collect();
         // what was in the hand, a row a change
@@ -227,15 +1088,15 @@ impl Demo {
             if let Some(item) = r.item
                 && held.last().is_none_or(|h| h.item != item)
             {
-                held.push(nades_control::scene::Held { t: round(seconds(r.tick), 6), item: item.to_string() });
+                held.push(nades_control::scene::Held { t: round_dp(seconds(r.tick), 6), item: item.to_string() });
             }
         }
         // the flight a row a tick, without the ticks the demo repeats
         let mut flight: Vec<[f64; 4]> = Vec::new();
         for (tick, [x, y, z]) in &thrown.flight {
-            let t = round(seconds(*tick), 6);
+            let t = round_dp(seconds(*tick), 6);
             if flight.last().is_none_or(|last| t > last[0]) {
-                flight.push([t, round(*x, 2), round(*y, 2), round(*z, 2)]);
+                flight.push([t, round_dp(*x, 2), round_dp(*y, 2), round_dp(*z, 2)]);
             }
         }
         // how it was thrown, as the scene's throw says it: the aim as the grenade leaves the hand, the button from the
@@ -267,12 +1128,12 @@ impl Demo {
         // what else is on the map while the player is watched: the round's other grenades in the air or with their
         // smoke or fire still there, each on the scene's clock by its own tick
         let (first, last) = (raw[0].tick, raw[raw.len() - 1].tick.max(thrown.detonation_tick));
-        let lasting = |g: Grenade| match g {
-            Grenade::Smoke => SMOKE_LASTS,
-            Grenade::Molotov | Grenade::Incendiary => FIRE_LASTS,
-            Grenade::He | Grenade::Flash | Grenade::Decoy => 1.0,
-        };
-        let around: Vec<&Thrown> = self.throws.iter().filter(|t| t.k != k && t.round == thrown.round && t.flight.len() >= 2 && t.tick <= last && t.detonation_tick + ticks(lasting(t.grenade)) >= first).take(nades_control::scene::MAX_THROWS - 1).collect();
+        let around: Vec<&Thrown> = self
+            .throws
+            .iter()
+            .filter(|t| t.k != k && t.round_index == thrown.round_index && t.flight.len() >= 2 && t.tick <= last && t.effect_end_tick(self.tick_seconds) >= first)
+            .take(MAX_THROWS - 1)
+            .collect();
         let origin = around.iter().map(|t| t.tick).min().map_or(first, |t| t.min(first));
         let lead = f64::from(first - origin) * self.tick_seconds;
         let label = format!(
@@ -288,10 +1149,13 @@ impl Demo {
             click,
             speed: said_speed(movement, ahead),
             // the scene's clock begins with the track, or with the earliest of the others' throws still on the map
-            start: round(lead + (-samples[0].t - release_after).max(0.0), 6),
-            label: Some(label),
-            player: Some(PlayerTrack { name: thrown.player.clone(), side: thrown.side, flight, held, gloves: gloves.map(str::to_string), viewmodel: view, samples }),
-            ..SceneThrow::new(thrown.grenade, stood.feet.map(|v| round(v, 2)), round(at.angles[0].clamp(-89.0, 89.0), 3), round(at.angles[1], 3))
+            start: round_dp(lead + (-samples[0].t - release_after).max(0.0), 6),
+            label: Some(truncate_chars(&label, 120)),
+            side: thrown.side,
+            effect_duration: thrown.effect_duration,
+            ignites: thrown.ignites,
+            player: Some(PlayerTrack { name: thrown.player.clone().map(|n| truncate_chars(&n, 64)), side: thrown.side, flight, held, gloves: gloves.map(str::to_string), viewmodel: view, samples }),
+            ..SceneThrow::new(thrown.grenade, stood.feet.map(|v| round_dp(v, 2)), round_dp(at.angles[0].clamp(-89.0, 89.0), 3), round_dp(at.angles[1], 3))
         };
         let mut throws = vec![throw];
         throws.extend(around.iter().map(|t| self.other(t, origin)));
@@ -301,33 +1165,51 @@ impl Demo {
     /// Another player's throw as the scene needs it to show what it did: its recorded flight, begun at its own tick
     /// after `origin`, thrown from where the flight begins the way it first goes. Who threw it is not tracked.
     fn other(&self, t: &Thrown, origin: i32) -> SceneThrow {
-        let round = |v: f64, places: i32| (v * 10f64.powi(places)).round() / 10f64.powi(places);
         let mut flight: Vec<[f64; 4]> = Vec::new();
         for (tick, [x, y, z]) in &t.flight {
-            let at = round(f64::from(tick - t.tick) * self.tick_seconds, 6);
+            let at = round_dp(f64::from(tick - t.tick) * self.tick_seconds, 6);
             if flight.last().is_none_or(|last| at > last[0]) && at >= 0.0 {
-                flight.push([at, round(*x, 2), round(*y, 2), round(*z, 2)]);
+                flight.push([at, round_dp(*x, 2), round_dp(*y, 2), round_dp(*z, 2)]);
             }
         }
-        let (from, next) = (t.flight[0].1, t.flight.iter().map(|f| f.1).find(|p| *p != t.flight[0].1).unwrap_or(t.flight[0].1));
+        let from = t.flight.first().map_or(t.detonation, |f| f.1);
+        let next = t.flight.iter().map(|f| f.1).find(|p| *p != from).unwrap_or(from);
         let way = [next[0] - from[0], next[1] - from[1], next[2] - from[2]];
         let (yaw, pitch) = (way[1].atan2(way[0]).to_degrees(), -way[2].atan2(way[0].hypot(way[1])).to_degrees());
-        let (pitch, yaw) = (round(if pitch.is_finite() { pitch.clamp(-89.0, 89.0) } else { 0.0 }, 3), round(if yaw.is_finite() { yaw } else { 0.0 }, 3));
-        let feet = [round(from[0], 2), round(from[1], 2), round(from[2] - 64.0, 2)];
+        let (pitch, yaw) = (round_dp(if pitch.is_finite() { pitch.clamp(-89.0, 89.0) } else { 0.0 }, 3), round_dp(if yaw.is_finite() { yaw } else { 0.0 }, 3));
+        let feet = [round_dp(from[0], 2), round_dp(from[1], 2), round_dp(from[2] - 64.0, 2)];
         let sample = PlayerSample { t: 0.0, feet, eye: 64.0, pitch, yaw, inputs: Vec::new() };
+        let label = format!("{}{}", t.player.as_deref().map(|p| format!("{p}: ")).unwrap_or_default(), t.grenade.name());
         SceneThrow {
-            start: round(f64::from(t.tick - origin) * self.tick_seconds, 6),
-            label: Some(format!("{}{}", t.player.as_deref().map(|p| format!("{p}: ")).unwrap_or_default(), t.grenade.name())),
-            player: Some(PlayerTrack { name: t.player.clone(), side: t.side, flight, held: Vec::new(), gloves: None, viewmodel: None, samples: vec![sample] }),
+            start: round_dp((f64::from(t.tick - origin) * self.tick_seconds).max(0.0), 6),
+            label: Some(truncate_chars(&label, 120)),
+            side: t.side,
+            effect_duration: t.effect_duration,
+            ignites: t.ignites,
+            player: Some(PlayerTrack { name: t.player.clone().map(|n| truncate_chars(&n, 64)), side: t.side, flight, held: Vec::new(), gloves: None, viewmodel: None, samples: vec![sample] }),
             ..SceneThrow::new(t.grenade, feet, pitch, yaw)
         }
     }
 }
 
+/// Resolve an active weapon entity's canonical short item name (matching `item_name`, falling back to `awpy::weapon_info`).
+fn resolve_weapon_name(ctx: &awpy::Context, w: &awpy::Entity, cache: &mut HashMap<i32, Option<u64>>) -> Option<&'static str> {
+    let key = *cache
+        .entry(w.class_id)
+        .or_insert_with(|| ctx.serializers().get(w.class_name.as_ref()).and_then(|s| s.resolve_field_key("m_AttributeManager.m_Item.m_iItemDefinitionIndex")));
+    item_name(w.get_i64(key)).or_else(|| awpy::weapon_info(&w.class_name).map(|i| i.name))
+}
+
+/// Sampling stride for world player & moving bomb tracks: every 4 ticks = 16 Hz at 64-tick (S30).
+const WORLD_STRIDE: i32 = 4;
+
 /// How long a smoke stands and a fire burns, seconds, at the longest: a throw whose effect could still be on the map
 /// when the player is watched comes into their scene.
-const SMOKE_LASTS: f64 = 22.0;
+const SMOKE_LASTS: f64 = 22.1;
 const FIRE_LASTS: f64 = 7.5;
+/// Tactical overlap horizon for flashes (extended tactical flash marker + blind) and HEs (smoke-break hole refill ~4.8 s).
+const FLASH_OVERLAP_SECONDS: f64 = 3.0;
+const HE_OVERLAP_SECONDS: f64 = 5.0;
 
 /// The speed along or across the view, units a second, from which a direction key reads as held.
 const MOVING: f64 = 40.0;
@@ -351,7 +1233,116 @@ fn said_speed(movement: Movement, ahead: f64) -> Option<f64> {
 /// The grenades in the hand.
 const HELD: [&str; 6] = ["CSmokeGrenade", "CFlashbang", "CHEGrenade", "CMolotovGrenade", "CIncendiaryGrenade", "CDecoyGrenade"];
 
-/// A player pawn's fields, resolved once.
+/// Per-player accumulator during a round entity pass.
+struct WorldPlayerAccum {
+    name: String,
+    side: Side,
+    samples: Vec<WorldPlayerSample>,
+    last_alive_feet: Option<[f64; 3]>,
+    prev_alive: Option<bool>,
+    prev_health: Option<u8>,
+    prev_flashed: f32,
+    prev_flash_dur: f32,
+    prev_weapon: Option<&'static str>,
+}
+
+impl WorldPlayerAccum {
+    fn new(name: String, side: Side, initial_flash_dur: f32) -> Self {
+        Self {
+            name,
+            side,
+            samples: Vec::new(),
+            last_alive_feet: None,
+            prev_alive: None,
+            prev_health: None,
+            prev_flashed: 0.0,
+            prev_flash_dur: initial_flash_dur,
+            prev_weapon: None,
+        }
+    }
+}
+
+/// Entity field keys resolved once per round-scene pass.
+struct WorldKeys {
+    pawn_controller: Option<u64>,
+    pawn_orig_controller: Option<u64>,
+    pawn_team: Option<u64>,
+    health: Option<u64>,
+    life_state: Option<u64>,
+    cell: [Option<u64>; 3],
+    offset: [Option<u64>; 3],
+    view_offset: Option<u64>,
+    angles: Option<u64>,
+    weapon: Option<u64>,
+    flash_duration: Option<u64>,
+    ctrl_steamid: Option<u64>,
+    ctrl_name: Option<u64>,
+    ctrl_team: Option<u64>,
+    team_num: Option<u64>,
+    team_score: Option<u64>,
+    team_clan: Option<u64>,
+    round_time: Option<u64>,
+    c4_owner: Option<u64>,
+    c4_started_arming: Option<u64>,
+    c4_cell: [Option<u64>; 3],
+    c4_offset: [Option<u64>; 3],
+    pc4_site: Option<u64>,
+    pc4_timer_length: Option<u64>,
+    pc4_defused: Option<u64>,
+    pc4_exploded: Option<u64>,
+    pc4_cell: [Option<u64>; 3],
+    pc4_offset: [Option<u64>; 3],
+}
+
+impl WorldKeys {
+    fn resolve(ctx: &awpy::Context) -> Self {
+        let of = |class: &str, name: &str| ctx.serializers().get(class).and_then(|s| s.resolve_field_key(name));
+        let pawn = |name: &str| of("CCSPlayerPawn", name);
+        let (cell, offset) = origin_keys(ctx.serializers().get("CCSPlayerPawn"));
+        let (c4_cell, c4_offset) = origin_keys(ctx.serializers().get("CC4"));
+        let (pc4_cell, pc4_offset) = origin_keys(ctx.serializers().get("CPlantedC4"));
+        Self {
+            pawn_controller: pawn("m_hController"),
+            pawn_orig_controller: pawn("m_hOriginalController"),
+            pawn_team: pawn("m_iTeamNum"),
+            health: pawn("m_iHealth"),
+            life_state: pawn("m_lifeState"),
+            cell,
+            offset,
+            view_offset: pawn("m_vecViewOffset.m_vecZ"),
+            angles: pawn("m_angEyeAngles"),
+            weapon: pawn("m_pWeaponServices.m_hActiveWeapon"),
+            flash_duration: pawn("m_flFlashDuration"),
+            ctrl_steamid: of("CCSPlayerController", "m_steamID"),
+            ctrl_name: of("CCSPlayerController", "m_iszPlayerName"),
+            ctrl_team: of("CCSPlayerController", "m_iTeamNum"),
+            team_num: of("CCSTeam", "m_iTeamNum"),
+            team_score: of("CCSTeam", "m_iScore"),
+            team_clan: of("CCSTeam", "m_szClanTeamname"),
+            round_time: of("CCSGameRulesProxy", "m_pGameRules.m_iRoundTime"),
+            c4_owner: of("CC4", "m_hOwnerEntity"),
+            c4_started_arming: of("CC4", "m_bStartedArming"),
+            c4_cell,
+            c4_offset,
+            pc4_site: of("CPlantedC4", "m_nBombSite"),
+            pc4_timer_length: of("CPlantedC4", "m_flTimerLength"),
+            pc4_defused: of("CPlantedC4", "m_bBombDefused"),
+            pc4_exploded: of("CPlantedC4", "m_bHasExploded"),
+            pc4_cell,
+            pc4_offset,
+        }
+    }
+
+    fn controller<'a>(&self, pawn: &awpy::Entity, entities: &'a awpy::EntityContainer) -> Option<&'a awpy::Entity> {
+        [self.pawn_controller, self.pawn_orig_controller]
+            .into_iter()
+            .filter_map(|k| pawn.get_handle(k))
+            .filter_map(|h| entities.get_by_handle(h))
+            .find(|e| e.class_name.as_ref() == "CCSPlayerController")
+    }
+}
+
+/// A player pawn's fields for high-frequency POV tracking, resolved once.
 struct PawnKeys {
     controller: Option<u64>,
     steamid: Option<u64>,
@@ -376,7 +1367,7 @@ impl PawnKeys {
     fn resolve(ctx: &awpy::Context) -> Self {
         let of = |class: &str, name: &str| ctx.serializers().get(class).and_then(|s| s.resolve_field_key(name));
         let pawn = |name: &str| of("CCSPlayerPawn", name);
-        let origin = |axis: &str| pawn(&format!("CBodyComponent.m_skeletonInstance.m_vecOrigin.{axis}"));
+        let (cell, offset) = origin_keys(ctx.serializers().get("CCSPlayerPawn"));
         Self {
             controller: pawn("m_hController"),
             steamid: of("CCSPlayerController", "m_steamID"),
@@ -385,8 +1376,8 @@ impl PawnKeys {
             viewmodel_fov: pawn("m_flViewmodelFOV"),
             viewmodel_offset: ["m_flViewmodelOffsetX", "m_flViewmodelOffsetY", "m_flViewmodelOffsetZ"].map(pawn),
             health: pawn("m_iHealth"),
-            cell: ["m_cellX", "m_cellY", "m_cellZ"].map(origin),
-            offset: ["m_vecX", "m_vecY", "m_vecZ"].map(origin),
+            cell,
+            offset,
             view_offset: pawn("m_vecViewOffset.m_vecZ"),
             angles: pawn("m_angEyeAngles"),
             velocity: ["m_vecVelocity.m_vecX", "m_vecVelocity.m_vecY", "m_vecVelocity.m_vecZ"].map(pawn),
@@ -519,35 +1510,61 @@ pub fn glove_name(index: i64) -> Option<&'static str> {
     })
 }
 
-/// A scene file's text with a sample a line: a track is a thousand samples, which pretty-printed is a line a number.
+/// A scene file's text with one sample per line (for throws, POV tracks, world players, and bomb): readable and
+/// compact instead of vertically pretty-printing every coordinate on its own line.
 pub fn scene_text(scene: &Scene) -> String {
     let raw = serde_json::to_string(scene).expect("a scene serializes");
     let mut out = String::with_capacity(raw.len() + raw.len() / 16 + 1);
     let bytes = raw.as_bytes();
     let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
     while i < bytes.len() {
         let rest = &raw[i..];
-        let matched = if rest.starts_with("{\"t\":") {
-            Some(("\n  {\"t\":", 5))
-        } else if rest.starts_with("\"throws\":[{") {
-            Some(("\n \"throws\":[{", 11))
-        } else if rest.starts_with("\"player\":{") {
-            Some(("\n \"player\":{", 10))
-        } else if rest.starts_with("\"flight\":[") {
-            Some(("\n \"flight\":[", 10))
-        } else if rest.starts_with("\"samples\":[") {
-            Some(("\n \"samples\":[", 11))
-        } else {
-            None
-        };
-        if let Some((rep, len)) = matched {
-            out.push_str(rep);
-            i += len;
-        } else {
-            let ch = rest.chars().next().expect("valid utf8");
-            out.push(ch);
-            i += ch.len_utf8();
+        if !in_string {
+            let matched = if rest.starts_with("{\"t\":") {
+                Some(("\n  {\"t\":", 5))
+            } else if rest.starts_with("\"throws\":[") {
+                Some(("\n \"throws\":[", 10))
+            } else if rest.starts_with("{\"grenade\":") {
+                Some(("\n  {\"grenade\":", 11))
+            } else if rest.starts_with("\"player\":{") {
+                Some(("\n  \"player\":{", 10))
+            } else if rest.starts_with("\"flight\":[") {
+                Some(("\n  \"flight\":[", 10))
+            } else if rest.starts_with("\"samples\":[") {
+                Some(("\n  \"samples\":[", 11))
+            } else if rest.starts_with("\"players\":[") {
+                Some(("\n \"players\":[", 11))
+            } else if rest.starts_with("{\"name\":") {
+                Some(("\n  {\"name\":", 8))
+            } else if rest.starts_with("\"bomb\":[") {
+                Some(("\n \"bomb\":[", 8))
+            } else if rest.starts_with("\"round\":{") {
+                Some(("\n \"round\":{", 9))
+            } else {
+                None
+            };
+            if let Some((rep, len)) = matched {
+                out.push_str(rep);
+                i += len;
+                continue;
+            }
         }
+        let ch = rest.chars().next().expect("valid utf8");
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out.push('\n');
     out
@@ -566,5 +1583,127 @@ mod tests {
         assert_eq!(said_speed(Movement::Run, nades_physics::RUN_SPEED - 3.0), None);
         assert_eq!(said_speed(Movement::Run, 206.34), Some(206.3));
         assert_eq!(said_speed(Movement::Stand, 44.4), Some(44.4));
+    }
+
+    #[test]
+    fn fire_grenade_classification_prefers_networked_flag_and_falls_back_to_side() {
+        assert_eq!(classify_fire_grenade(Some(true), Some(Side::T)), Grenade::Incendiary);
+        assert_eq!(classify_fire_grenade(Some(false), Some(Side::Ct)), Grenade::Molotov);
+        assert_eq!(classify_fire_grenade(Some(true), Some(Side::Ct)), Grenade::Incendiary);
+        assert_eq!(classify_fire_grenade(Some(false), Some(Side::T)), Grenade::Molotov);
+        assert_eq!(classify_fire_grenade(None, Some(Side::Ct)), Grenade::Incendiary);
+        assert_eq!(classify_fire_grenade(None, Some(Side::T)), Grenade::Molotov);
+        assert_eq!(classify_fire_grenade(None, None), Grenade::Molotov);
+    }
+
+    #[test]
+    fn flight_endpoint_alignment_appends_or_updates_detonation() {
+        let mut f = vec![(100, [0.0, 0.0, 10.0]), (105, [50.0, 0.0, 2.0])];
+        align_flight_endpoint(&mut f, 106, [52.0, 0.5, 0.0]);
+        assert_eq!(f.len(), 3);
+        assert_eq!(f[2], (106, [52.0, 0.5, 0.0]));
+
+        align_flight_endpoint(&mut f, 106, [53.0, 1.0, 0.0]);
+        assert_eq!(f.len(), 3);
+        assert_eq!(f[2], (106, [53.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn scene_text_roundtrips_scene_v3_and_escapes_special_names() {
+        let mut throw = SceneThrow::new(Grenade::Incendiary, [100.0, 200.0, -400.0], -10.0, 45.0);
+        throw.side = Some(Side::Ct);
+        throw.effect_duration = Some(2.766);
+        let mut unignited = SceneThrow::new(Grenade::Molotov, [10.0, 20.0, -400.0], -5.0, 90.0);
+        unignited.side = Some(Side::T);
+        unignited.ignites = Some(false);
+
+        let scene = Scene {
+            throws: vec![throw, unignited],
+            players: vec![ScenePlayer {
+                name: "xertioN {\"t\":1}".into(),
+                side: Side::Ct,
+                samples: vec![
+                    WorldPlayerSample { t: 0.0, feet: [10.0, 20.0, 30.0], eye: 64.0, pitch: 1.0, yaw: -20.0, alive: true, health: 100, flashed: 2.692, weapon: Some("m4a1_silencer".into()) },
+                    WorldPlayerSample { t: 0.0625, feet: [12.0, 21.0, 30.0], eye: 64.0, pitch: 1.5, yaw: -19.0, alive: false, health: 0, flashed: 0.0, weapon: None },
+                ],
+            }],
+            bomb: vec![
+                BombSample { t: 0.0, pos: [10.0, 20.0, 30.0], state: BombState::Carried, carrier: Some("sh1ro".into()), site: None },
+                BombSample { t: 4.5, pos: [733.87, -773.98, -399.97], state: BombState::Planted, carrier: None, site: Some("A".into()) },
+            ],
+            round: Some(RoundMeta {
+                number: Some(2),
+                clock_offset: 28.0,
+                round_time: 115.0,
+                bomb_planted_at: Some(4.5),
+                bomb_timer: 40.0,
+                t_score: Some(0),
+                ct_score: Some(1),
+                t_team: Some("Team Spirit".into()),
+                ct_team: Some("G2 Esports".into()),
+                label: Some("Team Spirit vs G2 Esports, round 2".into()),
+            }),
+            ..Scene::new("de_nuke")
+        }
+        .validated()
+        .unwrap();
+
+        let text = scene_text(&scene);
+        // Each sample sits on its own line, and the string literal inside the player name stays intact.
+        assert!(text.contains("\n \"players\":["));
+        assert!(text.contains("\n \"bomb\":["));
+        assert!(text.contains("\n \"round\":{"));
+        assert!(text.contains("\n  {\"t\":0.0,"));
+        assert!(text.contains("\"name\":\"xertioN {\\\"t\\\":1}\""));
+        let parsed = Scene::parse(&text).unwrap();
+        assert_eq!(parsed, scene);
+    }
+
+    #[test]
+    fn effect_end_tick_respects_extinguished_and_unignited_throws() {
+        let dt = 1.0 / 64.0;
+        let base = |grenade: Grenade, effect_duration: Option<f64>, ignites: Option<bool>| Thrown {
+            k: 0,
+            grenade,
+            player: None,
+            steamid: None,
+            side: Some(Side::Ct),
+            round: Some(2),
+            round_seconds: Some(13.0),
+            round_index: Some(1),
+            tick: 1000,
+            detonation_tick: 1100,
+            detonation: [0.0; 3],
+            effect_duration,
+            ignites,
+            flight: Vec::new(),
+        };
+        assert_eq!(base(Grenade::Incendiary, Some(2.766), None).effect_end_tick(dt), 1100 + 178);
+        assert_eq!(base(Grenade::Molotov, None, Some(false)).effect_end_tick(dt), 1100);
+        assert_eq!(base(Grenade::He, None, None).effect_end_tick(dt), 1100 + 320);
+        assert_eq!(base(Grenade::Flash, None, None).effect_end_tick(dt), 1100 + 192);
+    }
+
+    #[test]
+    fn round_contains_tick_excludes_next_rounds_start() {
+        let r = awpy::Round {
+            round_num: 1,
+            start_tick: Some(1000),
+            freeze_end_tick: Some(2000),
+            end_tick: 5000,
+            official_end_tick: Some(5400),
+            ..Default::default()
+        };
+        assert!(!round_contains_tick(&r, 999));
+        assert!(round_contains_tick(&r, 1000));
+        assert!(round_contains_tick(&r, 5399));
+        assert!(!round_contains_tick(&r, 5400));
+    }
+
+    #[test]
+    fn player_key_distinguishes_humans_and_bots() {
+        assert_eq!(PlayerKey::from_parts(Some(76561198000000001), Some("donk")), Some(PlayerKey::Steam(76561198000000001)));
+        assert_eq!(PlayerKey::from_parts(Some(0), Some("BOT Gabe")), Some(PlayerKey::Bot("BOT Gabe".into())));
+        assert_eq!(PlayerKey::from_parts(None, Some("")), None);
     }
 }

@@ -564,7 +564,28 @@ impl Sandbox {
         }
         let colliders = self.collider.get();
         let sight = colliders.as_deref().map(|c| &c.sight);
-        Some(sim::show(gpu, map, &placed, sight, t, eye, size, sim::FrameOptions { accumulated: self.accumulated, lineup_flash: None, pov: (!self.free && self.scene.view == ViewName::Player).then(|| self.scene.selected.unwrap_or(0)) }))
+        let show_players = !self.scene.scene.players.is_empty();
+        Some(sim::show(
+            gpu,
+            map,
+            &placed,
+            &self.scene.scene.players,
+            &self.scene.scene.bomb,
+            sight,
+            t,
+            eye,
+            size,
+            sim::FrameOptions {
+                accumulated: self.accumulated,
+                lineup_flash: None,
+                pov: (!self.free && self.scene.view == ViewName::Player).then(|| self.scene.selected.unwrap_or(0)),
+                tactical: false,
+                flash_hold_seconds: 0.0,
+                show_players,
+                xray_players: false,
+                show_hud: false,
+            },
+        ))
     }
 
     /// Whether frames must keep coming: the clock playing, a smoke still averaging, throws being simulated, a copy note

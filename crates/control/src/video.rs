@@ -83,7 +83,25 @@ pub struct VideoRequest {
     /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `ultra`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<crate::Quality>,
+    /// Enables mid-round tactical game-state mode (extended flash markers, 3D players, X-ray outlines, round HUD).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tactical: bool,
+    /// How long flash detonation markers stay visible in seconds (0–10; defaults to 2.0 s when `tactical` is true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_hold_seconds: Option<f64>,
+    /// Whether to draw 3D scene players (defaults to true when `scene.players` is non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_players: Option<bool>,
+    /// Whether to draw X-ray outlines/silhouettes for players through walls (defaults to `tactical`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xray_players: Option<bool>,
+    /// Whether to draw the round clock / score / bomb HUD overlay (defaults to `tactical || scene.round.is_some()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_hud: Option<bool>,
 }
+
+/// Default flash marker linger duration when `tactical` is true and `flash_hold_seconds` is omitted.
+pub const TACTICAL_FLASH_HOLD_SECONDS: f64 = 2.0;
 
 /// The size an MP4 keeps under when none is asked for, megabytes.
 pub const DEFAULT_MAX_MEGABYTES: f64 = 25.0;
@@ -281,6 +299,42 @@ pub enum ShotMove {
         #[serde(default)]
         start_degrees: Option<f64>,
     },
+    /// A horizontal circle around a fixed world point (for framing a multi-throw tactical zone, not tied to a single
+    /// throw): `radius` units out, `height` units above `focus`, turning `degrees` (90 by default) in `seconds`,
+    /// always looking at `focus`.
+    OrbitPoint {
+        focus: [f64; 3],
+        #[serde(default = "orbit_point_radius")]
+        radius: f64,
+        #[serde(default = "orbit_point_height")]
+        height: f64,
+        #[serde(default = "orbit_seconds")]
+        seconds: f64,
+        #[serde(default = "orbit_point_degrees")]
+        degrees: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_degrees: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fov: Option<f64>,
+    },
+    /// An elevated tactical orbit that auto-frames a group of throws (or all throws plus active players when `throws`
+    /// is empty).
+    Overview {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        throws: Vec<usize>,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        include_players: bool,
+        #[serde(default = "orbit_seconds")]
+        seconds: f64,
+        #[serde(default = "overview_degrees")]
+        degrees: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_degrees: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<f64>,
+    },
     /// The thrower's eye as `throw` leaves the hand, for `seconds`.
     Thrower {
         throw: usize,
@@ -309,6 +363,18 @@ fn radius() -> f64 {
 fn orbit_height() -> f64 {
     120.0
 }
+fn orbit_point_radius() -> f64 {
+    550.0
+}
+fn orbit_point_height() -> f64 {
+    260.0
+}
+fn orbit_point_degrees() -> f64 {
+    90.0
+}
+fn overview_degrees() -> f64 {
+    60.0
+}
 fn orbit_seconds() -> f64 {
     8.0
 }
@@ -318,13 +384,23 @@ fn full_turn() -> f64 {
 fn hold_seconds() -> f64 {
     2.0
 }
+fn default_true() -> bool {
+    true
+}
+fn is_true(v: &bool) -> bool {
+    *v
+}
 
 impl ShotMove {
     /// The throw it is about, if any.
     pub fn throw(&self) -> Option<usize> {
         match self {
-            ShotMove::Lineup { throw, .. } | ShotMove::Follow { throw, .. } | ShotMove::Orbit { throw, .. } | ShotMove::Thrower { throw, .. } | ShotMove::Player { throw, .. } => Some(*throw),
-            ShotMove::Hold { .. } => None,
+            ShotMove::Lineup { throw, .. }
+            | ShotMove::Follow { throw, .. }
+            | ShotMove::Orbit { throw, .. }
+            | ShotMove::Thrower { throw, .. }
+            | ShotMove::Player { throw, .. } => Some(*throw),
+            ShotMove::OrbitPoint { .. } | ShotMove::Overview { .. } | ShotMove::Hold { .. } => None,
         }
     }
 
@@ -333,7 +409,11 @@ impl ShotMove {
         match self {
             ShotMove::Follow { .. } | ShotMove::Player { .. } => None,
             ShotMove::Lineup { seconds, .. } => *seconds,
-            ShotMove::Orbit { seconds, .. } | ShotMove::Thrower { seconds, .. } | ShotMove::Hold { seconds, .. } => Some(*seconds),
+            ShotMove::Orbit { seconds, .. }
+            | ShotMove::OrbitPoint { seconds, .. }
+            | ShotMove::Overview { seconds, .. }
+            | ShotMove::Thrower { seconds, .. }
+            | ShotMove::Hold { seconds, .. } => Some(*seconds),
         }
     }
 }
@@ -348,10 +428,36 @@ fn fps() -> u32 {
 }
 
 impl VideoRequest {
+    /// Resolved flash marker linger duration (`flash_hold_seconds`, or 2.0 s when `tactical` is true, else 0.0).
+    pub fn effective_flash_hold_seconds(&self) -> f64 {
+        self.flash_hold_seconds
+            .unwrap_or(if self.tactical { TACTICAL_FLASH_HOLD_SECONDS } else { 0.0 })
+    }
+
+    /// Whether 3D scene players should be rendered (defaults to true when `scene.players` is non-empty).
+    pub fn show_players_enabled(&self) -> bool {
+        self.show_players.unwrap_or(!self.scene.players.is_empty())
+    }
+
+    /// Whether X-ray player outlines should be drawn (defaults to `tactical`).
+    pub fn xray_players_enabled(&self) -> bool {
+        self.xray_players.unwrap_or(self.tactical)
+    }
+
+    /// Whether the round HUD overlay should be drawn (defaults to `tactical || scene.round.is_some()`).
+    pub fn show_hud_enabled(&self) -> bool {
+        self.show_hud.unwrap_or(self.tactical || self.scene.round.is_some())
+    }
+
     pub fn validated(mut self) -> Result<Self, ControlError> {
         let invalid = |message: &str| ControlError::new("invalid_video", message, false);
         self.scene = self.scene.validated()?;
-        if self.throw.is_some_and(|k| k >= self.scene.throws.len()) || (self.camera.is_none() && self.camera_keyframes.is_empty() && self.scene.throws.is_empty()) {
+        if self.throw.is_some_and(|k| k >= self.scene.throws.len())
+            || (self.camera.is_none()
+                && self.camera_keyframes.is_empty()
+                && self.shot.is_empty()
+                && self.scene.throws.is_empty())
+        {
             return Err(invalid("Name a throw of the scene for the view, or give a camera."));
         }
         if !self.shot.is_empty() {
@@ -369,6 +475,40 @@ impl VideoRequest {
                     ShotMove::Follow { after_seconds, .. } if !after_seconds.is_finite() || !(0.0..=30.0).contains(after_seconds) => return Err(invalid("after_seconds is 0–30.")),
                     ShotMove::Orbit { radius, height, degrees, start_degrees, .. } if ![*radius, *height, *degrees, start_degrees.unwrap_or(0.0)].iter().all(|v| v.is_finite()) || !(16.0..=4000.0).contains(radius) || height.abs() > 2000.0 || degrees.abs() > 3600.0 => {
                         return Err(invalid("An orbit's radius is 16–4000 units, its height within ±2000, its turn within ±3600°."));
+                    }
+                    ShotMove::OrbitPoint { focus, radius, height, degrees, start_degrees, fov, .. }
+                        if ![focus[0], focus[1], focus[2], *radius, *height, *degrees].iter().all(|v| v.is_finite())
+                            || focus.iter().any(|v| v.abs() > 65_536.0)
+                            || start_degrees.is_some_and(|d| !d.is_finite())
+                            || !(16.0..=4000.0).contains(radius)
+                            || !(-2000.0..=2500.0).contains(height)
+                            || degrees.abs() > 3600.0
+                            || fov.is_some_and(|f| !f.is_finite() || !(20.0..=110.0).contains(&f)) =>
+                    {
+                        return Err(invalid(
+                            "An orbit_point's focus is within ±65536, radius 16–4000, height -2000–2500, turn within ±3600°, and fov 20–110°.",
+                        ));
+                    }
+                    ShotMove::Overview { throws, include_players, degrees, start_degrees, height, radius, .. } => {
+                        if throws.iter().any(|&k| k >= self.scene.throws.len()) {
+                            return Err(invalid("An overview move names a throw the scene does not have."));
+                        }
+                        if throws.is_empty()
+                            && self.scene.throws.is_empty()
+                            && (!*include_players || self.scene.players.is_empty())
+                        {
+                            return Err(invalid("An overview move needs at least one throw or player in the scene."));
+                        }
+                        if !degrees.is_finite()
+                            || degrees.abs() > 3600.0
+                            || start_degrees.is_some_and(|d| !d.is_finite())
+                            || height.is_some_and(|h| !h.is_finite() || !(-2000.0..=2500.0).contains(&h))
+                            || radius.is_some_and(|r| !r.is_finite() || !(16.0..=4000.0).contains(&r))
+                        {
+                            return Err(invalid(
+                                "An overview's radius is 16–4000, height -2000–2500, and turn within ±3600°.",
+                            ));
+                        }
                     }
                     ShotMove::Hold { camera, .. } => *camera = camera.clone().validated()?,
                     ShotMove::Player { throw, .. } if self.scene.throws[*throw].player.is_none() => return Err(invalid("A player move needs a throw with a `player` track.")),
@@ -389,6 +529,9 @@ impl VideoRequest {
         }
         if self.max_megabytes.is_some_and(|m| !m.is_finite() || !(1.0..=500.0).contains(&m)) {
             return Err(invalid("max_megabytes is 1–500."));
+        }
+        if self.flash_hold_seconds.is_some_and(|s| !s.is_finite() || !(0.0..=10.0).contains(&s)) {
+            return Err(invalid("flash_hold_seconds is 0–10."));
         }
         for still in &self.stills {
             let path = std::path::Path::new(&still.path);
@@ -546,6 +689,11 @@ mod tests {
             max_megabytes: None,
             encoder: VideoEncoder::default(),
             quality: None,
+            tactical: false,
+            flash_hold_seconds: None,
+            show_players: None,
+            xray_players: None,
+            show_hud: None,
         }
         .validated()
         .unwrap();
@@ -614,5 +762,137 @@ mod tests {
         assert_eq!((stills[0].at, stills[1].at), (StillAt::Moment(Moment::AimPoint), StillAt::Seconds(2.5)));
         let relative = serde_json::json!({"scene":scene,"stills":[{"at":"aim","path":"a.png"}]});
         assert_eq!(serde_json::from_value::<VideoRequest>(relative).unwrap().validated().unwrap_err().code, "invalid_video");
+    }
+
+    #[test]
+    fn orbit_point_and_overview_shots_and_tactical_options_validate() {
+        let scene = serde_json::json!({
+            "map": "de_nuke",
+            "throws": [
+                {"grenade": "smoke", "feet": [100, -900, -415], "pitch": -20, "yaw": 45, "side": "t"},
+                {"grenade": "molotov", "feet": [200, -850, -415], "pitch": -10, "yaw": 90, "side": "t", "effect_duration": 2.77}
+            ],
+            "players": [
+                {"name": "donk", "side": "t", "samples": [{"t": 0.0, "feet": [100, -900, -415], "pitch": 0, "yaw": 45}]}
+            ],
+            "round": {"number": 3, "clock_offset": 30.0}
+        });
+
+        // OrbitPoint defaults + Overview defaults
+        let req = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "shot": [
+                {"move": "orbit_point", "focus": [400, -1100, -380]},
+                {"move": "overview"}
+            ],
+            "tactical": true
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(
+            req.shot[0],
+            ShotMove::OrbitPoint {
+                focus: [400.0, -1100.0, -380.0],
+                radius: 550.0,
+                height: 260.0,
+                seconds: 8.0,
+                degrees: 90.0,
+                start_degrees: None,
+                fov: None,
+            }
+        );
+        assert_eq!(
+            req.shot[1],
+            ShotMove::Overview {
+                throws: vec![],
+                include_players: true,
+                seconds: 8.0,
+                degrees: 60.0,
+                start_degrees: None,
+                height: None,
+                radius: None,
+            }
+        );
+        assert_eq!((req.shot[0].throw(), req.shot[0].seconds()), (None, Some(8.0)));
+        assert_eq!((req.shot[1].throw(), req.shot[1].seconds()), (None, Some(8.0)));
+        assert_eq!(req.effective_flash_hold_seconds(), TACTICAL_FLASH_HOLD_SECONDS);
+        assert!(req.show_players_enabled());
+        assert!(req.xray_players_enabled());
+        assert!(req.show_hud_enabled());
+
+        // Custom OrbitPoint (height up to 2500, fov 20..=110) on a throw-less scene
+        let empty_scene = serde_json::json!({"map": "de_mirage"});
+        let custom_orbit = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": empty_scene,
+            "shot": [{"move": "orbit_point", "focus": [0, 0, 0], "radius": 900, "height": 2500, "seconds": 12, "degrees": -45, "start_degrees": 135, "fov": 60}]
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(custom_orbit.effective_flash_hold_seconds(), 0.0);
+        assert!(!custom_orbit.show_players_enabled());
+        assert!(!custom_orbit.xray_players_enabled());
+        assert!(!custom_orbit.show_hud_enabled());
+        let plain_json = serde_json::to_string(&custom_orbit).unwrap();
+        assert!(!plain_json.contains("tactical") && !plain_json.contains("flash_hold_seconds") && !plain_json.contains("show_players") && !plain_json.contains("xray_players") && !plain_json.contains("show_hud"));
+
+        // Overview works on a throw-less scene when players exist and include_players is true
+        let players_only = serde_json::json!({
+            "map": "de_mirage",
+            "players": [{"name": "a", "side": "ct", "samples": [{"t": 0.0, "feet": [0, 0, 0], "pitch": 0, "yaw": 0}]}]
+        });
+        let ov_players = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": players_only,
+            "shot": [{"move": "overview", "height": 400, "radius": 700, "start_degrees": 20}]
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert!(ov_players.show_players_enabled());
+        assert!(!ov_players.show_hud_enabled());
+
+        // Explicit tactical overrides take precedence
+        let overridden = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "shot": [{"move": "overview", "throws": [0, 1], "include_players": false}],
+            "tactical": true,
+            "flash_hold_seconds": 3.5,
+            "show_players": false,
+            "xray_players": false,
+            "show_hud": false
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(overridden.effective_flash_hold_seconds(), 3.5);
+        assert!(!overridden.show_players_enabled());
+        assert!(!overridden.xray_players_enabled());
+        assert!(!overridden.show_hud_enabled());
+
+        // Non-tactical scene with round still enables HUD by default
+        let with_round = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "shot": [{"move": "overview"}]
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert!(with_round.show_hud_enabled());
+        assert!(!with_round.xray_players_enabled());
+
+        // Validation rejections
+        let bad = |val: serde_json::Value| serde_json::from_value::<VideoRequest>(val).unwrap().validated().unwrap_err().code;
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "orbit_point", "focus": [0,0,0], "fov": 15}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "orbit_point", "focus": [0,0,0], "fov": 120}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "orbit_point", "focus": [0,0,0], "height": 2600}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "orbit_point", "focus": [0,0,0], "radius": 10}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview", "throws": [5]}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": empty_scene, "shot": [{"move": "overview"}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": players_only, "shot": [{"move": "overview", "include_players": false}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview"}], "flash_hold_seconds": 10.5})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview"}], "flash_hold_seconds": -0.1})), "invalid_video");
+
+        let _ = schemars::schema_for!(VideoRequest);
     }
 }

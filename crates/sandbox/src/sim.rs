@@ -6,15 +6,16 @@
 //! What a frame of the scene draws is put together here too ([`show`]), for the window, `--render` and videos alike:
 //! every throw at its own time (seconds after its detonation), the arcs, the smokes and the strongest light.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec3;
-use nades_control::scene::{Click, Grenade, Movement, PlayerSample, SceneThrow};
+use nades_control::scene::{BombSample, BombState, Click, Grenade, Movement, PlayerSample, Scene, ScenePlayer, SceneThrow, Side};
 use nades_render::Gpu;
-use nades_render::map::{FrameEffects, Map, PointLight};
-use nades_render::smoke::{SmokeBlast, SmokeFrame};
-use nades_render::throw::Arc as ArcMesh;
+use nades_render::map::{FrameEffects, MAX_THROW_LIGHTS, Map, PointLight};
+use nades_render::smoke::{SmokeBlast, SmokeFrame, TINT_CT, TINT_NEUTRAL, TINT_T};
+use nades_render::throw::{Arc as ArcMesh, TacticalBomb, TacticalFlash, TacticalPlayer};
 use nades_scene::camera::{ShotCamera, View as CsView, angles_to, vertical_fov};
 use nades_scene::collider::Collider;
 
@@ -89,6 +90,9 @@ pub fn key(t: &SceneThrow) -> [u64; 2] {
     feed(t.movement as u64);
     feed(t.click as u64);
     feed(t.speed.map_or(u64::MAX, f64::to_bits));
+    feed(t.side.map_or(u64::MAX, |s| s as u64));
+    feed(t.effect_duration.map_or(u64::MAX, f64::to_bits));
+    feed(u64::from(t.ignites_ground()));
     if let Some(p) = &t.player {
         feed(1);
         feed(p.flight.len() as u64);
@@ -245,15 +249,27 @@ fn simulate_as(t: &SceneThrow, colliders: Option<&Colliders>, toward_sun: Option
     };
     let collider = colliders.map(|c| &c.sight);
     let det = path.detonation;
-    let cloud = match (t.grenade, collider) {
+    let mut cloud = match (t.grenade, collider) {
         (Grenade::Smoke, Some(c)) => fill_cloud(&nades_effects::smoke_grid(det.pos, c), det.pos),
         _ => None,
     };
-    let flames = match (t.grenade, collider) {
-        (Grenade::Molotov, Some(c)) => nades_effects::fire_flames_of(nades_scene::fire::FireKind::Molotov, det.pos, c),
-        (Grenade::Incendiary, Some(c)) => nades_effects::fire_flames_of(nades_scene::fire::FireKind::Incendiary, det.pos, c),
-        _ => Vec::new(),
+    if let (Some(c), Some(dur)) = (&mut cloud, t.effect_duration) {
+        c.hold_seconds = (dur - 2.5).max(0.5);
+    }
+    let mut flames = if t.ignites_ground() {
+        match (t.grenade, collider) {
+            (Grenade::Molotov, Some(c)) => nades_effects::fire_flames_of(nades_scene::fire::FireKind::Molotov, det.pos, c),
+            (Grenade::Incendiary, Some(c)) => nades_effects::fire_flames_of(nades_scene::fire::FireKind::Incendiary, det.pos, c),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
+    if let Some(dur) = t.effect_duration {
+        for f in &mut flames {
+            f.end = dur;
+        }
+    }
     let stage = build_stage(Simulated { grenade: drawn(t.grenade), thrower: thrower_eye(t), flight: path.points.clone(), release: release.t, detonation: (det.t, det.pos), cloud, flames });
     let volume = toward_sun.and_then(|sun| {
         let cloud = stage.cloud.as_ref()?;
@@ -371,12 +387,22 @@ pub mod views {
 /// A throw on the scene's clock: what it built and when it starts.
 pub type Placed = (Arc<Built>, f64);
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FrameOptions {
     pub accumulated: u32,
     pub lineup_flash: Option<usize>,
     /// The throw whose player the camera looks through: what they hold is drawn in their hands.
     pub pov: Option<usize>,
+    /// Enables mid-round tactical game-state visualization.
+    pub tactical: bool,
+    /// Seconds to keep recent flash detonations visible as 3D tactical markers (0 = disabled).
+    pub flash_hold_seconds: f64,
+    /// Draw 3D tactical players from the scene's `players` list.
+    pub show_players: bool,
+    /// Draw X-ray silhouettes for occluded players behind walls or smoke.
+    pub xray_players: bool,
+    /// Draw tactical HUD overlays (round pill, caption).
+    pub show_hud: bool,
 }
 
 /// The game's name for a grenade as an item.
@@ -527,16 +553,99 @@ fn cloud_blasts(cloud: &Cloud, cloud_id: u64, smoke_det: f64, smoke_end: f64, th
     (blasts, hits.len() as u32, sources, mask_key)
 }
 
-/// What `throws` show at `t` on the scene's clock, readied on `map` for a frame from `eye` into targets of `size`:
-/// each grenade in flight, its burst, its fire, its smoke (with active HE smoke-break cavities), and the strongest light.
+/// Distance in Hammer units within which a smoke cloud or detonation extinguishes an overlapping fire.
+const SMOKE_EXTINGUISH_RADIUS: f64 = 145.0;
+
+/// Earliest local time (seconds after the fire's detonation) at which an overlapping smoke in `throws` puts out
+/// `fire_throw` (detonating at `fire_start + det.t`), or `None` if no smoke extinguishes it. Skips fires that already
+/// carry an explicit recorded `effect_duration`.
+fn fire_extinguish_local(fire_throw: &Built, fire_start: f64, throws: &[Placed], collider: Option<&Collider>) -> Option<f64> {
+    if fire_throw.throw.effect_duration.is_some() {
+        return None;
+    }
+    let fire = fire_throw.stage.fire.as_ref()?;
+    let fire_det = fire_throw.detonates_at(fire_start);
+    let fire_end_scene = fire_det + fire.end;
+    let fire_centre = DVec3::from_array(fire.centre);
+    let clear = |a: DVec3, b: DVec3| collider.is_none_or(|c| c.clear_between(a, b));
+    let overlaps = |smoke_pos: DVec3, cloud: Option<&Cloud>| -> bool {
+        let from = smoke_pos + DVec3::Z * 12.0;
+        if smoke_pos.distance(fire_centre) <= SMOKE_EXTINGUISH_RADIUS && clear(from, fire_centre + DVec3::Z * 12.0) {
+            return true;
+        }
+        if fire.flames.iter().any(|f| {
+            let fp = DVec3::from_array(f.pos);
+            smoke_pos.distance(fp) <= SMOKE_EXTINGUISH_RADIUS && clear(from, fp + DVec3::Z * 12.0)
+        }) {
+            return true;
+        }
+        if let Some(cloud) = cloud {
+            let focus = cloud.focus();
+            if focus.distance(fire_centre) <= SMOKE_EXTINGUISH_RADIUS && clear(focus, fire_centre + DVec3::Z * 12.0) {
+                return true;
+            }
+        }
+        false
+    };
+    let mut earliest: Option<f64> = None;
+    for (s, smoke_start) in throws {
+        if s.throw.grenade != Grenade::Smoke {
+            continue;
+        }
+        let smoke_det = s.detonates_at(*smoke_start);
+        let smoke_end = s.ends_at(*smoke_start);
+        if smoke_det <= fire_end_scene && smoke_end > fire_det && overlaps(s.path.detonation.pos, s.stage.cloud.as_ref()) {
+            let ext = (smoke_det + 0.2 - fire_det).max(0.0);
+            if ext < fire.end {
+                earliest = Some(earliest.map_or(ext, |prev| prev.min(ext)));
+            }
+        }
+    }
+    earliest
+}
+
+/// What `throws`, `players` and `bomb` show at `t` on the scene's clock, readied on `map` for a frame from `eye` into
+/// targets of `size`: each grenade in flight, its burst, its fire (dynamically extinguished by overlapping smokes), its
+/// team-tinted smoke (with active HE smoke-break cavities), tactical 3D markers, and up to [`MAX_THROW_LIGHTS`] dynamic
+/// effect point lights.
 #[allow(clippy::too_many_arguments)]
-pub fn show(gpu: &Gpu, map: &mut Map, throws: &[Placed], collider: Option<&Collider>, t: f64, eye: &nades_render::View, size: (u32, u32), options: FrameOptions) -> FrameEffects {
+pub fn show(
+    gpu: &Gpu,
+    map: &mut Map,
+    throws: &[Placed],
+    players: &[ScenePlayer],
+    bomb: &[BombSample],
+    collider: Option<&Collider>,
+    t: f64,
+    eye: &nades_render::View,
+    size: (u32, u32),
+    options: FrameOptions,
+) -> FrameEffects {
     let accumulated = options.accumulated;
-    let moment: Vec<(&Stage, f64)> = throws.iter().map(|(b, start)| (&b.stage, b.local(*start, t))).collect();
-    let marker_moment: Vec<(&Stage, f64)> = moment.iter().enumerate().map(|(i, (stage, local))| {
-        let marker_time = if options.lineup_flash == Some(i) && stage.burst.is_some_and(|b| b.flash) { flash_marker_time(*local) } else { *local };
-        (*stage, marker_time)
-    }).collect();
+    let stages: Vec<Cow<'_, Stage>> = throws
+        .iter()
+        .map(|(b, start)| match fire_extinguish_local(b, *start, throws, collider) {
+            Some(cap_end) => {
+                let mut s = b.stage.clone();
+                if let Some(fire) = &s.fire {
+                    let capped = fire.capped(cap_end);
+                    s.duration = capped.lasts();
+                    s.fire = Some(capped);
+                }
+                Cow::Owned(s)
+            }
+            None => Cow::Borrowed(&b.stage),
+        })
+        .collect();
+    let moment: Vec<(&Stage, f64)> = throws.iter().zip(&stages).map(|((b, start), stage)| (stage.as_ref(), b.local(*start, t))).collect();
+    let marker_moment: Vec<(&Stage, f64)> = moment
+        .iter()
+        .enumerate()
+        .map(|(i, (stage, local))| {
+            let marker_time = if options.lineup_flash == Some(i) && stage.burst.is_some_and(|b| b.flash) { flash_marker_time(*local) } else { *local };
+            (*stage, marker_time)
+        })
+        .collect();
     if options.pov.is_some()
         && !map.throw.has_view_models()
         && let Some(models) = crate::assets::view_models()
@@ -545,6 +654,74 @@ pub fn show(gpu: &Gpu, map: &mut Map, throws: &[Placed], collider: Option<&Colli
     }
     map.throw.set_held(options.pov.and_then(|k| throws.get(k)).and_then(|(b, start)| held(&b.throw, t - b.releases_at(*start))));
     map.throw.set_moment(&gpu.device, &gpu.queue, &marker_moment, eye, size);
+
+    // 3D tactical players, bomb beacon, and lingering flash markers
+    let pov_info = options.pov.and_then(|k| throws.get(k)).map(|(b, start)| {
+        let track = b.throw.player.as_ref();
+        let name = track.and_then(|p| p.name.as_deref());
+        let side = track.and_then(|p| p.side);
+        let eye_pos = b.player_at(*start, t).map(|s| DVec3::from_array(s.feet) + DVec3::Z * s.eye);
+        (name, side, eye_pos)
+    });
+    let mut tactical_players = Vec::new();
+    if options.show_players && !players.is_empty() {
+        for p in players {
+            let Some(sample) = p.at(t) else { continue };
+            if let Some((pov_name, pov_side, pov_eye)) = pov_info {
+                let name_match = pov_name.is_some_and(|n| n == p.name && pov_side.is_none_or(|s| s == p.side));
+                let p_eye = DVec3::from_array(sample.feet) + DVec3::Z * sample.eye;
+                let near_eye = pov_eye.is_some_and(|e| e.distance(p_eye) < 16.0);
+                if name_match || near_eye {
+                    continue;
+                }
+            }
+            tactical_players.push(TacticalPlayer {
+                feet: DVec3::from_array(sample.feet),
+                eye_height: sample.eye,
+                pitch: sample.pitch,
+                yaw: sample.yaw,
+                is_ct: p.side == Side::Ct,
+                alive: sample.alive,
+                flashed: sample.flashed,
+                xray: options.xray_players,
+            });
+        }
+    }
+    let tactical_bomb = nades_control::scene::bomb_at(bomb, t).and_then(|b| match b.state {
+        BombState::Planted | BombState::Planting => Some(TacticalBomb {
+            pos: DVec3::from_array(b.pos),
+            planted: true,
+            dropped: false,
+            pulse: (t * 2.5).rem_euclid(1.0) as f32,
+        }),
+        BombState::Dropped => Some(TacticalBomb {
+            pos: DVec3::from_array(b.pos),
+            planted: false,
+            dropped: true,
+            pulse: (t * 2.5).rem_euclid(1.0) as f32,
+        }),
+        BombState::Carried | BombState::Defused | BombState::Exploded => None,
+    });
+    let mut tactical_flashes = Vec::new();
+    if options.flash_hold_seconds > 0.0 {
+        for (i, (b, start)) in throws.iter().enumerate() {
+            if options.lineup_flash == Some(i) {
+                continue;
+            }
+            let Some(burst) = b.stage.burst.filter(|burst| burst.flash) else { continue };
+            let local = b.local(*start, t);
+            if 0.0 <= local && local <= options.flash_hold_seconds {
+                tactical_flashes.push(TacticalFlash {
+                    pos: burst.at,
+                    age: local as f32,
+                    hold_seconds: options.flash_hold_seconds as f32,
+                    is_ct: b.throw.effective_side().map(|s| s == Side::Ct),
+                });
+            }
+        }
+    }
+    map.throw.set_tactical(&gpu.device, &gpu.queue, &tactical_players, tactical_bomb, &tactical_flashes);
+
     let mut pending_masks: Vec<(u64, u64, &Cloud, Vec<BlastSource>)> = Vec::new();
     let clouds: Vec<(u64, &Cloud, &[u8], Option<SmokeFrame>)> = throws
         .iter()
@@ -556,7 +733,12 @@ pub fn show(gpu: &Gpu, map: &mut Map, throws: &[Placed], collider: Option<&Colli
                 if mask_key != 0 {
                     pending_masks.push((b.id, mask_key, cloud, sources));
                 }
-                SmokeFrame { seconds: local as f32, fade: cloud.fade_at(local) as f32, accumulated, blasts, blast_count, mask_key }
+                let tint = match b.throw.effective_side() {
+                    Some(Side::T) => TINT_T,
+                    Some(Side::Ct) => TINT_CT,
+                    None => TINT_NEUTRAL,
+                };
+                SmokeFrame { seconds: local as f32, fade: cloud.fade_at(local) as f32, accumulated, blasts, blast_count, mask_key, tint }
             });
             Some((b.id, cloud, volume, frame))
         })
@@ -568,12 +750,21 @@ pub fn show(gpu: &Gpu, map: &mut Map, throws: &[Placed], collider: Option<&Colli
             map.composite.set_cloud_mask(&gpu.device, &gpu.queue, cloud_id, mask_key, &mask);
         }
     }
-    let light = moment
-        .iter()
-        .filter_map(|(stage, local)| stage.light_at(*local))
-        .max_by(|a, b| a.intensity.total_cmp(&b.intensity))
-        .map(|l| PointLight { at: glam::Vec3::new(l.at.x as f32, l.at.y as f32, l.at.z as f32), color: l.color.map(|c| c as f32), intensity: l.intensity as f32, distance: l.distance as f32, decay: l.decay as f32 });
-    FrameEffects { light, accumulated }
+    let mut raw_lights: Vec<nades_scene::stage::Light> = moment.iter().filter_map(|(stage, local)| stage.light_at(*local)).collect();
+    raw_lights.sort_by(|a, b| b.intensity.total_cmp(&a.intensity));
+    raw_lights.truncate(MAX_THROW_LIGHTS);
+    let lights: Vec<PointLight> = raw_lights
+        .into_iter()
+        .map(|l| PointLight {
+            at: glam::Vec3::new(l.at.x as f32, l.at.y as f32, l.at.z as f32),
+            color: l.color.map(|c| c as f32),
+            intensity: l.intensity as f32,
+            distance: l.distance as f32,
+            decay: l.decay as f32,
+        })
+        .collect();
+    let light = lights.first().copied();
+    FrameEffects { light, lights, accumulated }
 }
 
 /// Whether a smoke shows at `t`: a still picture of it averages jittered frames.
@@ -626,6 +817,61 @@ pub fn hud(throws: &[Placed], k: usize, t: f64, size: (u32, u32), crosshair: boo
     crate::hud::label(&mut rects, &label, size);
     if crosshair {
         rects.extend(crate::offscreen::crosshair_paints(size.0, size.1).map(|(at, color)| nades_render::hud::Rect { at: at.map(|v| v as f32), color, alpha: 1.0 }));
+    }
+    rects
+}
+
+/// Tactical mid-round HUD overlay for `scene` at `t` seen through `eye` into a frame `size` pixels across:
+/// top-center round/bomb/score/alive pill, projected 3D player nameplates (with `BLIND` badges), and bottom-left
+/// scenario caption.
+pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32, u32), show_players: bool, show_hud: bool) -> Vec<nades_render::hud::Rect> {
+    let mut rects = Vec::new();
+    if show_hud && (scene.round.is_some() || !scene.players.is_empty()) {
+        crate::hud::round_pill(&mut rects, scene.round.as_ref(), &scene.players, t, size);
+    }
+    if show_players && !scene.players.is_empty() {
+        let aspect = size.0 as f32 / size.1.max(1) as f32;
+        let vp = eye.view_proj(aspect) * nades_render::throw::source_to_scene();
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let u = (h / 720.0).max(0.5);
+        let margin_x = (16.0 * u).min(w * 0.2);
+        let margin_top = (44.0 * u).min(h * 0.2);
+        let margin_bottom = (16.0 * u).min(h * 0.2);
+        let mut plates = Vec::new();
+        for p in &scene.players {
+            let Some(sample) = p.at(t) else { continue };
+            if !sample.alive {
+                continue;
+            }
+            let head = glam::Vec4::new(sample.feet[0] as f32, sample.feet[1] as f32, (sample.feet[2] + sample.eye + 18.0) as f32, 1.0);
+            let clip = vp * head;
+            if clip.w <= 0.4 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            if !(0.0..1.0).contains(&ndc.z) {
+                continue;
+            }
+            let sx = (ndc.x * 0.5 + 0.5) * w;
+            let sy = (0.5 - ndc.y * 0.5) * h;
+            if sx >= margin_x && sx <= w - margin_x && sy >= margin_top && sy <= h - margin_bottom {
+                plates.push(crate::hud::Nameplate {
+                    name: p.name.clone(),
+                    health: sample.health,
+                    side: p.side,
+                    flashed: sample.flashed,
+                    screen_x: sx,
+                    screen_y: sy,
+                    depth: clip.w,
+                });
+            }
+        }
+        crate::hud::nameplates(&mut rects, plates, size);
+    }
+    if show_hud
+        && let Some(label) = scene.round.as_ref().and_then(|r| r.label.as_deref())
+    {
+        crate::hud::caption(&mut rects, label, size);
     }
     rects
 }
@@ -850,5 +1096,65 @@ mod tests {
         let (bm, cm, sm, _) = cloud_blasts(cloud, smoke.id, smoke_det, smoke_end, &many, late_t, true);
         assert_eq!((cm as usize, sm.len()), (MAX_BLASTS, MAX_BLASTS));
         assert!(bm.iter().any(|b| (b.elapsed - 0.5).abs() < 1e-3), "latest active HE must be included: {bm:?}");
+    }
+
+    #[test]
+    fn ignites_false_and_effect_duration_shape_fire_and_smoke_stages() {
+        let floor = Collider::new(vec![
+            [[-3000.0, -3000.0, 0.0], [3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0]],
+            [[-3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0], [-3000.0, 3000.0, 0.0]],
+        ]);
+        let colliders = Colliders { sight: floor.clone(), flight: floor };
+
+        let airburst = SceneThrow { ignites: Some(false), ..SceneThrow::new(Grenade::Molotov, [0.0, 0.0, 0.0], 15.0, 0.0) };
+        let b_air = simulate(&airburst, Some(&colliders), DVec3::Z);
+        assert!(b_air.stage.fire.is_none());
+        assert_eq!(b_air.report(0, 0.0).fire_flames, None);
+
+        let short_fire = SceneThrow { effect_duration: Some(2.77), ..SceneThrow::new(Grenade::Molotov, [0.0, 0.0, 0.0], 15.0, 0.0) };
+        let b_fire = simulate(&short_fire, Some(&colliders), DVec3::Z);
+        let fire = b_fire.stage.fire.as_ref().expect("fire ignites");
+        assert!((fire.end - 2.77).abs() < 1e-9);
+        assert!((b_fire.stage.duration - (2.77 + nades_scene::fire::AFTERMATH)).abs() < 1e-9);
+        assert!(fire.flames.iter().all(|f| (f.end - 2.77).abs() < 1e-9));
+
+        let short_smoke = SceneThrow { effect_duration: Some(12.0), ..SceneThrow::new(Grenade::Smoke, [0.0, 0.0, 0.0], 15.0, 0.0) };
+        let b_smoke = simulate(&short_smoke, Some(&colliders), DVec3::Z);
+        let cloud = b_smoke.stage.cloud.as_ref().expect("smoke cloud");
+        assert!((cloud.hold_seconds - 9.5).abs() < 1e-9);
+        assert!((b_smoke.stage.duration - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn simulated_smoke_dynamically_extinguishes_overlapping_fire_respecting_walls() {
+        let quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| [[a, b, c], [a, c, d]];
+        let mut tris = quad([-3000.0, -3000.0, 0.0], [3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0], [-3000.0, 3000.0, 0.0]).to_vec();
+        // Solid wall at y = 50 dividing y = 0 and y = 100
+        tris.extend(quad([-2000.0, 50.0, 0.0], [2000.0, 50.0, 0.0], [2000.0, 50.0, 300.0], [-2000.0, 50.0, 300.0]));
+        let collider = Collider::new(tris);
+        let colliders = Colliders { sight: collider.clone(), flight: collider.clone() };
+
+        let molly = Arc::new(simulate(&SceneThrow::new(Grenade::Molotov, [0.0, 0.0, 0.0], 25.0, 0.0), Some(&colliders), DVec3::Z));
+        let smoke_same = Arc::new(simulate(&SceneThrow::new(Grenade::Smoke, [0.0, 0.0, 0.0], 25.0, 0.0), Some(&colliders), DVec3::Z));
+        let smoke_behind_wall = Arc::new(simulate(&SceneThrow::new(Grenade::Smoke, [0.0, 100.0, 0.0], 25.0, 0.0), Some(&colliders), DVec3::Z));
+
+        let fire_det = molly.detonates_at(0.0);
+        let smoke_start = (fire_det + 2.0 - smoke_same.path.detonation.t).max(0.0);
+        let smoke_det = smoke_same.detonates_at(smoke_start);
+
+        // Open side: smoke extinguishes fire at (smoke_det + 0.2 - fire_det)
+        let placed_open: Vec<Placed> = vec![(molly.clone(), 0.0), (smoke_same.clone(), smoke_start)];
+        let ext = fire_extinguish_local(&molly, 0.0, &placed_open, Some(&collider)).expect("extinguished");
+        assert!((ext - (smoke_det + 0.2 - fire_det)).abs() < 1e-6);
+
+        // Across wall: smoke does NOT extinguish fire
+        let wall_start = (fire_det + 2.0 - smoke_behind_wall.path.detonation.t).max(0.0);
+        let placed_wall: Vec<Placed> = vec![(molly.clone(), 0.0), (smoke_behind_wall, wall_start)];
+        assert!(fire_extinguish_local(&molly, 0.0, &placed_wall, Some(&collider)).is_none());
+
+        // Explicit recorded effect_duration overrides dynamic extinguishment
+        let recorded_molly = Arc::new(simulate(&SceneThrow { effect_duration: Some(4.0), ..molly.throw.clone() }, Some(&colliders), DVec3::Z));
+        let placed_rec: Vec<Placed> = vec![(recorded_molly.clone(), 0.0), (smoke_same, smoke_start)];
+        assert!(fire_extinguish_local(&recorded_molly, 0.0, &placed_rec, Some(&collider)).is_none());
     }
 }

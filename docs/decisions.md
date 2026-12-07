@@ -2584,4 +2584,70 @@ fireball, dust, and spark sprites (issue #13).
     `nades-scene`), `cargo clippy --release --workspace --all-targets -- -D warnings`, `just format-check`,
     `just check-windows`, and `nv12_vs_ffmpeg` (0 byte diffs) all pass. `scene.rs` v1/v2 contract unchanged.
 
+## S77 · Mid-round CS2 game-state visualization (Scene v3, tactical layer, joint multi-smoke & fire depth ordering)
+
+Full mid-round CS2 game states — all 10 players with health/flashed/weapon tracks, C4 bomb state, round & bomb clocks,
+extinguished or unignited molotovs/incendiaries, overlapping multi-smoke walls, fire in front of smoke, multi-point
+dynamic throw lighting, and zone-level tactical cameras — are now first-class across `nades-control`, `nades-demo`,
+`nades-scene`, `nades-render`, `nades-sandbox`, and `nades-mcp` while preserving full backwards compatibility with Scene
+v1/v2 and keeping `nades-sandbox`/`nades-mcp` independent of `awpy` and `nades-demo`.
+
+- **Scene v3 & Tactical Video Contract (`crates/control/src/scene.rs`, `crates/control/src/video.rs`):**
+  - Bumped `nades_control::scene::VERSION` to `3` (reads v1–v3, refuses 0 or >3), raised `MAX_START = 200.0` and
+    `MAX_SAMPLES = 8192` to cover full CS2 rounds with post-plant play.
+  - Added per-throw optional `side: Option<Side>`, `effect_duration: Option<f64>` (`0..=60` s), and `ignites: Option<bool>`
+    (defaults to `true`) with helpers `effective_side()` and `ignites_ground()`.
+  - Added top-level optional `players: Vec<ScenePlayer>` (max 16; `WorldPlayerSample` with feet/eye/pitch/yaw/alive/health/flashed/weapon
+    and `ScenePlayer::at(t)`), `bomb: Vec<BombSample>` (max 4096; `BombState::{Carried, Dropped, Planting, Planted, Defused, Exploded}`
+    and `bomb_at(samples, t)`), and `round: Option<RoundMeta>` (`round_remaining(t)`, `bomb_remaining(t)`).
+  - Added `ShotMove::OrbitPoint` and `ShotMove::Overview` (both supporting throw-less player scenes) and optional
+    `tactical`, `flash_hold_seconds` (default 2.0 s when `tactical`), `show_players`, `xray_players`, and `show_hud`
+    fields on `VideoRequest`.
+- **Demo Extraction & Round/Window Export (`crates/demo/`):**
+  - Fixed incendiary vs molotov classification via `CMolotovProjectile::m_bIsIncGrenade`, matched fires 1-to-1 to
+    `awpy::Fire` to emit exact `effect_duration` (extinguished fires) or `ignites: Some(false)` (airburst / unignited),
+    recorded `awpy::Smoke` lifetimes (`effect_duration`), populated `side` on all throws, and disambiguated rounds.
+  - Added `nades-demo rounds <demo.dem> [--json]` and `nades-demo round <demo.dem> --round N [--at S|--from A --to B]`
+    producing compact Scene v3 files with all 10 players (16 Hz + exact state-change ticks for death, damage, weapon
+    switches, and flash-blind decay), bomb state transitions, and live round/score/team metadata.
+- **Renderer Upgrades (`crates/render/`):**
+  - **Multi-point dynamic lights (`MAX_THROW_LIGHTS = 8`):** `FrameEffects` carries up to 8 dynamic throw point lights
+    evaluated in `lighting.wgsl` (early-outing when `point_meta.x == 0`).
+  - **T vs CT smoke tinting:** `SmokeFrame.tint` applies subtle CS2 team color multipliers (`TINT_T = [1.05, 1.00, 0.92]`,
+    `TINT_CT = [0.92, 0.97, 1.05]`, `TINT_NEUTRAL = [1.0, 1.0, 1.0]`).
+  - **Joint multi-smoke raymarching (`smoke.rs`, `smoke_multi.wgsl`):** overlapping clouds are clustered into connected
+    components of up to `MAX_CLUSTER_CLOUDS = 4` and raymarched jointly in a single interleaved pass with density-weighted
+    order-independent shading, per-cloud tints and HE blast masks, eliminating overlap seams and orbit draw-order pops
+    while keeping standalone clouds on the fast `smoke.wgsl` path.
+  - **Fire-in-front-of-smoke & HE-hole depth ordering (`map.rs`, `post.rs`, `smoke.rs`, `throw.rs`):** smoke passes write
+    reversed-Z opaque-front depth (`R16Float` `SMOKE_DEPTH_FORMAT`, hardware `Max`, `0.0` in HE holes/open air); when
+    effects are present, `post.hdr` blits to `scene_resolved` and `ThrowLayer::draw_effects` runs post-smoke against
+    `max(scene_depth, smoke_depth)` with smooth 6 u feathering.
+  - **3D Tactical Markers & HUD Glyphs (`throw.rs`, `hud.rs`):** `ThrowLayer::set_tactical` draws alive player figures
+    (torso capsule, head sphere, facing cone, pulsing flashed halo crown), dead ground crosses, pulsing planted/dropped
+    bomb beacons + ground rings, fading 3D flash stars + shock-rings, and post-smoke `mesh_xray` silhouettes visible only
+    where occluded behind walls or thick smoke (so players visible through HE blast holes render solid). Extended `hud.rs`
+    5×7 font with punctuation glyphs.
+- **Simulator, Cameras, CLI & MCP (`crates/scene/`, `crates/sandbox/`, `crates/mcp/`):**
+  - **Fire extinguishment & dynamic smoke-extinguishes-fire (`crates/scene/src/fire.rs`, `crates/sandbox/src/sim.rs`):**
+    `ignites_ground() == false` skips fire generation (`stage.fire = None`); `effect_duration` sets flame/fire end
+    times (`stage.duration = dur + AFTERMATH`) and smoke `cloud.hold_seconds = (dur - 2.5).max(0.5)`. For simulated fires
+    without an explicit `effect_duration`, `sim::show()` dynamically checks overlapping active smokes within 145 u with
+    clear `Collider` LOS and caps the fire via `Fire::capped((smoke_det + 0.2 - fire_det).max(0.0))` before `set_moment`
+    and `light_at`.
+  - **Multi-lights, tints, tactical 3D & HUD (`sim.rs`, `hud.rs`, `offscreen.rs`, `app.rs`):** `sim::show()` sorts up to
+    8 active effect lights, tints smokes by `effective_side()`, feeds `ThrowLayer::set_tactical` (skipping the POV player
+    to avoid head-clipping), and `sim::tactical_hud()` renders the top-center round/bomb/score/alive pill, vertically
+    de-overlapped projected 3D player nameplates with `BLIND` badges, and bottom-left scenario caption.
+  - **Tactical cameras & CLI/MCP (`shot.rs`, `offscreen.rs`, `main.rs`, `crates/mcp/`):** implemented `ShotMove::OrbitPoint`
+    (with optional FOV and high-camera 6-axis wall clearance + LOS) and `ShotMove::Overview` (auto-framing throws + alive
+    players from an unobstructed elevated vantage), added `--tactical`, `--flash-hold`, `--players`/`--no-players`,
+    `--xray`/`--no-xray`, `--hud`/`--no-hud`, and `--frame-active` CLI flags, and exposed matching optional backwards-compatible
+    fields on MCP `video_render` (`VideoParams`) and `view_render` (`SceneShot`).
+  - **Agent workflow skill (`.agents/skills/game-state/SKILL.md`):** documents scouting tight simultaneous-utility
+    windows (`nades-demo rounds`/`round`, DuckDB `-dark-mode` tip), overview-first framing centered on the primary
+    utility landing zone, pre-video `--tactical` still checks, H.264 `yuv420p` rendering recipes, and the visual defect
+    checklist.
+
+
 

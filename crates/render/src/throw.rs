@@ -17,6 +17,7 @@ use wgpu::util::DeviceExt as _;
 
 use crate::map::DEPTH_FORMAT;
 use crate::post::HDR_FORMAT;
+use crate::smoke::SMOKE_DEPTH_FORMAT;
 use crate::view::{INCH, View};
 
 /// Hammer units (z up) into the scene's frame (glTF: metres, y up): x_scene = y·inch, y_scene = z·inch, z_scene = x·inch.
@@ -234,6 +235,109 @@ impl Meshes {
             }
         }
     }
+
+    /// A closed cone from `base` (radius `base_radius`) to `tip`, with outward-facing normals.
+    fn cone(&mut self, base: Vec3, tip: Vec3, base_radius: f32, sides: usize, color: [f32; 4], params: [f32; 2]) {
+        let axis = tip - base;
+        let len = axis.length();
+        if len < 1e-4 || sides < 3 {
+            return;
+        }
+        let t = axis / len;
+        let least = if t.x.abs() <= t.y.abs() && t.x.abs() <= t.z.abs() {
+            Vec3::X
+        } else if t.y.abs() <= t.z.abs() {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        };
+        let n = t.cross(least).normalize_or(Vec3::Y);
+        let b = t.cross(n).normalize_or(Vec3::Z);
+        let slope = base_radius / len;
+        let ring: Vec<(Vec3, Vec3)> = (0..=sides)
+            .map(|k| {
+                let a = (k % sides) as f32 / sides as f32 * std::f32::consts::TAU;
+                let radial = n * a.cos() + b * a.sin();
+                (base + radial * base_radius, (radial + t * slope).normalize_or(radial))
+            })
+            .collect();
+        for k in 0..sides {
+            let (p0, n0) = ring[k];
+            let (p1, n1) = ring[k + 1];
+            let nt = (n0 + n1).normalize_or(t);
+            self.push([p0, p1, tip], [n0, n1, nt], color, params);
+            self.push([base, p1, p0], [-t; 3], color, params);
+        }
+    }
+
+    /// A closed horizontal or oriented torus ring centered at `centre` with axis `normal`.
+    #[allow(clippy::too_many_arguments)]
+    fn ring(&mut self, centre: Vec3, normal: Vec3, major_radius: f32, tube_radius: f32, segments: usize, sides: usize, color: [f32; 4], params: [f32; 2]) {
+        if segments < 3 || major_radius <= 0.0 || tube_radius <= 0.0 {
+            return;
+        }
+        let axis = normal.normalize_or(Vec3::Z);
+        let least = if axis.x.abs() <= axis.y.abs() && axis.x.abs() <= axis.z.abs() {
+            Vec3::X
+        } else if axis.y.abs() <= axis.z.abs() {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        };
+        let u = axis.cross(least).normalize_or(Vec3::X);
+        let v = axis.cross(u).normalize_or(Vec3::Y);
+        let centres: Vec<Vec3> = (0..=segments)
+            .map(|i| {
+                let a = (i % segments) as f32 / segments as f32 * std::f32::consts::TAU;
+                centre + (u * a.cos() + v * a.sin()) * major_radius
+            })
+            .collect();
+        self.tube(&centres, tube_radius, sides, color, params);
+    }
+
+    /// An 8-faced vertical diamond/octahedron beacon centered at `centre`.
+    fn diamond(&mut self, centre: Vec3, radius: f32, half_height: f32, color: [f32; 4], params: [f32; 2]) {
+        let eq = [
+            centre + Vec3::new(radius, 0.0, 0.0),
+            centre + Vec3::new(0.0, radius, 0.0),
+            centre + Vec3::new(-radius, 0.0, 0.0),
+            centre + Vec3::new(0.0, -radius, 0.0),
+        ];
+        let top = centre + Vec3::new(0.0, 0.0, half_height);
+        let bot = centre + Vec3::new(0.0, 0.0, -half_height);
+        for k in 0..4 {
+            let (e0, e1) = (eq[k], eq[(k + 1) % 4]);
+            let nt = (e1 - e0).cross(top - e0).normalize_or(Vec3::Z);
+            self.push([e0, e1, top], [nt; 3], color, params);
+            let nb = (e0 - e1).cross(bot - e1).normalize_or(Vec3::NEG_Z);
+            self.push([e1, e0, bot], [nb; 3], color, params);
+        }
+    }
+
+    /// A flat oriented rectangular bar on the horizontal plane (used for dead-player ground markers).
+    #[allow(clippy::too_many_arguments)]
+    fn flat_bar(&mut self, centre: Vec3, dir: Vec3, length: f32, width: f32, height: f32, color: [f32; 4], params: [f32; 2]) {
+        let u = Vec3::new(dir.x, dir.y, 0.0).normalize_or(Vec3::X);
+        let v = Vec3::Z.cross(u).normalize_or(Vec3::Y);
+        let w = Vec3::Z;
+        let (hl, hw, hh) = (length * 0.5, width * 0.5, height * 0.5);
+        let pt = |su: f32, sv: f32, sw: f32| centre + u * (su * hl) + v * (sv * hw) + w * (sw * hh);
+        let faces = [
+            ([pt(-1.0, -1.0, 1.0), pt(1.0, -1.0, 1.0), pt(1.0, 1.0, 1.0), pt(-1.0, 1.0, 1.0)], w),
+            ([pt(-1.0, 1.0, -1.0), pt(1.0, 1.0, -1.0), pt(1.0, -1.0, -1.0), pt(-1.0, -1.0, -1.0)], -w),
+            ([pt(1.0, -1.0, -1.0), pt(1.0, 1.0, -1.0), pt(1.0, 1.0, 1.0), pt(1.0, -1.0, 1.0)], u),
+            ([pt(-1.0, 1.0, -1.0), pt(-1.0, -1.0, -1.0), pt(-1.0, -1.0, 1.0), pt(-1.0, 1.0, 1.0)], -u),
+            ([pt(-1.0, 1.0, -1.0), pt(1.0, 1.0, -1.0), pt(1.0, 1.0, 1.0), pt(-1.0, 1.0, 1.0)], v),
+            ([pt(1.0, -1.0, -1.0), pt(-1.0, -1.0, -1.0), pt(-1.0, -1.0, 1.0), pt(1.0, -1.0, 1.0)], -v),
+        ];
+        for (mut q, n) in faces {
+            if (q[1] - q[0]).cross(q[2] - q[0]).dot(n) < 0.0 {
+                q.reverse();
+            }
+            self.push([q[0], q[1], q[2]], [n; 3], color, params);
+            self.push([q[0], q[2], q[3]], [n; 3], color, params);
+        }
+    }
 }
 
 /// A normal and binormal along a polyline, carried from point to point without twisting (three's
@@ -339,6 +443,14 @@ fn model_name(grenade: nades_scene::stage::Grenade) -> &'static str {
 
 fn rgba(rgb: [f64; 3], a: f32) -> [f32; 4] {
     [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, a]
+}
+
+fn srgb_channel(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn srgb(rgb: [f32; 3], a: f32) -> [f32; 4] {
+    [srgb_channel(rgb[0]), srgb_channel(rgb[1]), srgb_channel(rgb[2]), a]
 }
 
 fn v3(p: DVec3) -> Vec3 {
@@ -520,6 +632,53 @@ pub struct Arc {
     pub strong: bool,
 }
 
+/// One player drawn as a 3D tactical figure (no `nades-control` dependency).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TacticalPlayer {
+    /// Feet position in Hammer units (z up).
+    pub feet: DVec3,
+    /// Eye height above `feet` (e.g. 64.0 standing, 46.0 crouched).
+    pub eye_height: f64,
+    /// CS2 look pitch in degrees (positive looking down).
+    pub pitch: f64,
+    /// CS2 look yaw in degrees (0 = +x, 90 = +y).
+    pub yaw: f64,
+    /// `true` for CT (crisp blue), `false` for T (warm gold).
+    pub is_ct: bool,
+    /// `true` draws the 3D standing/crouched figure; `false` draws a subtle ground cross at `feet`.
+    pub alive: bool,
+    /// Remaining blind seconds (`0..=5`; `> 0.1` draws a pulsing white-yellow halo crown above head).
+    pub flashed: f32,
+    /// When `true`, emits a faint X-ray silhouette visible through walls and thick smoke walls.
+    pub xray: bool,
+}
+
+/// The C4 bomb drawn in 3D tactical mode (planted or dropped).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TacticalBomb {
+    /// World position in Hammer units (z up).
+    pub pos: DVec3,
+    /// `true` when planted (larger pulsing ground ring + bright beacon).
+    pub planted: bool,
+    /// `true` when dropped on the ground (compact pulsing beacon).
+    pub dropped: bool,
+    /// Animation phase in `0..1` driving the beacon pulse.
+    pub pulse: f32,
+}
+
+/// A recently detonated flashbang kept visible for `hold_seconds` in tactical stills/videos.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TacticalFlash {
+    /// Detonation position in Hammer units (z up).
+    pub pos: DVec3,
+    /// Seconds elapsed since detonation (`0.0..hold_seconds`).
+    pub age: f32,
+    /// Total hold duration in seconds over which the star and shock-ring fade out.
+    pub hold_seconds: f32,
+    /// Optional throwing side (`Some(true)` = CT blue tint, `Some(false)` = T gold tint, `None` = neutral).
+    pub is_ct: Option<bool>,
+}
+
 /// Pipelines, layouts, samplers and static textures shared across every resident map's [`ThrowLayer`].
 pub struct SharedThrow {
     group_layout: wgpu::BindGroupLayout,
@@ -531,6 +690,8 @@ pub struct SharedThrow {
     flash_outline: wgpu::RenderPipeline,
     mesh_tube: wgpu::RenderPipeline,
     mesh_overlay: wgpu::RenderPipeline,
+    mesh_depth_tested: wgpu::RenderPipeline,
+    mesh_xray: wgpu::RenderPipeline,
     glow: wgpu::RenderPipeline,
     sprite: wgpu::RenderPipeline,
     patch: wgpu::RenderPipeline,
@@ -539,6 +700,7 @@ pub struct SharedThrow {
     noise: wgpu::TextureView,
     palette: wgpu::TextureView,
     blank: wgpu::TextureView,
+    zero_smoke_depth: wgpu::TextureView,
     repeated: wgpu::Sampler,
     clamped: wgpu::Sampler,
 }
@@ -573,12 +735,20 @@ impl SharedThrow {
         });
         let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("throw depth"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                count: None,
-            }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+            ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("throw"), bind_group_layouts: &[Some(&group_layout)], immediate_size: 0 });
         let depth_reading = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("throw effects"), bind_group_layouts: &[Some(&group_layout), Some(&depth_layout)], immediate_size: 0 });
@@ -679,6 +849,8 @@ impl SharedThrow {
         let flash_outline = pipeline("flash outline", &layout, "flash_vertex", "mesh", &flash_buffers, None, Some((true, GreaterEqual)), Some(wgpu::Face::Front), msaa_samples);
         let mesh_tube = pipeline("throw tube", &layout, "mesh_vertex", "mesh", &mesh_buffers, Some(over), Some((false, GreaterEqual)), Some(wgpu::Face::Back), msaa_samples);
         let mesh_overlay = pipeline("throw overlay", &layout, "mesh_vertex", "mesh", &mesh_buffers, Some(over), Some((false, Always)), Some(wgpu::Face::Back), msaa_samples);
+        let mesh_depth_tested = pipeline("tactical translucent", &depth_reading, "mesh_vertex", "mesh_depth_tested", &mesh_buffers, Some(over), None, Some(wgpu::Face::Back), 1);
+        let mesh_xray = pipeline("tactical xray", &depth_reading, "mesh_vertex", "mesh_xray", &mesh_buffers, Some(over), None, Some(wgpu::Face::Back), 1);
         let glow = pipeline("throw glow", &layout, "glow_vertex", "glow", &glow_buffers, Some(add), Some((false, GreaterEqual)), None, msaa_samples);
         let sprite = pipeline("fire sprites", &depth_reading, "sprite_vertex", "sprite", &sprite_buffers, Some(premultiplied), None, None, 1);
         let patch = pipeline("fire ground", &depth_reading, "patch_vertex", "fire_patch", &patch_buffers, Some(premultiplied), None, None, 1);
@@ -686,6 +858,23 @@ impl SharedThrow {
         let noise = mipmapped(device, queue, "fire noise", &noise, (128, 128), &mips_below(&noise, (128, 128), true)).create_view(&Default::default());
         let palette = texture_2d(device, queue, "fire palette", &fire::palette(), (fire::PALETTE_WIDTH as u32, 6));
         let blank = texture_2d(device, queue, "no flipbook", &[0; 4], (1, 1));
+        let zero_smoke_depth = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("no smoke depth"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: SMOKE_DEPTH_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[0u8; 2],
+            )
+            .create_view(&Default::default());
         let repeated = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("throw repeat"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -696,7 +885,7 @@ impl SharedThrow {
             ..Default::default()
         });
         let clamped = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("throw clamp"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
-        Self { group_layout, depth_layout, model_layout, vm_layout, mesh_opaque, flash_opaque, flash_outline, mesh_tube, mesh_overlay, glow, sprite, patch, model, view_model, noise, palette, blank, repeated, clamped }
+        Self { group_layout, depth_layout, model_layout, vm_layout, mesh_opaque, flash_opaque, flash_outline, mesh_tube, mesh_overlay, mesh_depth_tested, mesh_xray, glow, sprite, patch, model, view_model, noise, palette, blank, zero_smoke_depth, repeated, clamped }
     }
 }
 
@@ -736,6 +925,13 @@ pub struct ThrowLayer {
     /// The incendiaries: their own frame values and flipbooks, beside the molotovs the main group binds.
     second: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     second_sprites: Option<(wgpu::Buffer, u32)>,
+    /// Tactical game-state geometry (players, flashed crowns, dead crosses, bomb beacon, lingering flash markers),
+    /// kept separate from `set_moment`'s buffers so either can be updated independently.
+    tactical_opaque: Option<(wgpu::Buffer, u32)>,
+    tactical_translucent: Option<(wgpu::Buffer, u32)>,
+    tactical_xray: Option<(wgpu::Buffer, u32)>,
+    tactical_glows: Option<(wgpu::Buffer, u32)>,
+    tactical_flashes: Option<(wgpu::Buffer, u32)>,
 }
 
 /// The throw's draws read the scene's depth through this, one per frame size.
@@ -800,6 +996,11 @@ impl ThrowLayer {
             toward_sun: Vec3::Z,
             second: None,
             second_sprites: None,
+            tactical_opaque: None,
+            tactical_translucent: None,
+            tactical_xray: None,
+            tactical_glows: None,
+            tactical_flashes: None,
         }
     }
 
@@ -836,9 +1037,23 @@ impl ThrowLayer {
         })
     }
 
-    /// The per-size bind group: the scene's depth, which the fire reads.
+    /// The per-size bind group: the scene's depth (plus a 1×1 zero smoke depth placeholder), for when no smoke ran.
     pub fn targets(&self, device: &wgpu::Device, depth: &wgpu::TextureView) -> ThrowTargets {
-        ThrowTargets { depth: device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("throw depth"), layout: &self.shared.depth_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }] }) }
+        self.targets_with_smoke(device, depth, &self.shared.zero_smoke_depth)
+    }
+
+    /// The per-size bind group combining `depth` and `smoke_depth` for post-smoke fire and tactical X-ray passes.
+    pub fn targets_with_smoke(&self, device: &wgpu::Device, depth: &wgpu::TextureView, smoke_depth: &wgpu::TextureView) -> ThrowTargets {
+        ThrowTargets {
+            depth: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("throw depth"),
+                layout: &self.shared.depth_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(smoke_depth) },
+                ],
+            }),
+        }
     }
 
     /// Plays the fire's flipbooks (on the GPU already, [`Flipbooks::upload`]) in the fires shown from now on.
@@ -1115,6 +1330,46 @@ impl ThrowLayer {
         self.second_sprites = upload(device, queue, self.second_sprites.take(), "fire sprites (incendiary)", &incendiary);
     }
 
+    /// Uploads 3D tactical game-state markers: alive/dead players (with facing cones, flashed crowns, and optional
+    /// wall/smoke X-ray silhouettes), planted/dropped bomb beacon, and lingering tactical flash stars + shock-rings.
+    /// Passing empty slices and `None` clears all tactical draws with zero GPU allocations or draw overhead.
+    pub fn set_tactical(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, players: &[TacticalPlayer], bomb: Option<TacticalBomb>, flashes: &[TacticalFlash]) {
+        if players.is_empty() && bomb.is_none() && flashes.is_empty() {
+            if let Some((_, n)) = &mut self.tactical_opaque {
+                *n = 0;
+            }
+            if let Some((_, n)) = &mut self.tactical_translucent {
+                *n = 0;
+            }
+            if let Some((_, n)) = &mut self.tactical_xray {
+                *n = 0;
+            }
+            if let Some((_, n)) = &mut self.tactical_glows {
+                *n = 0;
+            }
+            if let Some((_, n)) = &mut self.tactical_flashes {
+                *n = 0;
+            }
+            return;
+        }
+        let mut opaque = Meshes::default();
+        let mut translucent = Meshes::default();
+        let mut xray = Meshes::default();
+        let mut glows = Vec::new();
+        let mut flash_instances = Vec::new();
+
+        build_tactical_geometry(players, bomb, flashes, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_instances);
+
+        if !flash_instances.is_empty() && self.flash_meshes.is_none() {
+            self.flash_meshes = Some(build_flash_meshes(device));
+        }
+        self.tactical_opaque = upload(device, queue, self.tactical_opaque.take(), "tactical opaque", &opaque.vertices);
+        self.tactical_translucent = upload(device, queue, self.tactical_translucent.take(), "tactical translucent", &translucent.vertices);
+        self.tactical_xray = upload(device, queue, self.tactical_xray.take(), "tactical xray", &xray.vertices);
+        self.tactical_glows = upload(device, queue, self.tactical_glows.take(), "tactical glows", &glows);
+        self.tactical_flashes = upload(device, queue, self.tactical_flashes.take(), "tactical flashes", &flash_instances);
+    }
+
     /// The draws in the map's pass, over its depth: the arcs' marks, the grenades, the tubes, the bursts, then the tubes'
     /// faint copies over everything.
     pub fn draw_scene(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -1164,7 +1419,21 @@ impl ThrowLayer {
             pass.set_vertex_buffer(0, meshes.star.slice(..));
             pass.draw(0..meshes.count, 0..*count);
         }
+        if let (Some(meshes), Some((instances, count))) = (&self.flash_meshes, self.tactical_flashes.as_ref().filter(|(_, n)| *n > 0)) {
+            pass.set_vertex_buffer(1, instances.slice(..));
+            pass.set_pipeline(&self.shared.flash_outline);
+            pass.set_vertex_buffer(0, meshes.outline.slice(..));
+            pass.draw(0..meshes.count, 0..*count);
+            pass.set_pipeline(&self.shared.flash_opaque);
+            pass.set_vertex_buffer(0, meshes.star.slice(..));
+            pass.draw(0..meshes.count, 0..*count);
+        }
         if let Some((buffer, count)) = self.moving.as_ref().filter(|(_, n)| *n > 0) {
+            pass.set_pipeline(&self.shared.mesh_opaque);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+        if let Some((buffer, count)) = self.tactical_opaque.as_ref().filter(|(_, n)| *n > 0) {
             pass.set_pipeline(&self.shared.mesh_opaque);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..*count, 0..1);
@@ -1181,6 +1450,11 @@ impl ThrowLayer {
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..*count);
         }
+        if let Some((buffer, count)) = self.tactical_glows.as_ref().filter(|(_, n)| *n > 0) {
+            pass.set_pipeline(&self.shared.glow);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..6, 0..*count);
+        }
         if let Some(arcs) = &self.arcs
             && !arcs.overlay.is_empty()
         {
@@ -1190,21 +1464,26 @@ impl ThrowLayer {
         }
     }
 
-    /// Whether `draw_scene` writes to the depth buffer this frame (arc marks, grenades, viewmodel, or flash stars).
+    /// Whether `draw_scene` writes to the depth buffer this frame (arc marks, grenades, viewmodel, flash stars, or tactical players/bomb).
     pub fn writes_depth(&self) -> bool {
         self.arcs.as_ref().is_some_and(|a| !a.opaque.is_empty())
             || self.model_instances.as_ref().is_some_and(|(_, n)| *n > 0)
             || !self.held_drawn.is_empty()
             || self.flashes.as_ref().is_some_and(|(_, n)| *n > 0)
+            || self.tactical_flashes.as_ref().is_some_and(|(_, n)| *n > 0)
             || self.moving.as_ref().is_some_and(|(_, n)| *n > 0)
+            || self.tactical_opaque.as_ref().is_some_and(|(_, n)| *n > 0)
     }
 
-    /// Whether the effects pass has anything of the throw's to draw.
+    /// Whether the depth-reading effects pass (fire, tactical rings, tactical X-ray) has anything to draw.
     pub fn has_effects(&self) -> bool {
-        [&self.sprites, &self.patches, &self.second_sprites].iter().any(|b| b.as_ref().is_some_and(|(_, n)| *n > 0))
+        [&self.sprites, &self.patches, &self.second_sprites, &self.tactical_translucent, &self.tactical_xray]
+            .iter()
+            .any(|b| b.as_ref().is_some_and(|(_, n)| *n > 0))
     }
 
-    /// The draws in the effects pass, which read the scene's depth: the fire's ground, then its sprites.
+    /// The draws in the depth-reading effects pass (reading `max(scene_depth, smoke_depth)`): fire ground patches,
+    /// fire & HE burst sprites, depth-tested tactical rings, and occluded tactical X-ray silhouettes.
     pub fn draw_effects(&self, pass: &mut wgpu::RenderPass<'_>, targets: &ThrowTargets) {
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_bind_group(1, &targets.depth, &[]);
@@ -1219,12 +1498,166 @@ impl ThrowLayer {
             pass.draw(0..6, 0..*count);
         }
         // the incendiaries, with their own flipbooks
+        let mut rebound = false;
         if let (Some((buffer, count)), Some((_, group))) = (self.second_sprites.as_ref().filter(|(_, n)| *n > 0), &self.second) {
             pass.set_bind_group(0, group, &[]);
             pass.set_pipeline(&self.shared.sprite);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..*count);
+            rebound = true;
         }
+        let has_trans = self.tactical_translucent.as_ref().is_some_and(|(_, n)| *n > 0);
+        let has_xray = self.tactical_xray.as_ref().is_some_and(|(_, n)| *n > 0);
+        if rebound && (has_trans || has_xray) {
+            pass.set_bind_group(0, &self.group, &[]);
+        }
+        if let Some((buffer, count)) = self.tactical_translucent.as_ref().filter(|(_, n)| *n > 0) {
+            pass.set_pipeline(&self.shared.mesh_depth_tested);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+        if let Some((buffer, count)) = self.tactical_xray.as_ref().filter(|(_, n)| *n > 0) {
+            pass.set_pipeline(&self.shared.mesh_xray);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+    }
+}
+
+/// Populates 3D tactical meshes, glows, and flash instances from tactical players, bomb, and recent flashes.
+#[allow(clippy::too_many_arguments)]
+fn build_tactical_geometry(
+    players: &[TacticalPlayer],
+    bomb: Option<TacticalBomb>,
+    flashes: &[TacticalFlash],
+    opaque: &mut Meshes,
+    translucent: &mut Meshes,
+    xray: &mut Meshes,
+    glows: &mut Vec<GlowInstance>,
+    flash_instances: &mut Vec<FlashInstance>,
+) {
+    const T_SRGB: [f32; 3] = [0.95, 0.62, 0.14];
+    const CT_SRGB: [f32; 3] = [0.22, 0.56, 0.96];
+    const T_DEAD_SRGB: [f32; 3] = [0.42, 0.25, 0.08];
+    const CT_DEAD_SRGB: [f32; 3] = [0.12, 0.26, 0.46];
+
+    for p in players {
+        let feet = v3(p.feet);
+        if p.alive {
+            let team = if p.is_ct { CT_SRGB } else { T_SRGB };
+            let body_col = srgb(team, 1.0);
+            let cone_srgb = [0.75 + 0.25 * team[0], 0.75 + 0.25 * team[1], 0.75 + 0.25 * team[2]];
+            let cone_col = srgb(cone_srgb, 1.0);
+
+            let eye_h = (p.eye_height as f32).clamp(24.0, 96.0);
+            let eye = feet + Vec3::new(0.0, 0.0, eye_h);
+            let z_lo = feet.z + 6.0;
+            let z_hi = (feet.z + eye_h - 10.0).max(z_lo + 4.0);
+            let torso_radius = 9.5;
+            let torso_centre = Vec3::new(feet.x, feet.y, (z_lo + z_hi) * 0.5);
+            let torso_length = (z_hi - z_lo - 2.0 * torso_radius).max(0.0);
+
+            opaque.ellipsoid(torso_centre, torso_radius, torso_length, Mat4::IDENTITY, body_col, [1.0, 0.0]);
+            opaque.sphere(eye, 7.5, body_col, [1.0, 0.0]);
+
+            let (pitch_r, yaw_r) = ((p.pitch as f32).to_radians(), (p.yaw as f32).to_radians());
+            let dir = Vec3::new(pitch_r.cos() * yaw_r.cos(), pitch_r.cos() * yaw_r.sin(), -pitch_r.sin()).normalize_or(Vec3::X);
+            let cone_base = eye + dir * 6.0;
+            let cone_tip = eye + dir * 50.0;
+            opaque.cone(cone_base, cone_tip, 2.8, 10, cone_col, [0.0, 0.0]);
+
+            if p.xray {
+                let x_body = srgb(team, 0.26);
+                let x_cone = srgb(cone_srgb, 0.30);
+                xray.ellipsoid(torso_centre, torso_radius, torso_length, Mat4::IDENTITY, x_body, [1.0, 0.0]);
+                xray.sphere(eye, 7.5, x_body, [1.0, 0.0]);
+                xray.cone(cone_base, cone_tip, 2.8, 10, x_cone, [0.0, 0.0]);
+            }
+
+            if p.flashed > 0.1 {
+                let strength = (p.flashed / 1.5).clamp(0.25, 1.0);
+                let pulse = 0.78 + 0.22 * (p.flashed * 10.0).sin().abs();
+                let halo_pos = eye + Vec3::new(0.0, 0.0, 14.0);
+                let halo_tube = 1.4 + 0.5 * strength;
+                let halo_col = [3.2 * pulse, 2.7 * pulse, 0.7 * pulse, 1.0];
+                opaque.ring(halo_pos, Vec3::Z, 10.5, halo_tube, 20, 6, halo_col, [0.0, 0.0]);
+                if p.xray {
+                    let x_halo = [2.6 * pulse, 2.2 * pulse, 0.6 * pulse, 0.55 * strength];
+                    xray.ring(halo_pos, Vec3::Z, 10.5, halo_tube, 20, 6, x_halo, [0.0, 0.0]);
+                }
+            }
+        } else {
+            let dead_col = srgb(if p.is_ct { CT_DEAD_SRGB } else { T_DEAD_SRGB }, 1.0);
+            let at = feet + Vec3::new(0.0, 0.0, 1.5);
+            opaque.flat_bar(at, Vec3::new(1.0, 1.0, 0.0), 22.0, 3.2, 1.2, dead_col, [1.0, 0.0]);
+            opaque.flat_bar(at, Vec3::new(1.0, -1.0, 0.0), 22.0, 3.2, 1.2, dead_col, [1.0, 0.0]);
+        }
+    }
+
+    if let Some(b) = bomb
+        && (b.planted || b.dropped)
+    {
+        let pos = v3(b.pos);
+        let phase = b.pulse.rem_euclid(1.0);
+        let wave = (phase * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+        if b.planted {
+            let beacon_pos = pos + Vec3::new(0.0, 0.0, 12.0);
+            let core_col = [4.0 + 3.0 * wave, 0.45 + 0.35 * wave, 0.08, 1.0];
+            opaque.diamond(beacon_pos, 8.5, 10.0, core_col, [0.0, 0.0]);
+            xray.diamond(beacon_pos, 8.5, 10.0, [3.2 + 1.8 * wave, 0.4, 0.08, 0.48], [0.0, 0.0]);
+            let ring_r = 14.0 + 28.0 * phase;
+            let ring_alpha = (1.0 - phase).powf(1.2) * 0.85;
+            if ring_alpha > 0.02 {
+                translucent.ring(pos + Vec3::new(0.0, 0.0, 2.5), Vec3::Z, ring_r, 1.6, 28, 6, [4.5, 0.55, 0.10, ring_alpha], [0.0, 0.0]);
+            }
+            glows.push(GlowInstance {
+                centre: [beacon_pos.x, beacon_pos.y, beacon_pos.z, 34.0 + 18.0 * wave],
+                color: [10.0, 1.8, 0.3, 0.50 + 0.35 * wave],
+            });
+        } else {
+            let beacon_pos = pos + Vec3::new(0.0, 0.0, 9.0);
+            let core_col = [2.8 + 1.4 * wave, 0.75 + 0.35 * wave, 0.12, 1.0];
+            opaque.diamond(beacon_pos, 6.0, 7.0, core_col, [0.0, 0.0]);
+            xray.diamond(beacon_pos, 6.0, 7.0, [2.4, 0.65, 0.10, 0.36], [0.0, 0.0]);
+            translucent.ring(pos + Vec3::new(0.0, 0.0, 2.0), Vec3::Z, 10.0 + 5.0 * wave, 1.2, 24, 6, [3.2, 0.85, 0.15, 0.65], [0.0, 0.0]);
+            glows.push(GlowInstance {
+                centre: [beacon_pos.x, beacon_pos.y, beacon_pos.z, 22.0 + 8.0 * wave],
+                color: [6.5, 1.8, 0.3, 0.35 + 0.25 * wave],
+            });
+        }
+    }
+
+    for f in flashes {
+        if f.hold_seconds <= 0.0 || f.age < 0.0 || f.age >= f.hold_seconds {
+            continue;
+        }
+        let u = (f.age / f.hold_seconds).clamp(0.0, 1.0);
+        let fade = (1.0 - u).powf(1.35);
+        if fade <= 0.02 {
+            continue;
+        }
+        let pos = v3(f.pos);
+        let growth = (f.age / 0.05).clamp(0.0, 1.0);
+        let star_r = 36.0 * growth * (0.28 + 0.72 * fade);
+        if star_r > 1.0 {
+            flash_instances.push(FlashInstance { centre_radius: [pos.x, pos.y, pos.z, star_r] });
+        }
+        let ring_srgb = match f.is_ct {
+            Some(true) => [0.68, 0.86, 1.0],
+            Some(false) => [1.0, 0.86, 0.56],
+            None => [1.0, 0.94, 0.68],
+        };
+        let ring_lin = srgb(ring_srgb, 1.0);
+        let ring_r = 18.0 + 72.0 * u.powf(0.65);
+        let ring_tube = (2.2 * (0.45 + 0.55 * fade)).max(0.8);
+        let ring_col = [ring_lin[0] * 2.2, ring_lin[1] * 2.2, ring_lin[2] * 2.2, 0.72 * fade];
+        translucent.ring(pos, Vec3::Z, ring_r, ring_tube, 28, 6, ring_col, [0.0, 0.0]);
+        let xray_ring_col = [ring_lin[0] * 1.8, ring_lin[1] * 1.8, ring_lin[2] * 1.8, 0.22 * fade];
+        xray.ring(pos, Vec3::Z, ring_r, ring_tube, 24, 6, xray_ring_col, [0.0, 0.0]);
+        glows.push(GlowInstance {
+            centre: [pos.x, pos.y, pos.z, 48.0 * (0.5 + 0.5 * fade)],
+            color: [8.0, 6.8, 3.2, 0.55 * fade * fade],
+        });
     }
 }
 
@@ -1309,5 +1742,48 @@ mod tests {
                 assert_eq!(fast, mips_texel_by_texel(&pixels, (width, height), repeat), "{width}×{height}, repeat {repeat}");
             }
         }
+    }
+
+    #[test]
+    fn tactical_geometry_populates_players_bomb_and_flashes() {
+        let players = [
+            TacticalPlayer { feet: DVec3::new(0.0, 0.0, 0.0), eye_height: 64.0, pitch: 0.0, yaw: 45.0, is_ct: true, alive: true, flashed: 2.0, xray: true },
+            TacticalPlayer { feet: DVec3::new(200.0, 0.0, 0.0), eye_height: 46.0, pitch: 10.0, yaw: -90.0, is_ct: false, alive: true, flashed: 0.0, xray: false },
+            TacticalPlayer { feet: DVec3::new(400.0, 0.0, 0.0), eye_height: 64.0, pitch: 0.0, yaw: 0.0, is_ct: false, alive: false, flashed: 0.0, xray: true },
+        ];
+        let bomb = Some(TacticalBomb { pos: DVec3::new(100.0, 100.0, 0.0), planted: true, dropped: false, pulse: 0.35 });
+        let flashes = [
+            TacticalFlash { pos: DVec3::new(50.0, 50.0, 100.0), age: 0.4, hold_seconds: 2.0, is_ct: Some(false) },
+            TacticalFlash { pos: DVec3::new(50.0, 50.0, 100.0), age: 2.5, hold_seconds: 2.0, is_ct: None },
+        ];
+        let (mut opaque, mut translucent, mut xray) = (Meshes::default(), Meshes::default(), Meshes::default());
+        let (mut glows, mut flash_insts) = (Vec::new(), Vec::new());
+        build_tactical_geometry(&players, bomb, &flashes, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_insts);
+        assert!(!opaque.vertices.is_empty(), "alive + dead + flashed halo + bomb");
+        assert!(!translucent.vertices.is_empty(), "bomb ring + flash shock ring");
+        assert!(!xray.vertices.is_empty(), "xray player + flashed crown + bomb + flash ring");
+        assert_eq!(glows.len(), 2, "planted bomb + 1 active flash");
+        assert_eq!(flash_insts.len(), 1, "expired flash excluded");
+    }
+
+    #[test]
+    fn tactical_layer_gpu_state_and_empty_clear() {
+        let Ok(gpu) = crate::Gpu::new(crate::instance(), None) else {
+            return;
+        };
+        let mut layer = ThrowLayer::new(&gpu.device, &gpu.queue, 1);
+        assert!(!layer.writes_depth());
+        assert!(!layer.has_effects());
+
+        let players = [TacticalPlayer { feet: DVec3::ZERO, eye_height: 64.0, pitch: 0.0, yaw: 0.0, is_ct: true, alive: true, flashed: 1.5, xray: true }];
+        let flashes = [TacticalFlash { pos: DVec3::new(0.0, 0.0, 90.0), age: 0.2, hold_seconds: 2.0, is_ct: Some(true) }];
+        layer.set_tactical(&gpu.device, &gpu.queue, &players, None, &flashes);
+        assert!(layer.writes_depth());
+        assert!(layer.has_effects());
+
+        // Clearing tactical state leaves zero depth writes and zero effects draws
+        layer.set_tactical(&gpu.device, &gpu.queue, &[], None, &[]);
+        assert!(!layer.writes_depth());
+        assert!(!layer.has_effects());
     }
 }

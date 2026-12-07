@@ -78,12 +78,14 @@ struct Frame {
     // x: quality feature flags, y: debug mode (0=shaded, 1=ao, 2=normals, 3=depth, 4=albedo, 5=ibl, 6=lights),
     // z: prepass active (1/0), w: indoor light count
     quality_flags: vec4<u32>,
-    // Dynamic throw point light (fire, flash, HE): xyz position in scene metres, w intensity (candela)
-    point: vec4<f32>,
+    // x: dynamic throw point light count (0..=8), yzw: unused
+    point_meta: vec4<u32>,
+    // Dynamic throw point lights (fire, flash, HE, up to 8): xyz position in scene metres, w intensity (candela)
+    points: array<vec4<f32>, 8>,
     // rgb linear colour, w outer distance in Hammer units (0 = infinite)
-    point_color: vec4<f32>,
+    point_colors: array<vec4<f32>, 8>,
     // x decay exponent, y INCH (0.0254 m/HU), zw unused
-    point_falloff: vec4<f32>,
+    point_falloffs: array<vec4<f32>, 8>,
 }
 
 struct ProbeVolume {

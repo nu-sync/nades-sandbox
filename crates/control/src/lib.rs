@@ -243,6 +243,7 @@ pub struct ControlRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum AppCommand {
     GetState,
     SetCamera {
@@ -278,6 +279,7 @@ pub enum AppCommand {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ControlOutput {
     State {
         state: AppState,
@@ -300,6 +302,7 @@ pub enum ControlOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum AppMessage {
     Ready {
         protocol_version: u32,

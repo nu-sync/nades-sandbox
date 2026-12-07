@@ -347,6 +347,9 @@ impl Fire {
             return;
         }
         for (i, f) in self.flames.iter().enumerate() {
+            if f.start > self.end {
+                continue;
+            }
             let i = i as i64;
             let (u, v) = basis(f.normal);
             for k in 0..EMBERS {
@@ -399,6 +402,9 @@ impl Fire {
             .iter()
             .enumerate()
             .filter_map(|(i, f)| {
+                if f.start > self.end {
+                    return None;
+                }
                 let since = t - f.start;
                 (since >= 0.0).then(|| Patch {
                     pos: f.pos,
@@ -444,6 +450,22 @@ impl Fire {
     /// Seconds the view shows: until the flecks and steam have gone.
     pub fn lasts(&self) -> f64 {
         self.end + AFTERMATH
+    }
+
+    /// A copy of this fire put out at `end` seconds after detonation (clamping `self.end`, every flame's `end`, and
+    /// every rim edge's `end` to `end`). Flames that had not yet caught by `end` emit no sprites, embers, or ground
+    /// patches, and active flames fade out cleanly over [`END_CAP`] followed by embers and steam.
+    pub fn capped(&self, end: f64) -> Self {
+        let end = end.max(0.0).min(self.end);
+        let mut out = self.clone();
+        out.end = end;
+        for f in &mut out.flames {
+            f.end = f.end.min(end);
+        }
+        for e in &mut out.edge {
+            e.end = e.end.min(end);
+        }
+        out
     }
 }
 
@@ -1002,7 +1024,22 @@ mod tests {
         assert!(early.iter().any(|s| s.layer == Layer::Flash));
         assert!(early.iter().any(|s| s.layer == Layer::Steam));
         assert!(early.iter().any(|s| s.layer == Layer::Ember));
-        assert_eq!(early, he_burst_sprites([10.0, 20.0, 30.0], 0.05));
+        assert_eq!(he_burst_sprites([10.0, 20.0, 30.0], 0.05), early);
         assert!(he_burst_sprites([10.0, 20.0, 30.0], HE_BURST_SECONDS).is_empty());
+    }
+
+    #[test]
+    fn capped_fire_extinguishes_cleanly_and_skips_unignited_flames() {
+        let fire = build_fire(vec![flame(0.0, 0.0, 7.0), flame(50.0, 0.5, 7.0), flame(100.0, 2.0, 7.0)], FireKind::Molotov).unwrap();
+        let cap = fire.capped(1.0);
+        assert_eq!(cap.end, 1.0);
+        assert_eq!(cap.lasts(), 1.0 + AFTERMATH);
+        assert!(cap.light_at(0.7) > 0.0);
+        assert_eq!(cap.light_at(1.3), 0.0);
+        // Only the two flames that caught before t = 1.0 produce ground patches even at t = 2.5
+        assert_eq!(cap.patches_at(2.5).len(), 2);
+        // After extinguishment + END_CAP, only embers and steam remain
+        let after = cap.sprites_at(1.5);
+        assert!(!after.is_empty() && after.iter().all(|s| matches!(s.layer, Layer::Ember | Layer::Steam)));
     }
 }
