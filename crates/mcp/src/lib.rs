@@ -402,7 +402,7 @@ pub struct VideoParams {
     /// Frames to keep as PNGs too: {"at": "aim_point" | "aim" | "spot" | "flight" | "detonation" | "bloom" | "result" | seconds, "path": "/abs/x.png"}.
     #[serde(default)]
     pub stills: Vec<nades_control::video::Still>,
-    /// Video encoder tier: `x264` (default, software H.264) or `hardware` (VideoToolbox HEVC / NVENC H.264).
+    /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
     #[serde(default)]
     pub encoder: nades_control::video::VideoEncoder,
 }
@@ -460,7 +460,7 @@ pub struct LineupRenderParams {
     /// Wait for the video and return its files (default true); false returns the job at once for video_status.
     #[serde(default = "yes")]
     pub wait: bool,
-    /// Video encoder tier: `x264` (default, software H.264) or `hardware` (VideoToolbox HEVC / NVENC H.264).
+    /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
     #[serde(default)]
     pub encoder: nades_control::video::VideoEncoder,
 }

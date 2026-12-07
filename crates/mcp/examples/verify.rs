@@ -870,8 +870,8 @@ async fn verify(config: &Config, evidence: &mut Evidence) -> Result<()> {
     let probe: Value = serde_json::from_slice(&probe.stdout)?;
     let video = &probe["streams"][0];
     evidence.check(
-        "headless video of a simulated molotov decodes as twenty H.264 frames",
-        video["codec_name"] == "h264"
+        "headless video of a simulated molotov decodes as twenty H.264/HEVC frames",
+        (video["codec_name"] == "h264" || video["codec_name"] == "hevc")
             && video["width"] == 640
             && video["height"] == 360
             && video["nb_read_frames"] == "20",

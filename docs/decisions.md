@@ -2249,8 +2249,10 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
   redundant post-processing targets), (3) BVH v1 heap-allocated build and pointer-chasing ray traversal plus
   unspecialized voxel/smoke/fire/camera loops, (4) MCP metadata re-reads and extra IPC roundtrips, (5) Pack v3
   re-packing / demo parsing overhead, and (6) macOS-only assumptions blocking cloud Linux GPU deployment.
-- **Kept as invariants:** 60 fps default on `lineup_render`, `libx264` default encoder, Pack Format v3 compatibility
-  (existing local packs read unchanged), and start-up budget (simulation stays off the first frame).
+- **Kept as invariants:** 60 fps default on `lineup_render`, Pack Format v3 compatibility (existing local packs read
+  unchanged), and start-up budget (simulation stays off the first frame). Hardware encoding (`encoder: "hardware"`) is
+  now the default with automatic runtime fallback to `libx264` when unavailable (`encoder: "x264"` remains available for
+  explicit software encoding).
 - **Changed:**
   - **Linux/Vulkan readiness & regressions:** enabled `wgpu` `"vulkan"` feature; added Linux `/proc/self/status`
     footprint reader and `#[cfg(unix)]` `getrusage` CPU accounting; routed MCP cache through `nades_config::cache_dir()`;
@@ -2275,11 +2277,12 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
     raycasts; direct bucket-order smoke fill, brick-range shell bitsets, bounded `voxel_light` & ping-pong `blur3_into`;
     upper-bound early termination in `standing_view`; parallelized lineup chase sampling, smoothing, clearance shifts,
     and sequence audit; zero-alloc 128-bit `sim::key`.
-  - **Video memoization, hardware encoder tier & MCP (`crates/control`, `crates/mcp`, `crates/sandbox`):** static-hold
-    frame memoization in `offscreen.rs` (reusing packed stream bytes when camera, time, overlays, and effects are static);
-    opt-in `encoder: "hardware"` tier (`hevc_videotoolbox` on macOS, `h264_nvenc` on Linux/Windows) alongside default
-    `x264`; `(path, len, mtime)`-keyed pack metadata cache in MCP `preflight`/`list_maps`; removed redundant `GetState`
-    in `status_with_state`; same-mount `rename` before `copy + remove`.
+  - **Video memoization, default hardware encoder & MCP (`crates/control`, `crates/mcp`, `crates/sandbox`):**
+    static-hold frame memoization in `offscreen.rs` (reusing packed stream bytes when camera, time, overlays, and effects
+    are static); default `encoder: "hardware"` (`hevc_videotoolbox` on macOS, `h264_nvenc` on Linux/Windows) with a
+    cached, startup-overlapped probe that falls back automatically to `libx264` on hosts without hardware encode
+    (`encoder: "x264"` remains available to force software H.264); `(path, len, mtime)`-keyed pack metadata cache in MCP
+    `preflight`/`list_maps`; removed redundant `GetState` in `status_with_state`; same-mount `rename` before `copy + remove`.
   - **Packer & `nades-demo` (`crates/source2`, `crates/packer`, `crates/demo`):** cached VPK archive handles with
     `read_exact_at` / `seek_read`, single shared `Arc<Vpk>` per pack run, Pack v3-compatible canonical texture dedupe,
     dropped unused shadow mips `1..`, direct unpadded VTEX mip decode, parallelized viewmodel rounds & hoisted DMX
@@ -2291,7 +2294,7 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
     peak footprint 1,288 MB → 1,160 MB (−128 MB / −9.9%), MP4 22.8 MB → 22.8 MB, call wall 3.75 s → 3.87 s (median
     pairwise diff −0.02 s; `libx264` backpressure dominates wall time at ~45 CPU-s).
   - Renderer-only 1080p60 NV12 → `/dev/null` (load 36–39): 2.474 s → 1.790 s (**−27.6%**, ~692 fps render rate).
-  - Opt-in hardware HEVC (`encoder: "hardware"`, `hevc_videotoolbox`) vs baseline `libx264` (1080p60 MCP `lineup_render`,
+  - Default hardware HEVC (`encoder: "hardware"`, `hevc_videotoolbox`) vs baseline `libx264` (1080p60 MCP `lineup_render`,
     load 21.5–26.6): encoder CPU 38.4 s → 0.7 s (**−98.2%**), renderer CPU 3.18 s → 1.86 s (−41.6%), total CPU 41.6 s →
     2.56 s (**−93.8%**), peak footprint 1,293 MB → 1,070 MB (−223 MB / −17.2%), MP4 22.8 MB → 15.5 MB (−32.0%), wall
     3.53 s → 4.10 s (+16.2%).

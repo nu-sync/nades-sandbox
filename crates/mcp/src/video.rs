@@ -212,7 +212,9 @@ impl VideoJobs {
         let stderr_path = temp.path().join("ffmpeg.log");
         let ffmpeg_log = std::fs::File::create(&stderr_path).map_err(|e| e.to_string())?;
         let launched = std::time::Instant::now();
-        let reaped = children_cpu_seconds();
+        let hw_probe = (request.encoder == nades_control::video::VideoEncoder::Hardware
+            && HW_ENCODER_OK.get().is_none())
+        .then(|| tokio::spawn(probe_hardware_encoder()));
         let frames_as = if request.height >= nades_control::video::NV12_MIN_HEIGHT { "nv12" } else { "rgba" };
         let worker = Command::new(&config.sandbox_binary)
             .arg("--render-video")
@@ -294,6 +296,9 @@ impl VideoJobs {
             _ = tokio::time::sleep(Duration::from_secs(300)) => None,
         };
         let Some(frames) = frames.filter(|f| *f > 0) else {
+            if let Some(probe) = hw_probe {
+                probe.abort();
+            }
             let _ = worker.kill().await;
             let status = worker.wait().await;
             let log = progress.await.unwrap_or_default();
@@ -302,6 +307,15 @@ impl VideoJobs {
             }
             return Err(format!("Renderer exited {}: {log}", status.map_or_else(|e| e.to_string(), |s| s.to_string())));
         };
+        let use_hardware = match request.encoder {
+            nades_control::video::VideoEncoder::X264 => false,
+            nades_control::video::VideoEncoder::Hardware => match hw_probe {
+                Some(probe) => probe.await.unwrap_or(false),
+                None => HW_ENCODER_OK.get().copied().unwrap_or(false),
+            },
+        };
+        // Sample reaped child CPU after any one-time hardware probe finishes so probe CPU is not billed to the encode.
+        let reaped = children_cpu_seconds();
         let planned = launched.elapsed();
         // the renderer's frames go straight into the encoder: relayed through this process they cost a third more (S38)
         let frames_in: Stdio = output.try_into().map_err(|e| format!("Renderer stdout unavailable: {e}"))?;
@@ -327,50 +341,47 @@ impl VideoJobs {
             "pipe:0".into(),
             "-an".into(),
         ];
-        match request.encoder {
-            nades_control::video::VideoEncoder::X264 => {
-                // x264 `faster` at CRF 19 with refs=1, subq=3, bf=2 (S41, S52)
+        if use_hardware {
+            #[cfg(target_os = "macos")]
+            {
+                let target = format!("{}k", kbits.min(6000));
                 ffmpeg_args.extend([
-                    "-c:v".into(), "libx264".into(),
-                    "-preset".into(), "faster".into(),
-                    "-crf".into(), "19".into(),
-                    "-refs".into(), "1".into(),
-                    "-subq".into(), "3".into(),
-                    "-bf".into(), "2".into(),
+                    "-c:v".into(), "hevc_videotoolbox".into(),
+                    "-tag:v".into(), "hvc1".into(),
+                    "-b:v".into(), target,
                     "-maxrate".into(), maxrate,
                     "-bufsize".into(), bufsize,
                     "-pix_fmt".into(), out_pix_fmt.into(),
                     "-movflags".into(), "+faststart".into(),
                 ]);
             }
-            nades_control::video::VideoEncoder::Hardware => {
-                #[cfg(target_os = "macos")]
-                {
-                    let target = format!("{}k", kbits.min(6000));
-                    ffmpeg_args.extend([
-                        "-c:v".into(), "hevc_videotoolbox".into(),
-                        "-tag:v".into(), "hvc1".into(),
-                        "-b:v".into(), target,
-                        "-maxrate".into(), maxrate,
-                        "-bufsize".into(), bufsize,
-                        "-pix_fmt".into(), out_pix_fmt.into(),
-                        "-movflags".into(), "+faststart".into(),
-                    ]);
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    ffmpeg_args.extend([
-                        "-c:v".into(), "h264_nvenc".into(),
-                        "-preset".into(), "p4".into(),
-                        "-rc".into(), "vbr".into(),
-                        "-cq".into(), "22".into(),
-                        "-maxrate".into(), maxrate,
-                        "-bufsize".into(), bufsize,
-                        "-pix_fmt".into(), out_pix_fmt.into(),
-                        "-movflags".into(), "+faststart".into(),
-                    ]);
-                }
+            #[cfg(not(target_os = "macos"))]
+            {
+                ffmpeg_args.extend([
+                    "-c:v".into(), "h264_nvenc".into(),
+                    "-preset".into(), "p4".into(),
+                    "-rc".into(), "vbr".into(),
+                    "-cq".into(), "22".into(),
+                    "-maxrate".into(), maxrate,
+                    "-bufsize".into(), bufsize,
+                    "-pix_fmt".into(), out_pix_fmt.into(),
+                    "-movflags".into(), "+faststart".into(),
+                ]);
             }
+        } else {
+            // x264 `faster` at CRF 19 with refs=1, subq=3, bf=2 (S41, S52)
+            ffmpeg_args.extend([
+                "-c:v".into(), "libx264".into(),
+                "-preset".into(), "faster".into(),
+                "-crf".into(), "19".into(),
+                "-refs".into(), "1".into(),
+                "-subq".into(), "3".into(),
+                "-bf".into(), "2".into(),
+                "-maxrate".into(), maxrate,
+                "-bufsize".into(), bufsize,
+                "-pix_fmt".into(), out_pix_fmt.into(),
+                "-movflags".into(), "+faststart".into(),
+            ]);
         }
         let encoder = Command::new("ffmpeg")
             .args(&ffmpeg_args)
@@ -460,6 +471,45 @@ impl VideoJobs {
             }
         }
     }
+}
+
+/// Whether the platform hardware video encoder (`hevc_videotoolbox` on macOS, `h264_nvenc` elsewhere) is usable on
+/// this host, cached once per MCP server process.
+static HW_ENCODER_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+async fn probe_hardware_encoder() -> bool {
+    if let Some(&ok) = HW_ENCODER_OK.get() {
+        return ok;
+    }
+    #[cfg(target_os = "macos")]
+    let codec = "hevc_videotoolbox";
+    #[cfg(not(target_os = "macos"))]
+    let codec = "h264_nvenc";
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=64x64:d=0.04",
+            "-frames:v",
+            "1",
+            "-c:v",
+            codec,
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    *HW_ENCODER_OK.get_or_init(|| ok)
 }
 
 /// The CPU time, user and system, of every child process this one has reaped.
