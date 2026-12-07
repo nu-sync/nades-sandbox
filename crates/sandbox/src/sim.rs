@@ -13,13 +13,15 @@ use glam::DVec3;
 use nades_control::scene::{Click, Grenade, Movement, PlayerSample, SceneThrow};
 use nades_render::Gpu;
 use nades_render::map::{FrameEffects, Map, PointLight};
-use nades_render::smoke::SmokeFrame;
+use nades_render::smoke::{SmokeBlast, SmokeFrame};
 use nades_render::throw::Arc as ArcMesh;
 use nades_scene::camera::{ShotCamera, View as CsView, angles_to, vertical_fov};
 use nades_scene::collider::Collider;
 
 use crate::collider::Colliders;
-use nades_scene::smoke::{fill_cloud, smoke_volume, voxel_light};
+use nades_scene::smoke::{
+    BLAST_DURATION, BLAST_FEATHER, BLAST_INFLUENCE, BLAST_PRE_WINDOW, BLAST_RADIUS, BlastSource, Cloud, MAX_BLASTS, blast_hits_cloud, blast_mask, fill_cloud, smoke_volume, voxel_light,
+};
 use nades_scene::stage::{Simulated, Stage, build_stage, nade_color};
 
 pub fn grenade(g: Grenade) -> nades_physics::Grenade {
@@ -470,9 +472,65 @@ fn flash_marker_time(local: f64) -> f64 {
     if local <= 0.1 { local } else { 0.1 + 0.015 * ((local - 0.1) * 4.0).sin() }
 }
 
+/// HE detonations in `throws` that overlap `cloud` (active from `smoke_det` to `smoke_end`) at scene time `t`:
+/// returns up to [`MAX_BLASTS`] blast uniforms, their source descriptors (for [`blast_mask`]), and a stable cache key
+/// (`0` when no HE is actively carving this cloud at `t`).
+fn cloud_blasts(cloud: &Cloud, cloud_id: u64, smoke_det: f64, smoke_end: f64, throws: &[Placed], t: f64, has_collider: bool) -> ([SmokeBlast; MAX_BLASTS], u32, Vec<BlastSource>, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hits: Vec<(u64, f64, DVec3, Option<DVec3>)> = throws
+        .iter()
+        .filter(|(he, _)| he.throw.grenade == Grenade::He)
+        .filter_map(|(he, start)| {
+            let det_t = he.detonates_at(*start);
+            let det = he.path.detonation;
+            (det_t >= smoke_det - BLAST_PRE_WINDOW && det_t <= smoke_end && blast_hits_cloud(cloud, det.pos, BLAST_INFLUENCE)).then_some((he.id, det_t, det.pos, det.normal))
+        })
+        .collect();
+    if hits.is_empty() {
+        return ([SmokeBlast::default(); MAX_BLASTS], 0, Vec::new(), 0);
+    }
+    hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    if hits.len() > MAX_BLASTS {
+        // Keep active blasts at `t` first when more than 4 HEs hit the same cloud across its lifetime.
+        hits.sort_by(|a, b| {
+            let active = |det_t: f64| (0.0..BLAST_DURATION).contains(&(t - det_t));
+            active(b.1).cmp(&active(a.1)).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
+        });
+        hits.truncate(MAX_BLASTS);
+        hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    }
+    let any_active = hits.iter().any(|(_, det_t, _, _)| (0.0..BLAST_DURATION).contains(&(t - *det_t)));
+    if !any_active {
+        return ([SmokeBlast::default(); MAX_BLASTS], 0, Vec::new(), 0);
+    }
+    let mut blasts = [SmokeBlast::default(); MAX_BLASTS];
+    let mut sources = Vec::with_capacity(hits.len());
+    let mut hasher = std::hash::DefaultHasher::new();
+    cloud_id.hash(&mut hasher);
+    has_collider.hash(&mut hasher);
+    for (i, &(he_id, det_t, pos, normal)) in hits.iter().enumerate() {
+        let elapsed = t - det_t;
+        blasts[i] = SmokeBlast {
+            pos: [pos.x as f32, pos.y as f32, pos.z as f32],
+            elapsed: if (0.0..BLAST_DURATION).contains(&elapsed) { elapsed as f32 } else { -1.0 },
+            radius: BLAST_RADIUS as f32,
+            feather: BLAST_FEATHER as f32,
+            duration: BLAST_DURATION as f32,
+        };
+        sources.push(BlastSource { pos, normal, radius: BLAST_RADIUS });
+        he_id.hash(&mut hasher);
+        for c in pos.to_array() {
+            c.to_bits().hash(&mut hasher);
+        }
+    }
+    let mask_key = hasher.finish().max(1);
+    (blasts, hits.len() as u32, sources, mask_key)
+}
+
 /// What `throws` show at `t` on the scene's clock, readied on `map` for a frame from `eye` into targets of `size`:
-/// each grenade in flight, its burst, its fire, its smoke, and the strongest light on the map.
-pub fn show(gpu: &Gpu, map: &mut Map, throws: &[Placed], t: f64, eye: &nades_render::View, size: (u32, u32), options: FrameOptions) -> FrameEffects {
+/// each grenade in flight, its burst, its fire, its smoke (with active HE smoke-break cavities), and the strongest light.
+#[allow(clippy::too_many_arguments)]
+pub fn show(gpu: &Gpu, map: &mut Map, throws: &[Placed], collider: Option<&Collider>, t: f64, eye: &nades_render::View, size: (u32, u32), options: FrameOptions) -> FrameEffects {
     let accumulated = options.accumulated;
     let moment: Vec<(&Stage, f64)> = throws.iter().map(|(b, start)| (&b.stage, b.local(*start, t))).collect();
     let marker_moment: Vec<(&Stage, f64)> = moment.iter().enumerate().map(|(i, (stage, local))| {
@@ -487,16 +545,29 @@ pub fn show(gpu: &Gpu, map: &mut Map, throws: &[Placed], t: f64, eye: &nades_ren
     }
     map.throw.set_held(options.pov.and_then(|k| throws.get(k)).and_then(|(b, start)| held(&b.throw, t - b.releases_at(*start))));
     map.throw.set_moment(&gpu.device, &gpu.queue, &marker_moment, eye, size);
-    let clouds: Vec<(u64, &nades_scene::smoke::Cloud, &[u8], Option<SmokeFrame>)> = throws
+    let mut pending_masks: Vec<(u64, u64, &Cloud, Vec<BlastSource>)> = Vec::new();
+    let clouds: Vec<(u64, &Cloud, &[u8], Option<SmokeFrame>)> = throws
         .iter()
         .filter_map(|(b, start)| {
             let (cloud, volume) = (b.stage.cloud.as_ref()?, b.volume.as_deref()?);
             let local = b.local(*start, t);
-            let frame = (local > 0.0 && local < b.stage.duration).then(|| SmokeFrame { seconds: local as f32, fade: cloud.fade_at(local) as f32, accumulated });
+            let frame = (local > 0.0 && local < b.stage.duration).then(|| {
+                let (blasts, blast_count, sources, mask_key) = cloud_blasts(cloud, b.id, b.detonates_at(*start), b.ends_at(*start), throws, t, collider.is_some());
+                if mask_key != 0 {
+                    pending_masks.push((b.id, mask_key, cloud, sources));
+                }
+                SmokeFrame { seconds: local as f32, fade: cloud.fade_at(local) as f32, accumulated, blasts, blast_count, mask_key }
+            });
             Some((b.id, cloud, volume, frame))
         })
         .collect();
     map.composite.set_clouds(&gpu.device, &gpu.queue, &clouds);
+    for (cloud_id, mask_key, cloud, sources) in pending_masks {
+        if !map.composite.has_mask(cloud_id, mask_key) {
+            let mask = blast_mask(cloud, &sources, collider);
+            map.composite.set_cloud_mask(&gpu.device, &gpu.queue, cloud_id, mask_key, &mask);
+        }
+    }
     let light = moment
         .iter()
         .filter_map(|(stage, local)| stage.light_at(*local))
@@ -699,5 +770,85 @@ mod tests {
         assert!(at.distance(DVec3::new(64.0, 0.0, 0.0)) < 1e-6, "{at}");
         // further up the screen is further away
         assert!(pick(&floor, &camera, (0.5, 0.3), 16.0 / 9.0).unwrap().x > 64.0);
+    }
+
+    #[test]
+    fn cloud_blasts_pairs_nearby_he_only_during_its_break_window() {
+        let floor = Collider::new(vec![
+            [[-3000.0, -3000.0, 0.0], [3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0]],
+            [[-3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0], [-3000.0, 3000.0, 0.0]],
+        ]);
+        let colliders = Colliders { sight: floor.clone(), flight: floor };
+        let smoke = Arc::new(simulate(&SceneThrow::new(Grenade::Smoke, [0.0, 0.0, 0.0], -5.0, 0.0), Some(&colliders), DVec3::Z));
+        let he_near = Arc::new(simulate(&SceneThrow::new(Grenade::He, [0.0, 0.0, 0.0], -5.0, 0.0), Some(&colliders), DVec3::Z));
+        let he_far = Arc::new(simulate(&SceneThrow::new(Grenade::He, [2000.0, 0.0, 0.0], -5.0, 0.0), Some(&colliders), DVec3::Z));
+        let he_early = Arc::new(simulate(&SceneThrow::new(Grenade::He, [0.0, 0.0, 0.0], -5.0, 0.0), Some(&colliders), DVec3::Z));
+
+        // smoke pops around ~2s + start(5.0) => ~7s; he_near detonates at +5s into the smoke; he_early detonates 3s BEFORE the smoke pops
+        let smoke_start = 5.0;
+        let smoke_det = smoke.detonates_at(smoke_start);
+        let smoke_end = smoke.ends_at(smoke_start);
+        let near_start = smoke_det + 5.0 - he_near.path.detonation.t;
+        let near_det = he_near.detonates_at(near_start);
+        let early_start = smoke_det - 3.0 - he_early.path.detonation.t;
+        let placed: Vec<Placed> = vec![(smoke.clone(), smoke_start), (he_near.clone(), near_start), (he_far, near_start), (he_early, early_start)];
+        let cloud = smoke.stage.cloud.as_ref().expect("smoke cloud");
+
+        // before HE detonates: inactive
+        assert_eq!(cloud_blasts(cloud, smoke.id, smoke_det, smoke_end, &placed, near_det - 0.1, true).1, 0);
+        // right after HE detonates: 1 blast (near only; far and early excluded), stable mask_key across the break
+        let (b1, c1, s1, k1) = cloud_blasts(cloud, smoke.id, smoke_det, smoke_end, &placed, near_det + 0.25, true);
+        let (b2, c2, _, k2) = cloud_blasts(cloud, smoke.id, smoke_det, smoke_end, &placed, near_det + 1.5, true);
+        assert_eq!((c1, c2, s1.len()), (1, 1, 1));
+        assert!(k1 != 0 && k1 == k2, "mask key stays stable across frames");
+        assert!((b1[0].elapsed - 0.25).abs() < 1e-4 && (b2[0].elapsed - 1.5).abs() < 1e-4);
+        // after BLAST_DURATION: fully refilled, back to 0 active blasts
+        assert_eq!(cloud_blasts(cloud, smoke.id, smoke_det, smoke_end, &placed, near_det + BLAST_DURATION + 0.1, true).1, 0);
+    }
+
+    #[test]
+    fn cloud_blasts_handles_staggered_multi_he_and_caps_at_max_blasts() {
+        let floor = Collider::new(vec![
+            [[-3000.0, -3000.0, 0.0], [3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0]],
+            [[-3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0], [-3000.0, 3000.0, 0.0]],
+        ]);
+        let colliders = Colliders { sight: floor.clone(), flight: floor };
+        let smoke = Arc::new(simulate(&SceneThrow::new(Grenade::Smoke, [0.0, 0.0, 0.0], -5.0, 0.0), Some(&colliders), DVec3::Z));
+        let cloud = smoke.stage.cloud.as_ref().expect("smoke cloud");
+        let smoke_det = smoke.detonates_at(0.0);
+        let smoke_end = smoke.ends_at(0.0);
+
+        // Two staggered HEs hitting the same smoke 1.5 s apart keep stable slots & mask_key across the overlap.
+        let he_a = Arc::new(simulate(&SceneThrow::new(Grenade::He, [-20.0, 0.0, 0.0], -5.0, 0.0), Some(&colliders), DVec3::Z));
+        let he_b = Arc::new(simulate(&SceneThrow::new(Grenade::He, [20.0, 0.0, 0.0], -5.0, 0.0), Some(&colliders), DVec3::Z));
+        let start_a = smoke_det + 2.0 - he_a.path.detonation.t;
+        let start_b = smoke_det + 3.5 - he_b.path.detonation.t;
+        let det_a = he_a.detonates_at(start_a);
+        let det_b = he_b.detonates_at(start_b);
+        let placed: Vec<Placed> = vec![(smoke.clone(), 0.0), (he_b.clone(), start_b), (he_a.clone(), start_a)];
+
+        // While only A is active, slot 0 is A (elapsed >= 0) and slot 1 is B (inactive, elapsed < 0).
+        let (b1, c1, _, k1) = cloud_blasts(cloud, smoke.id, smoke_det, smoke_end, &placed, det_a + 0.5, true);
+        assert_eq!(c1, 2);
+        assert!(b1[0].elapsed > 0.4 && b1[1].elapsed < 0.0);
+        // When both A and B overlap, the same mask_key and slot order hold.
+        let (b2, c2, _, k2) = cloud_blasts(cloud, smoke.id, smoke_det, smoke_end, &placed, det_b + 0.5, true);
+        assert_eq!((c2, k2), (2, k1));
+        assert!((b2[0].elapsed - 2.0).abs() < 1e-4 && (b2[1].elapsed - 0.5).abs() < 1e-4);
+        // After A expires while B is still refilling, slot 0 goes inactive and slot 1 stays active.
+        let (b3, c3, _, k3) = cloud_blasts(cloud, smoke.id, smoke_det, smoke_end, &placed, det_a + BLAST_DURATION + 0.5, true);
+        assert_eq!((c3, k3), (2, k1));
+        assert!(b3[0].elapsed < 0.0 && b3[1].elapsed > 0.0);
+
+        // With 6 HEs on one smoke across its lifetime, active blasts at `t` are prioritized within MAX_BLASTS.
+        let mut many = vec![(smoke.clone(), 0.0)];
+        for i in 0..6 {
+            let start = smoke_det + 1.0 + f64::from(i) * 2.0 - he_a.path.detonation.t;
+            many.push((he_a.clone(), start));
+        }
+        let late_t = smoke_det + 11.5; // hits HE #5 (det at +11.0s) and HE #4 (det at +9.0s)
+        let (bm, cm, sm, _) = cloud_blasts(cloud, smoke.id, smoke_det, smoke_end, &many, late_t, true);
+        assert_eq!((cm as usize, sm.len()), (MAX_BLASTS, MAX_BLASTS));
+        assert!(bm.iter().any(|b| (b.elapsed - 0.5).abs() < 1e-3), "latest active HE must be included: {bm:?}");
     }
 }

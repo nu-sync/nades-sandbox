@@ -129,7 +129,7 @@ fn draw_with(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: 
 fn draw_into(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: u32, lineup_flash: Option<usize>) -> wgpu::CommandEncoder {
     let size = s.targets.size();
     let samples = if sim::smoking(&s.placed, t) { samples.max(1) } else { 1 };
-    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, t, eye, size, sim::FrameOptions { accumulated: 0, lineup_flash, pov: s.pov });
+    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, s.collider.as_ref(), t, eye, size, sim::FrameOptions { accumulated: 0, lineup_flash, pov: s.pov });
     s.map.ready_clouds(&s.gpu.device, &mut s.targets);
     let mut encoder = s.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
     s.map.render_scene(&s.gpu.queue, &mut encoder, &s.targets, eye, material_seconds, &effects);

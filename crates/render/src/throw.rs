@@ -1065,8 +1065,16 @@ impl ThrowLayer {
                         let radius = 65.0 * growth * on.sqrt();
                         flashes.push(FlashInstance { centre_radius: [burst.at.x as f32, burst.at.y as f32, burst.at.z as f32, radius] });
                     } else {
-                        glows.push(GlowInstance { centre: [burst.at.x as f32, burst.at.y as f32, burst.at.z as f32, 190.0], color: [30.0, 12.0, 3.5, on.powi(3)] });
+                        let swell = 105.0 + 70.0 * (t as f32 / 0.25).clamp(0.0, 1.0);
+                        glows.push(GlowInstance { centre: [burst.at.x as f32, burst.at.y as f32, burst.at.z as f32, swell], color: [20.0, 7.5, 2.0, on.powi(3)] });
                     }
+                }
+                if !burst.flash && (0.0..fire::HE_BURST_SECONDS).contains(&t) {
+                    let sequences = Self::sequences_of(self.books.as_ref(), FireKind::Molotov);
+                    let sprites = fire::instances(FireKind::Molotov, &fire::he_burst_sprites(burst.at.to_array(), t), sequences.as_ref())
+                        .into_iter()
+                        .map(|i| SpriteInstance { pos: [i.pos[0], i.pos[1], i.pos[2], 0.0], shape: i.shape, look: i.look, colour: i.colour, tone: i.tone, book: i.book });
+                    molotov.extend(sprites);
                 }
             }
             if let Some(f) = &stage.fire {

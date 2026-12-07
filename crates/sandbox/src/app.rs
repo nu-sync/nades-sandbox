@@ -562,7 +562,9 @@ impl Sandbox {
         if !force && self.accumulated >= nades_render::smoke::ACCUMULATE && sim::smoking(&placed, t) {
             return None;
         }
-        Some(sim::show(gpu, map, &placed, t, eye, size, sim::FrameOptions { accumulated: self.accumulated, lineup_flash: None, pov: (!self.free && self.scene.view == ViewName::Player).then(|| self.scene.selected.unwrap_or(0)) }))
+        let colliders = self.collider.get();
+        let sight = colliders.as_deref().map(|c| &c.sight);
+        Some(sim::show(gpu, map, &placed, sight, t, eye, size, sim::FrameOptions { accumulated: self.accumulated, lineup_flash: None, pov: (!self.free && self.scene.view == ViewName::Player).then(|| self.scene.selected.unwrap_or(0)) }))
     }
 
     /// Whether frames must keep coming: the clock playing, a smoke still averaging, throws being simulated, a copy note

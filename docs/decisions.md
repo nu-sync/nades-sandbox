@@ -2533,3 +2533,55 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
     `cargo test --release --workspace`, ignored GPU/pack/packer tests, `clippy -D warnings`, `just check-windows`, and
     `just format-check` all passed.
 
+## S76 · HE grenades break and refill smoke clouds
+
+An HE grenade detonating inside or near an active smoke cloud now carves a temporary wall-occluded sightline through the
+volumetric smoke and refills from the edges inward over ~2–3 s (fully sealed by 4.8 s), paired with deterministic HE
+fireball, dust, and spark sprites (issue #13).
+
+- **Why:** Previously every throw was simulated and rendered in isolation: each smoke baked a static 32³ RGBA8 volume
+  once, and an HE drew only a 0.25 s glow sprite in Pass 4 before Pass 6 raymarched smoke over it. On real CS2 rounds
+  such as `huNter-`'s Outside Yard HE on `de_nuke` (detonating 40.2 u from `magixx`'s smoke 1 and 173.5 u from smoke 3),
+  the Yard smoke wall stayed completely solid.
+- **Design:**
+  - **Scene-level pairing without breaking single-throw caching (`crates/sandbox/src/sim.rs`):** `Built` stays cached
+    per throw (`key(t)` unchanged); `sim::show()` pairs active smokes with overlapping HEs (`cloud_blasts`, up to
+    `MAX_BLASTS = 4` per cloud, prioritizing active blasts when more than 4 hit one cloud). An HE detonating more than
+    `BLAST_PRE_WINDOW` (0.15 s) before a smoke popped does not retroactively carve it.
+  - **Cached 32³ wall-occlusion mask (`crates/scene/src/smoke.rs`):** `blast_mask()` casts direct LOS rays against the
+    map `Collider` (`!collider.blocked(origin, dir, dist - 1.0)`, lifting the blast origin 4 u off a resting surface) on
+    open voxels within blast reach, runs one open-only smoothing pass that explicitly tests thin walls between adjacent
+    open voxels so blasts never leak across walls, and copies exposure into solid floor voxels only where no adjacent
+    open voxel is occluded. Packed as 32³ RGBA8 (one channel per blast slot), lazily allocated and cached per cloud on
+    `Composite` under `mask_key` (zero extra memory or GPU uploads for standalone smokes).
+  - **Sub-voxel volumetric carving & edge-inward refill (`crates/render/src/smoke.rs`, `smoke.wgsl`):** `SmokeUniform`
+    (`SMOKE_STRIDE` 256 → 512 B) passes up to 4 blasts to `blast_at()` inside `smoke.wgsl` (early-outing immediately
+    when `blast_meta.x == 0`). Evaluating the cavity in world space inside `cloud_at(p, uvw)` automatically generates
+    3D shading normals along the torn cavity walls and avoids 20-unit voxel staircasing:
+    - Core radius `BLAST_RADIUS = 195 u`, transition `BLAST_FEATHER = 48 u`, bounding cutoff `BLAST_INFLUENCE = 260 u`
+      (tuned to CS2's ~200 u opened cavity / ~245 u feather; opens the primary smoke and bites cleanly into overlapping
+      adjacent smokes without erasing distant clouds).
+    - Shockwave opening `smoothstep(0.0, 0.10, dt)`, hold to `0.45 s`, then edge-inward shrinking radius via
+      `smoothstep(0.45, 4.8, dt)^1.8` (`BLAST_DURATION = 4.8 s`) with 3D swirling noise warp (`46..76 u` amplitude),
+      residual floor rising from `0.02` → `1.0`, brief outward rim compression (`0..0.80 s`), and fiery amber-orange
+      internal blast light scattering on the torn smoke rim (`0..0.45 s`).
+  - **HE detonation presentation (`crates/scene/src/fire.rs`, `crates/render/src/throw.rs`):** `he_burst_sprites()`
+    adds deterministic fireball puffs (0–0.38 s), warm flash billows (0–0.20 s), rapid outward blast dust clearing by
+    0.72 s (fast enough to avoid one-way dust obstruction during the peek), and sparks (0–0.85 s), alongside a tighter
+    core `GlowInstance` (`105..175 u`, `[20, 7.5, 2] * on^3`) so close chase cameras do not white out.
+- **Measured & Verified:**
+  - **Visuals (`de_nuke`):** `huNter-` Yard HE blows open the center of `magixx`'s 3-smoke wall down to asphalt,
+    revealing the yellow Main doorway, Red Container, and active molotov behind the wall before organically closing over
+    ~4.8 s; first-person POV shows amber internal scatter at `+0.06 s` and a clear sightline onto Red Container through
+    `+1.4 s`; A-Main open-vs-concrete-wall check confirms zero leakage through solid walls; staggered 2-HE test confirms
+    independent multi-slot carving and refill.
+  - **Determinism:** standalone smoke (`t = 15.0 s`), Nuke Yard 3-smoke + HE break (`t = 17.12 s`), and 2-HE multi-blast
+    (`t = 6.20 s`) offscreen renders are byte-identical across runs.
+  - **Offscreen frame time (`de_nuke` Yard 3 smokes at `2880×1800` Ultra, 3 alternated pairs of 90 frames, `vm.loadavg`
+    26.0–26.5):** `9.65–9.96 ms` median before blast (0 blasts) vs `11.61–12.02 ms` during active blast (+1.9 ms across
+    3 stacked 5K clouds); standalone smokes hit the zero-cost early-out path.
+  - **Checks:** `cargo test --release --workspace`, targeted `-- --ignored` (`nades-render`, `nades-sandbox`,
+    `nades-scene`), `cargo clippy --release --workspace --all-targets -- -D warnings`, `just format-check`,
+    `just check-windows`, and `nv12_vs_ffmpeg` (0 byte diffs) all pass. `scene.rs` v1/v2 contract unchanged.
+
+

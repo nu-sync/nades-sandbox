@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use nades_scene::smoke::{CELLS, Cloud, GRID};
+use nades_scene::smoke::{CELLS, Cloud, GRID, MAX_BLASTS};
 
 use crate::post::HDR_FORMAT;
 use crate::throw::{source_to_scene, to_source_dir};
@@ -23,7 +23,7 @@ use crate::view::{INCH, View};
 pub const ACCUMULATE: u32 = 16;
 
 /// Dynamic uniform offset stride for multi-sample smoke passes in one submission.
-const SMOKE_STRIDE: u64 = 256;
+const SMOKE_STRIDE: u64 = 512;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -40,6 +40,29 @@ struct SmokeUniform {
     sun_color: [f32; 4],
     sky_color: [f32; 4],
     screen: [f32; 4],
+    // x: blast slot count (0..=MAX_BLASTS), y: 1 when 32³ blast_mask is uploaded, zw: unused
+    blast_meta: [f32; 4],
+    // xyz: blast detonation position (Hammer units), w: seconds since detonation (< 0 inactive)
+    blast_pos: [[f32; 4]; MAX_BLASTS],
+    // x: core clear radius, y: edge feather width, z: total break duration (s), w: unused
+    blast_params: [[f32; 4]; MAX_BLASTS],
+}
+
+const _: () = assert!(std::mem::size_of::<SmokeUniform>() <= SMOKE_STRIDE as usize);
+
+/// One HE blast carving a temporary hole in a smoke cloud.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SmokeBlast {
+    /// World detonation position in Hammer units.
+    pub pos: [f32; 3],
+    /// Seconds elapsed since this HE detonated (`< 0` while inactive).
+    pub elapsed: f32,
+    /// Core clearing radius in Hammer units.
+    pub radius: f32,
+    /// Edge transition width in Hammer units.
+    pub feather: f32,
+    /// Total duration (seconds) until the cavity fully seals.
+    pub duration: f32,
 }
 
 /// What one frame's composite draws of the smoke.
@@ -51,6 +74,12 @@ pub struct SmokeFrame {
     pub fade: f32,
     /// Jittered frames averaged into the target so far: 0 starts the picture over.
     pub accumulated: u32,
+    /// Up to [`MAX_BLASTS`] HE blasts interacting with this cloud (channel `k` of the blast mask).
+    pub blasts: [SmokeBlast; MAX_BLASTS],
+    /// Number of valid entries in `blasts` (`0..=MAX_BLASTS`).
+    pub blast_count: u32,
+    /// Non-zero hash of the blast set whose 32³ wall-occlusion mask is uploaded on this cloud.
+    pub mask_key: u64,
 }
 
 /// The light the smoke is drawn in: towards the sun (Hammer units' axes), the sun's colour and the sky's.
@@ -87,6 +116,7 @@ pub struct SharedSmoke {
     smoke_layout: wgpu::BindGroupLayout,
     scene_layout: wgpu::BindGroupLayout,
     placeholder_noise: wgpu::Texture,
+    placeholder_mask: wgpu::Texture,
     clamped: wgpu::Sampler,
     repeated: wgpu::Sampler,
 }
@@ -104,6 +134,7 @@ impl SharedSmoke {
                 fragment(2, volume_type),
                 fragment(3, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
                 fragment(4, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                fragment(5, volume_type),
             ],
         });
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -133,6 +164,7 @@ impl SharedSmoke {
             cache: None,
         });
         let placeholder_noise = volume_texture(device, "no smoke noise", 1, wgpu::TextureFormat::R8Unorm);
+        let placeholder_mask = volume_texture(device, "no blast mask", 1, wgpu::TextureFormat::Rgba8Unorm);
         let clamped = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("smoke volume"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let repeated = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("smoke noise"),
@@ -143,7 +175,7 @@ impl SharedSmoke {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { pipeline, smoke_layout, scene_layout, placeholder_noise, clamped, repeated }
+        Self { pipeline, smoke_layout, scene_layout, placeholder_noise, placeholder_mask, clamped, repeated }
     }
 }
 
@@ -163,6 +195,9 @@ struct Slot {
     key: u64,
     uniform: wgpu::Buffer,
     volume: wgpu::Texture,
+    /// Lazily allocated 32³ RGBA8 per-blast wall-occlusion mask; None binds `placeholder_mask`.
+    mask: Option<wgpu::Texture>,
+    mask_key: u64,
     group: wgpu::BindGroup,
     cloud: (Vec3, Vec3, Vec3),
     frame: Option<SmokeFrame>,
@@ -219,7 +254,7 @@ impl Composite {
     pub fn with_shared(device: &wgpu::Device, light: SmokeLight, shared: Arc<SharedSmoke>) -> Self {
         let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("smoke"), size: SMOKE_STRIDE, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let volume = volume_texture(device, "smoke volume", GRID as u32, wgpu::TextureFormat::Rgba8Unorm);
-        let group = Self::bind(device, &shared.smoke_layout, &uniform, &volume, &shared.placeholder_noise, &shared.clamped, &shared.repeated);
+        let group = Self::bind(device, &shared.smoke_layout, &uniform, &volume, &shared.placeholder_noise, &shared.placeholder_mask, &shared.clamped, &shared.repeated);
         Self { shared, uniform, volume, noise: None, group, light, slots: Vec::new() }
     }
 
@@ -239,8 +274,8 @@ impl Composite {
                         let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("smoke"), size: SMOKE_STRIDE * u64::from(ACCUMULATE), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
                         let volume = volume_texture(device, "smoke volume", GRID as u32, wgpu::TextureFormat::Rgba8Unorm);
                         let noise = self.noise.clone().unwrap_or_else(|| self.shared.placeholder_noise.clone());
-                        let group = Self::bind(device, &self.shared.smoke_layout, &uniform, &volume, &noise, &self.shared.clamped, &self.shared.repeated);
-                        Slot { key, uniform, volume, group, cloud: placement(cloud), frame }
+                        let group = Self::bind(device, &self.shared.smoke_layout, &uniform, &volume, &noise, &self.shared.placeholder_mask, &self.shared.clamped, &self.shared.repeated);
+                        Slot { key, uniform, volume, mask: None, mask_key: 0, group, cloud: placement(cloud), frame }
                     });
                     queue.write_texture(
                         slot.volume.as_image_copy(),
@@ -249,11 +284,40 @@ impl Composite {
                         wgpu::Extent3d { width: GRID as u32, height: GRID as u32, depth_or_array_layers: GRID as u32 },
                     );
                     slot.key = key;
+                    slot.mask_key = 0;
                     slot
                 }
             };
             self.slots.push(Slot { cloud: placement(cloud), frame, ..slot });
         }
+    }
+
+    /// Whether cloud `key` already holds the 32³ wall-occlusion mask for `mask_key` on the GPU.
+    pub fn has_mask(&self, key: u64, mask_key: u64) -> bool {
+        mask_key != 0 && self.slots.iter().any(|s| s.key == key && s.mask.is_some() && s.mask_key == mask_key)
+    }
+
+    /// Uploads a 32³ RGBA8 wall-occlusion mask for cloud `key` under `mask_key`, allocating the 3D texture lazily.
+    pub fn set_cloud_mask(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: u64, mask_key: u64, mask_bytes: &[u8]) {
+        if mask_bytes.len() != CELLS * 4 {
+            return;
+        }
+        let Some(slot) = self.slots.iter_mut().find(|s| s.key == key) else {
+            return;
+        };
+        let created = slot.mask.is_none();
+        let mask_tex = slot.mask.get_or_insert_with(|| volume_texture(device, "smoke blast mask", GRID as u32, wgpu::TextureFormat::Rgba8Unorm));
+        queue.write_texture(
+            mask_tex.as_image_copy(),
+            mask_bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(GRID as u32 * 4), rows_per_image: Some(GRID as u32) },
+            wgpu::Extent3d { width: GRID as u32, height: GRID as u32, depth_or_array_layers: GRID as u32 },
+        );
+        if created {
+            let noise = self.noise.as_ref().unwrap_or(&self.shared.placeholder_noise);
+            slot.group = Self::bind(device, &self.shared.smoke_layout, &slot.uniform, &slot.volume, noise, mask_tex, &self.shared.clamped, &self.shared.repeated);
+        }
+        slot.mask_key = mask_key;
     }
 
     /// Makes the shown clouds' next pass their `accumulated`-th jittered sample of the same moment.
@@ -293,7 +357,8 @@ impl Composite {
         }
     }
 
-    fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, volume: &wgpu::Texture, noise: &wgpu::Texture, clamped: &wgpu::Sampler, repeated: &wgpu::Sampler) -> wgpu::BindGroup {
+    #[allow(clippy::too_many_arguments)]
+    fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, volume: &wgpu::Texture, noise: &wgpu::Texture, mask: &wgpu::Texture, clamped: &wgpu::Sampler, repeated: &wgpu::Sampler) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smoke"),
             layout,
@@ -303,6 +368,7 @@ impl Composite {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&noise.create_view(&Default::default())) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(clamped) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(repeated) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&mask.create_view(&Default::default())) },
             ],
         })
     }
@@ -323,9 +389,10 @@ impl Composite {
 
     /// Raymarches the smoke through `noise` ([`noise_texture`], made once and shared by every map's composite).
     pub fn set_noise(&mut self, device: &wgpu::Device, noise: &wgpu::Texture) {
-        self.group = Self::bind(device, &self.shared.smoke_layout, &self.uniform, &self.volume, noise, &self.shared.clamped, &self.shared.repeated);
+        self.group = Self::bind(device, &self.shared.smoke_layout, &self.uniform, &self.volume, noise, &self.shared.placeholder_mask, &self.shared.clamped, &self.shared.repeated);
         for slot in &mut self.slots {
-            slot.group = Self::bind(device, &self.shared.smoke_layout, &slot.uniform, &slot.volume, noise, &self.shared.clamped, &self.shared.repeated);
+            let mask = slot.mask.as_ref().unwrap_or(&self.shared.placeholder_mask);
+            slot.group = Self::bind(device, &self.shared.smoke_layout, &slot.uniform, &slot.volume, noise, mask, &self.shared.clamped, &self.shared.repeated);
         }
         self.noise = Some(noise.clone());
     }
@@ -348,11 +415,19 @@ impl Composite {
         };
         let (right, up, back) = (axis(Vec3::X), axis(Vec3::Y), axis(Vec3::Z));
         let eye = to_source_dir(view.eye) / INCH;
-        let base = |cloud: Option<(Vec3, Vec3, Vec3)>, frame: Option<SmokeFrame>, extra_accum: u32| {
+        let base = |cloud: Option<(Vec3, Vec3, Vec3)>, frame: Option<SmokeFrame>, has_mask: bool, extra_accum: u32| {
             let (origin, lo, hi) = cloud.unwrap_or((Vec3::ZERO, Vec3::ZERO, Vec3::ZERO));
             let on = frame.is_some() && cloud.is_some() && self.noise.is_some();
-            let f = frame.unwrap_or(SmokeFrame { seconds: 0.0, fade: 0.0, accumulated: 0 });
+            let f = frame.unwrap_or(SmokeFrame { seconds: 0.0, fade: 0.0, accumulated: 0, blasts: [SmokeBlast::default(); MAX_BLASTS], blast_count: 0, mask_key: 0 });
             let l = &self.light;
+            let count = f.blast_count.min(MAX_BLASTS as u32);
+            let mut blast_pos = [[0.0f32; 4]; MAX_BLASTS];
+            let mut blast_params = [[0.0f32; 4]; MAX_BLASTS];
+            for i in 0..count as usize {
+                let b = f.blasts[i];
+                blast_pos[i] = [b.pos[0], b.pos[1], b.pos[2], b.elapsed];
+                blast_params[i] = [b.radius, b.feather, b.duration, 0.0];
+            }
             SmokeUniform {
                 inverse_view_proj: inv_view_proj,
                 eye: [eye.x, eye.y, eye.z, if on { 1.0 } else { 0.0 }],
@@ -366,18 +441,22 @@ impl Composite {
                 sun_color: [l.sun_color.x, l.sun_color.y, l.sun_color.z, 0.0],
                 sky_color: [l.sky_color.x, l.sky_color.y, l.sky_color.z, 0.0],
                 screen: [size.0 as f32, size.1 as f32, 0.0, 0.0],
+                blast_meta: [count as f32, if has_mask { 1.0 } else { 0.0 }, 0.0, 0.0],
+                blast_pos,
+                blast_params,
             }
         };
         if !self.any() {
-            let u = base(None, None, 0);
+            let u = base(None, None, false, 0);
             queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
             return;
         }
         let mut staging = [0u8; SMOKE_STRIDE as usize * ACCUMULATE as usize];
         let u_size = std::mem::size_of::<SmokeUniform>();
         for slot in self.slots.iter().filter(|s| s.frame.is_some()) {
+            let has_mask = slot.mask.is_some() && slot.frame.is_some_and(|f| f.mask_key != 0 && f.mask_key == slot.mask_key);
             for k in 0..count {
-                let u = base(Some(slot.cloud), slot.frame, k as u32);
+                let u = base(Some(slot.cloud), slot.frame, has_mask, k as u32);
                 let at = k * SMOKE_STRIDE as usize;
                 staging[at..at + u_size].copy_from_slice(bytemuck::bytes_of(&u));
             }
