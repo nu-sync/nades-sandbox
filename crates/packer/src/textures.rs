@@ -26,8 +26,9 @@ use nades_source2::vpk::Vpk;
 use nades_source2::{Format, Vtex};
 use rayon::prelude::*;
 
-/// Base colour images are resized by the export so that their longest side fits this.
-pub const MAX_SIZE: u32 = 1024;
+/// Base colour textures keep up to this longest side in Pack v5 (2048 px; `crates/twin/src/upload.rs`
+/// slices mips down to 1024 px on Medium/High and 512 px on Low).
+pub const MAX_SIZE: u32 = 2048;
 /// Chunks close once they would pass this.
 pub const CHUNK_TARGET: u64 = 32 << 20;
 /// The `TextureParams` entries that hold a material's base colour, by shader: `g_tColor` (csgo_complex,
@@ -235,22 +236,25 @@ pub fn first_fitting_mip(width: u32, height: u32, mips: u32, max: u32) -> u32 {
     first
 }
 
-/// Whether game texture `vtex` can stand for an export image of `expected` size: its format, its first mip that fits
-/// [`MAX_SIZE`], and that mip's size. Returns the format and that mip, or why not.
+/// Whether game texture `vtex` can stand for an export image of `expected` size: validates that the `.vtex_c`
+/// matches the export's downscaled `(ew, eh)` at the export's cap, while returning the first mip that fits
+/// [`MAX_SIZE`] (2048 px) so Pack v5 preserves native 2K blocks even from 1024-capped `.glb` exports.
 pub fn fits(vtex: &Vtex, expected: Option<(u32, u32)>) -> Result<(TextureFormat, u32), String> {
     if !vtex.is_2d() {
         return Err("a cube, volume or layered texture".into());
     }
     let format = colour_format(vtex.format).ok_or_else(|| format!("{:?} is not a colour format", vtex.format))?;
+    if let Some((ew, eh)) = expected {
+        let export_mip = first_fitting_mip(vtex.width, vtex.height, vtex.mips, ew.max(eh));
+        let (mw, mh) = vtex.mip_dimensions(export_mip);
+        if (ew, eh) != (mw, mh) {
+            return Err(format!("the export's image is {ew}x{eh}, the game's mip {export_mip} {mw}x{mh}"));
+        }
+    }
     let first = first_fitting_mip(vtex.width, vtex.height, vtex.mips, MAX_SIZE);
     let (w, h) = vtex.mip_dimensions(first);
     if format != TextureFormat::Rgba8 && (w % 4 != 0 || h % 4 != 0) {
         return Err(format!("mip {first} is {w}x{h}: not whole 4x4 blocks"));
-    }
-    if let Some((ew, eh)) = expected
-        && (ew, eh) != (w, h)
-    {
-        return Err(format!("the export's image is {ew}x{eh}, the game's mip {first} {w}x{h}"));
     }
     Ok((format, first))
 }
@@ -258,10 +262,29 @@ pub fn fits(vtex: &Vtex, expected: Option<(u32, u32)>) -> Result<(TextureFormat,
 /// Whether game texture `vtex` can be used as `semantic`, and from which mip so that its longest side fits
 /// `max_size`: returns the format and that mip, or why not. Mips below a whole 4×4 block are never the first one.
 pub fn usable(vtex: &Vtex, semantic: Semantic, max_size: u32) -> Result<(TextureFormat, u32), String> {
-    let (cube, volume) = (semantic == Semantic::Sky, matches!(semantic, Semantic::ProbeIrradiance | Semantic::ProbeShadows));
-    let shape = if cube { vtex.is_cube() } else if volume { vtex.is_volume() } else { vtex.is_2d() };
+    let cube = semantic == Semantic::Sky;
+    let cube_array = semantic == Semantic::EnvMap;
+    let volume = matches!(semantic, Semantic::ProbeIrradiance | Semantic::ProbeShadows);
+    let shape = if cube {
+        vtex.is_cube()
+    } else if cube_array {
+        vtex.is_cube_array()
+    } else if volume {
+        vtex.is_volume()
+    } else {
+        vtex.is_2d()
+    };
     if !shape {
-        return Err(format!("flags {:#x}, depth {}: not a {}", vtex.flags, vtex.depth, if cube { "cube map" } else if volume { "volume" } else { "2D texture" }));
+        let want = if cube {
+            "cube map"
+        } else if cube_array {
+            "cube map or cube array"
+        } else if volume {
+            "volume"
+        } else {
+            "2D texture"
+        };
+        return Err(format!("flags {:#x}, depth {}: not a {want}", vtex.flags, vtex.depth));
     }
     let format = pack_format(vtex.format);
     let allowed = match semantic {
@@ -269,6 +292,7 @@ pub fn usable(vtex: &Vtex, semantic: Semantic, max_size: u32) -> Result<(Texture
         Semantic::NormalHemiOct | Semantic::Data => !matches!(vtex.format, Format::Bc6h),
         Semantic::NormalRgb => false,
         Semantic::Irradiance | Semantic::Sky | Semantic::ProbeIrradiance => vtex.format == Format::Bc6h,
+        Semantic::EnvMap => vtex.format == Format::Bc6h || colour_format(vtex.format).is_some(),
         Semantic::ProbeShadows => nades_pack::scene::shadow_channels(format).is_some(),
         Semantic::IrradianceDirection => vtex.format == Format::Dxt1,
         Semantic::Shadows => nades_pack::scene::shadow_channels(format).is_some(),
@@ -527,19 +551,22 @@ mod tests {
     }
 
     fn vtex(format: Format, width: u32, height: u32, mips: u32) -> Vtex {
-        Vtex { width, height, depth: 1, format, mips, flags: 0, stored: vec![0; mips as usize], lz4: true, data_start: 0 }
+        Vtex { width, height, depth: 1, format, mips, flags: 0, stored: vec![0; mips as usize], lz4: true, data_start: 0, cubemap_sh: Vec::new() }
     }
 
     #[test]
-    fn the_first_mip_that_fits_1024_must_be_the_exports_size() {
-        assert_eq!(first_fitting_mip(2048, 2048, 12, 1024), 1);
-        assert_eq!(first_fitting_mip(4096, 1024, 13, 1024), 2);
-        assert_eq!(first_fitting_mip(512, 512, 10, 1024), 0);
+    fn the_first_mip_that_fits_2048_validates_against_the_exports_size() {
+        assert_eq!(first_fitting_mip(2048, 2048, 12, 2048), 0);
+        assert_eq!(first_fitting_mip(4096, 1024, 13, 2048), 1);
+        assert_eq!(first_fitting_mip(512, 512, 10, 2048), 0);
         // a chain that stops early keeps its last mip
         assert_eq!(first_fitting_mip(4096, 4096, 2, 1024), 1);
-        assert_eq!(fits(&vtex(Format::Bc7, 2048, 1024, 12), Some((1024, 512))), Ok((TextureFormat::Bc7, 1)));
+        // 2048x1024 game texture matches a 1024x512 export WebP while keeping mip 0 (2048x1024)
+        assert_eq!(fits(&vtex(Format::Bc7, 2048, 1024, 12), Some((1024, 512))), Ok((TextureFormat::Bc7, 0)));
+        assert_eq!(fits(&vtex(Format::Bc7, 4096, 2048, 13), Some((1024, 512))), Ok((TextureFormat::Bc7, 1)));
         assert_eq!(fits(&vtex(Format::Dxt1, 512, 512, 10), None), Ok((TextureFormat::Bc1, 0)));
-        assert!(fits(&vtex(Format::Bc7, 2048, 2048, 12), Some((512, 512))).is_err(), "a size the export did not make");
+        // aspect-ratio mismatch still fails
+        assert!(fits(&vtex(Format::Bc7, 2048, 1024, 12), Some((512, 512))).is_err(), "aspect ratio mismatch");
         assert!(fits(&vtex(Format::Ati1n, 1024, 1024, 11), None).is_err(), "a mask is not a colour");
         assert!(fits(&vtex(Format::Bc7, 1024, 6, 11), None).is_err(), "partial blocks");
         let mut cube = vtex(Format::Bc7, 256, 256, 9);

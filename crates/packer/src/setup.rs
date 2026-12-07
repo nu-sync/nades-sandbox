@@ -138,12 +138,12 @@ pub fn run(inputs: &Inputs, tool: &Path) -> Result<Setup> {
     }
     ensure!(inputs.vpk().is_file(), "{} is not in the depot's manifest", inputs.vpk().display());
     let pak = Vpk::open(&inputs.pak()).with_context(|| inputs.pak().display().to_string())?;
-    // the 3D skybox's prefab, from the entity lump
-    let read_lump = |pak: &Vpk| -> Result<lump::Lump> {
+    // the 3D skybox's prefab, from the entity lump (pak: None so we don't try decompiling un-fetched sky/vpost assets yet)
+    let read_lump = |pak: Option<&Vpk>| -> Result<lump::Lump> {
         let mut d = lump::Decompiler::new(cli, &std::env::temp_dir(), &format!("setup-{map}"))?;
-        lump::read(&mut d, &lump::Game { maps: inputs.csgo().join("maps"), pak: Some(pak), pak_path: inputs.pak() }, map)
+        lump::read(&mut d, &lump::Game { maps: inputs.csgo().join("maps"), pak, pak_path: inputs.pak() }, map)
     };
-    let first = read_lump(&pak)?;
+    let first = read_lump(None)?;
     let prefab = match &first.entities {
         text if !text.is_empty() => {
             let blocks = lump::blocks(text);
@@ -192,16 +192,46 @@ pub fn run(inputs: &Inputs, tool: &Path) -> Result<Setup> {
     // the sky, the post-processing, the fog's sky and the effects
     let mut more: Vec<String> = crate::effects::FLIPBOOKS.iter().map(|n| format!("{}/{n}.vtex_c", crate::effects::FLIPBOOK_DIR)).chain([crate::effects::NOISE.to_string()]).collect();
     // the materials of the sky the game draws (the prefab's or the map's) and of the fog's sky, by name
+    // plus any textures those materials name in their DATA block (s2v-CLI loads referenced textures when decompiling a .vmat_c)
+    let mut sky_materials: Vec<String> = Vec::new();
     for material in [first.post.get("sky").and_then(|s| s.get("material")), first.post.get("fog").and_then(|f| f.get("sky")).and_then(|s| s.get("material"))].into_iter().flatten() {
-        more.extend(material.as_str().map(compiled));
+        if let Some(m) = material.as_str() {
+            let c = compiled(m);
+            more.push(c.clone());
+            sky_materials.push(c);
+            if let Some(tex) = lump::sky_texture(None, m, &pak) {
+                more.push(compiled(&tex));
+            }
+        }
     }
     let blocks = lump::blocks(&first.entities);
     for b in lump::classes(&blocks, "post_processing_volume") {
         more.extend(lump::keyvalue(b, "postprocessing").and_then(|v| lump::resource(v, ".vpost")).map(|r| compiled(&r)));
     }
     fetcher.archives(&pak, &more)?;
+    // inspect each sky material's DATA block (no external dependency resolution) to fetch any cross-named sky texture
+    let mut sky_deps = Vec::new();
+    for mat in &sky_materials {
+        if let Ok(out) = Command::new(cli).arg("-i").arg(inputs.pak()).args(["-f", mat, "-b", "DATA"]).current_dir(&scratch).output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut rest = text.as_ref();
+            while let Some(at) = rest.find("resource:\"") {
+                rest = &rest[at + "resource:\"".len()..];
+                if let Some(end) = rest.find('"') {
+                    let res = &rest[..end];
+                    if res.ends_with(".vtex") {
+                        sky_deps.push(compiled(res));
+                    }
+                    rest = &rest[end + 1..];
+                }
+            }
+        }
+    }
+    fetcher.archives(&pak, &sky_deps)?;
     // the sky's texture, which its material names
-    let second = read_lump(&pak)?;
+    let second = read_lump(Some(&pak))?;
     if let Some(material) = second.post.get("sky").and_then(|s| s.get("material")).and_then(|m| m.as_str())
         && let Some(texture) = lump::sky_texture(second.sky_vmat.as_deref(), material, &pak)
     {

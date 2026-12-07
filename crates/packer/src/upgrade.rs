@@ -14,8 +14,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use glam::{Mat4, Vec3};
 use memmap2::Mmap;
 use nades_pack::scene::{
-    AlphaMode, Bounds, Chunk, Draw, GradientFog, IndexFormat, Instances, LightmapUv, Lightmaps, Material, Mip, Post, Probes, Scene, Semantic, Shading, Sky, Skybox, Span, Stats, Sun, Texture,
-    TextureFormat, TextureSource, TextureStorage, UvSet, UvSpan, align_up,
+    AlphaMode, Bounds, Chunk, Draw, Effects, Environment, GradientFog, IndexFormat, Instances, Layer, Layered, LightmapUv, Lightmaps, Material, Mip, Post, Probes, Scene, Semantic, Shading, Skipped,
+    Sky, Skybox, Span, Stats, Sun, Texture, TextureFormat, TextureSource, TextureStorage, UvSet, UvSpan, align_up,
 };
 use nades_pack::shared_textures::texture_key;
 use nades_pack::{Contents, MAGIC, SectionKind};
@@ -76,9 +76,139 @@ struct SkyboxV3 {
 }
 
 #[derive(Deserialize)]
+struct EnvironmentV3 {
+    layers: Vec<Layer>,
+    new_blending: bool,
+    tint: [f32; 3],
+    tint_amount: f32,
+}
+
+#[derive(Deserialize)]
+struct EffectsV3 {
+    additive: bool,
+    masks: [Option<[f32; 4]>; 3],
+    color_boost: f32,
+    opacity: f32,
+    fade: [f32; 4],
+    fresnel: [f32; 4],
+    feather: [f32; 2],
+}
+
+#[derive(Deserialize)]
+enum ShadingV3 {
+    Generic,
+    Environment(EnvironmentV3),
+    Layered(Layered),
+    Effects(EffectsV3),
+    Unlit { additive: bool },
+    Black,
+}
+
+#[derive(Deserialize)]
+struct MaterialV3 {
+    name: String,
+    shader: String,
+    shading: ShadingV3,
+    base_color: Option<u32>,
+    base_color_factor: [f32; 4],
+    normal: Option<u32>,
+    occlusion: Option<u32>,
+    alpha: AlphaMode,
+    double_sided: bool,
+}
+
+impl From<MaterialV3> for Material {
+    fn from(m: MaterialV3) -> Self {
+        let shading = match m.shading {
+            ShadingV3::Generic => Shading::Generic,
+            ShadingV3::Environment(e) => Shading::Environment(Environment {
+                layers: e.layers,
+                new_blending: e.new_blending,
+                tint: e.tint,
+                tint_amount: e.tint_amount,
+                wetness: false,
+                wetness_params: None,
+            }),
+            ShadingV3::Layered(l) => Shading::Layered(l),
+            ShadingV3::Effects(e) => Shading::Effects(Effects {
+                additive: e.additive,
+                masks: e.masks,
+                mask_textures: [None; 3],
+                color_boost: e.color_boost,
+                opacity: e.opacity,
+                fade: e.fade,
+                fresnel: e.fresnel,
+                feather: e.feather,
+            }),
+            ShadingV3::Unlit { additive } => Shading::Unlit { additive },
+            ShadingV3::Black => Shading::Black,
+        };
+        Material { name: m.name, shader: m.shader, shading, base_color: m.base_color, base_color_factor: m.base_color_factor, normal: m.normal, occlusion: m.occlusion, alpha: m.alpha, double_sided: m.double_sided }
+    }
+}
+
+#[derive(Deserialize)]
+struct StatsV3 {
+    images: u32,
+    base_color_images: u32,
+    by_name: u32,
+    by_texture_params: u32,
+    by_fallback: u32,
+    material_textures_game: u32,
+    material_textures_export: u32,
+    material_textures_missing: u32,
+    draws: u32,
+    skybox_draws: u32,
+    instanced_draws: u32,
+    instances: u32,
+    lightmapped_texcoord2: u32,
+    lightmapped_texcoord1: u32,
+    unlit: u32,
+    lightmap_rule_differs_from_web: u32,
+    probe_lit_by_game: u32,
+    lightmapped_unknown: u32,
+    mirrored: u32,
+    triangles: u64,
+    vertices: u64,
+    shading: [u32; 6],
+    skipped: Vec<Skipped>,
+}
+
+impl From<StatsV3> for Stats {
+    fn from(s: StatsV3) -> Self {
+        let [a, b, c, d, e, f] = s.shading;
+        Stats {
+            images: s.images,
+            base_color_images: s.base_color_images,
+            by_name: s.by_name,
+            by_texture_params: s.by_texture_params,
+            by_fallback: s.by_fallback,
+            material_textures_game: s.material_textures_game,
+            material_textures_export: s.material_textures_export,
+            material_textures_missing: s.material_textures_missing,
+            draws: s.draws,
+            skybox_draws: s.skybox_draws,
+            instanced_draws: s.instanced_draws,
+            instances: s.instances,
+            lightmapped_texcoord2: s.lightmapped_texcoord2,
+            lightmapped_texcoord1: s.lightmapped_texcoord1,
+            unlit: s.unlit,
+            lightmap_rule_differs_from_web: s.lightmap_rule_differs_from_web,
+            probe_lit_by_game: s.probe_lit_by_game,
+            lightmapped_unknown: s.lightmapped_unknown,
+            mirrored: s.mirrored,
+            triangles: s.triangles,
+            vertices: s.vertices,
+            shading: [a, b, c, d, e, f, 0, 0],
+            skipped: s.skipped,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct SceneV3 {
     draws: Vec<DrawV3>,
-    materials: Vec<Material>,
+    materials: Vec<MaterialV3>,
     textures: Vec<TextureV3>,
     chunks: Vec<Chunk>,
     lightmaps: Option<Lightmaps>,
@@ -87,7 +217,7 @@ struct SceneV3 {
     sky: Option<Sky>,
     skybox: Option<SkyboxV3>,
     post: Post,
-    stats: Stats,
+    stats: StatsV3,
 }
 
 struct RawPack {
@@ -176,7 +306,7 @@ pub fn upgrade_dir(src_dir: &Path, dst_dir: &Path) -> Result<UpgradeReport> {
                 }
                 continue;
             }
-            ensure!(raw.version == 3, "{}: expected format 3, found {}", src.display(), raw.version);
+            ensure!(raw.version == 3 || raw.version == 4, "{}: expected format 3 or 4, found {}", src.display(), raw.version);
             let sections: Vec<(SectionKind, &[u8])> = raw
                 .contents
                 .sections
@@ -265,7 +395,8 @@ fn upgrade_map_pack(raw: &RawPack, dst: &Path) -> Result<()> {
         })
     };
 
-    let materials = &v3.materials;
+    let converted_materials: Vec<Material> = v3.materials.into_iter().map(Material::from).collect();
+    let materials = &converted_materials;
     let mut upgrade_draws = |draws: Vec<DrawV3>, cluster: bool| -> Vec<Draw> {
         let mut out = Vec::with_capacity(draws.len());
         for d in draws {
@@ -389,8 +520,7 @@ fn upgrade_map_pack(raw: &RawPack, dst: &Path) -> Result<()> {
     // 2. Drop unused baked-shadow mips 1.. (when not sampled by anything else) + exact content-hash dedupe.
     let lightmaps_iter = || [v3.lightmaps, skybox.as_ref().and_then(|k| k.lightmaps)].into_iter().flatten();
     let shadow_set: HashSet<u32> = lightmaps_iter().filter_map(|l| l.shadows).collect();
-    let other_set: HashSet<u32> = v3
-        .materials
+    let other_set: HashSet<u32> = converted_materials
         .iter()
         .flat_map(Material::textures)
         .chain(v3.sky.map(|s| s.texture))
@@ -459,30 +589,9 @@ fn upgrade_map_pack(raw: &RawPack, dst: &Path) -> Result<()> {
         }
     }
 
-    let mut new_materials = v3.materials;
-    let remap_opt = |t: &mut Option<u32>| {
-        if let Some(i) = t {
-            *i = final_remap[*i as usize];
-        }
-    };
+    let mut new_materials = converted_materials;
     for m in &mut new_materials {
-        remap_opt(&mut m.base_color);
-        remap_opt(&mut m.normal);
-        remap_opt(&mut m.occlusion);
-        match &mut m.shading {
-            Shading::Environment(e) => {
-                for l in &mut e.layers {
-                    remap_opt(&mut l.color);
-                    remap_opt(&mut l.normal);
-                    remap_opt(&mut l.height);
-                }
-            }
-            Shading::Layered(l) => {
-                remap_opt(&mut l.color2);
-                remap_opt(&mut l.modulation);
-            }
-            Shading::Generic | Shading::Effects(_) | Shading::Unlit { .. } | Shading::Black => {}
-        }
+        m.remap_textures(|i| final_remap[i as usize]);
     }
     let remap_lm = |l: Lightmaps| Lightmaps {
         irradiance: final_remap[l.irradiance as usize],
@@ -500,7 +609,7 @@ fn upgrade_map_pack(raw: &RawPack, dst: &Path) -> Result<()> {
     let skybox = skybox.map(|k| Skybox { lightmaps: k.lightmaps.map(remap_lm), ..k });
 
     // Recompute stats reflecting clustered draws.
-    let mut stats = v3.stats;
+    let mut stats = Stats::from(v3.stats);
     stats.draws = map_draws.len() as u32;
     stats.skybox_draws = skybox.as_ref().map_or(0, |k| k.draws.len() as u32);
     let all_draws: Vec<&Draw> = map_draws.iter().chain(skybox.iter().flat_map(|k| k.draws.iter())).collect();
@@ -518,6 +627,8 @@ fn upgrade_map_pack(raw: &RawPack, dst: &Path) -> Result<()> {
         chunks: new_chunks,
         lightmaps,
         probes,
+        env_maps: None,
+        lights: Vec::new(),
         sun: v3.sun,
         sky,
         skybox,

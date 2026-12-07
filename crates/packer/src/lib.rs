@@ -304,13 +304,19 @@ fn plan_game(game: &GameIndex, want: &Want, path: &str) -> Result<Option<Planned
     let Some(file) = game.find(path) else { return Ok(None) };
     let bytes = game.read(&file).map_err(|e| format!("{e:#}"))?;
     let vtex = nades_source2::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    let (format, first) = textures::usable(&vtex, want.semantic, want.max_size).map_err(|e| format!("{path}: {e}"))?;
+    // Real lamps/bulbs store g_tSelfIllumMask in single-channel ATI1N (BC4, linear) while signs use BC1/BC7 sRGB.
+    let (semantic, srgb) = if want.slot == Slot::SelfIllumMask && matches!(vtex.format, nades_source2::Format::Ati1n | nades_source2::Format::Ati2n) {
+        (Semantic::Data, false)
+    } else {
+        (want.semantic, want.srgb)
+    };
+    let (format, first) = textures::usable(&vtex, semantic, want.max_size).map_err(|e| format!("{path}: {e}"))?;
     let source = TextureSource::ByTextureParams { param: want.param.clone(), file: path.to_string(), first_mip: first };
     let fill = match file {
         GameFile::Disk(path) => Fill::GameFile { path, first },
         GameFile::Pak(entry) => Fill::Pak { entry, first },
     };
-    Ok(Some(textures::from_vtex(path.to_string(), &vtex, format, want.srgb, want.semantic, source, fill)))
+    Ok(Some(textures::from_vtex(path.to_string(), &vtex, format, srgb, semantic, source, fill)))
 }
 
 /// A texture from one of the map's own VPKs, all of its mips.
@@ -481,7 +487,19 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     }
     for (m, image) in base_image.iter().enumerate() {
         if let Some(&t) = image.as_ref().and_then(|key| plan.by_image.get(key)) {
-            materials::fill(&mut materials[m], Slot::BaseColor, t);
+            let fmt = plan.planned[t as usize].texture.format;
+            materials::fill(&mut materials[m], Slot::BaseColor, t, fmt);
+            // Export WebP fallback images dropped alpha on opaque materials; never read opaque 1.0 alpha as metalness.
+            if matches!(plan.planned[t as usize].texture.source, TextureSource::ExportImage { .. })
+                && let Shading::Complex(c) = &mut materials[m].shading
+                && matches!(c.metalness, nades_pack::scene::Metalness::BaseColorAlpha)
+            {
+                c.metalness = nades_pack::scene::Metalness::Constant(0.0);
+            }
+        } else if let Shading::Complex(c) = &mut materials[m].shading
+            && matches!(c.metalness, nades_pack::scene::Metalness::BaseColorAlpha)
+        {
+            c.metalness = nades_pack::scene::Metalness::Constant(0.0);
         }
     }
     stage("base colour sources");
@@ -530,7 +548,10 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
             }
         }
         match texture {
-            Some(t) => materials::fill(&mut materials[*m as usize], want.slot, t),
+            Some(t) => {
+                let fmt = plan.planned[t as usize].texture.format;
+                materials::fill(&mut materials[*m as usize], want.slot, t, fmt);
+            }
             // a one-texel default (default_ao, default_normal) is as good as none
             None if want.path.as_deref().is_some_and(|p| p.contains("/default/")) => {}
             None => {
@@ -562,6 +583,40 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     if lightmaps.is_none() {
         bail!("{} holds no irradiance lightmap", inputs.vpk().display());
     }
+    let env_maps = match entities::env_map_texture(&entities) {
+        Some(entry) if vpk.entry(&entry).is_some() => {
+            let bytes = vpk.read_checked(&entry).with_context(|| format!("{entry} in {vpk_name}"))?.into_owned();
+            let vtex = nades_source2::parse(&bytes).with_context(|| entry.clone())?;
+            match textures::usable(&vtex, Semantic::EnvMap, u32::MAX) {
+                Ok((TextureFormat::Bc6h, _)) => {
+                    let cube_count = vtex.slices(0) / 6;
+                    let volumes = entities::env_map_volumes(&entities, &entry, &vtex.cubemap_sh, cube_count);
+                    if volumes.is_empty() {
+                        None
+                    } else {
+                        let source = TextureSource::MapVpk { vpk: vpk_name.clone(), entry: entry.clone() };
+                        let planned_env = textures::from_vtex(entry, &vtex, TextureFormat::Bc6h, false, Semantic::EnvMap, source, Fill::Vtex { bytes, first: 0 });
+                        let texture = plan.push(planned_env);
+                        Some(nades_pack::scene::EnvMaps { texture, volumes })
+                    }
+                }
+                Ok((other, _)) => {
+                    missing.push(format!("env maps {entry}: {other:?} is not BC6H"));
+                    None
+                }
+                Err(why) => {
+                    missing.push(format!("env maps {entry}: {why}"));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let shadow_channel_count = lightmaps
+        .and_then(|l| l.shadows)
+        .and_then(|s| nades_pack::scene::shadow_channels(plan.planned[s as usize].texture.format))
+        .unwrap_or(0);
+    let lights = entities::indoor_lights(&entities, shadow_channel_count);
     let skybox_lightmaps = match &skybox_file {
         Some(file) if sky_export.is_some() => {
             let name = format!("maps/{}.vpk", file.prefab);
@@ -641,33 +696,13 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     let new_index: Vec<u32> = canonical_of.into_iter().map(|c| sorted_index[c]).collect();
     let mut slots: Vec<Option<Planned>> = deduped.into_iter().map(Some).collect();
     let mut planned: Vec<Planned> = order.iter().map(|&i| slots[i].take().expect("each texture once")).collect();
-    let remap = |t: &mut Option<u32>| {
-        if let Some(i) = t {
-            *i = new_index[*i as usize];
-        }
-    };
     for m in &mut materials {
-        remap(&mut m.base_color);
-        remap(&mut m.normal);
-        remap(&mut m.occlusion);
-        match &mut m.shading {
-            Shading::Environment(e) => {
-                for l in &mut e.layers {
-                    remap(&mut l.color);
-                    remap(&mut l.normal);
-                    remap(&mut l.height);
-                }
-            }
-            Shading::Layered(l) => {
-                remap(&mut l.color2);
-                remap(&mut l.modulation);
-            }
-            Shading::Generic | Shading::Effects(_) | Shading::Unlit { .. } | Shading::Black => {}
-        }
+        m.remap_textures(|i| new_index[i as usize]);
     }
     let remap_lightmaps = |l: Lightmaps| Lightmaps { irradiance: new_index[l.irradiance as usize], directional: l.directional.map(|t| new_index[t as usize]), shadows: l.shadows.map(|t| new_index[t as usize]), ..l };
     let lightmaps = lightmaps.map(remap_lightmaps);
     let probes = probes.map(|p| nades_pack::scene::Probes { irradiance: new_index[p.irradiance as usize], shadows: p.shadows.map(|t| new_index[t as usize]), ..p });
+    let env_maps = env_maps.map(|e| nades_pack::scene::EnvMaps { texture: new_index[e.texture as usize], ..e });
     let skybox_lightmaps = skybox_lightmaps.map(remap_lightmaps);
     let sky = sky.map(|s| Sky { texture: new_index[s.texture as usize], ..s });
     let mut records: Vec<_> = planned.iter().map(|p| p.texture.clone()).collect();
@@ -710,31 +745,9 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     }
     let any_deduped_or_shared = kept_after_hash.len() < planned.len() || kept_keys.iter().any(|k| existing_shared_keys.contains(k));
     let (textures, chunks, textures_section) = if any_deduped_or_shared {
-        let remap2 = |t: &mut Option<u32>| {
-            if let Some(i) = t {
-                *i = hash_remap[*i as usize];
-            }
-        };
         for m in &mut materials {
-            remap2(&mut m.base_color);
-            remap2(&mut m.normal);
-            remap2(&mut m.occlusion);
-            match &mut m.shading {
-                Shading::Environment(e) => {
-                    for l in &mut e.layers {
-                        remap2(&mut l.color);
-                        remap2(&mut l.normal);
-                        remap2(&mut l.height);
-                    }
-                }
-                Shading::Layered(l) => {
-                    remap2(&mut l.color2);
-                    remap2(&mut l.modulation);
-                }
-                Shading::Generic | Shading::Effects(_) | Shading::Unlit { .. } | Shading::Black => {}
-            }
+            m.remap_textures(|i| hash_remap[i as usize]);
         }
-        let remap_lm2 = |l: Lightmaps| Lightmaps { irradiance: hash_remap[l.irradiance as usize], directional: l.directional.map(|t| hash_remap[t as usize]), shadows: l.shadows.map(|t| hash_remap[t as usize]), ..l };
         let mut new_textures: Vec<nades_pack::scene::Texture> = kept_after_hash
             .iter()
             .zip(&kept_keys)
@@ -768,7 +781,6 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
                 new_section[d0..d0 + n].copy_from_slice(&filled_section[s0..s0 + n]);
             }
         }
-        let _ = remap_lm2; // applied below via lightmaps/probes/skybox_lightmaps/sky
         (new_textures, new_chunks, new_section)
     } else {
         (planned.into_iter().map(|p| p.texture).collect(), chunks, filled_section)
@@ -776,6 +788,7 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     let remap_lm2 = |l: Lightmaps| Lightmaps { irradiance: hash_remap[l.irradiance as usize], directional: l.directional.map(|t| hash_remap[t as usize]), shadows: l.shadows.map(|t| hash_remap[t as usize]), ..l };
     let lightmaps = if any_deduped_or_shared { lightmaps.map(remap_lm2) } else { lightmaps };
     let probes = if any_deduped_or_shared { probes.map(|p| nades_pack::scene::Probes { irradiance: hash_remap[p.irradiance as usize], shadows: p.shadows.map(|t| hash_remap[t as usize]), ..p }) } else { probes };
+    let env_maps = if any_deduped_or_shared { env_maps.map(|e| nades_pack::scene::EnvMaps { texture: hash_remap[e.texture as usize], ..e }) } else { env_maps };
     let skybox_lightmaps = if any_deduped_or_shared { skybox_lightmaps.map(remap_lm2) } else { skybox_lightmaps };
     let sky = if any_deduped_or_shared { sky.map(|s| Sky { texture: hash_remap[s.texture as usize], ..s }) } else { sky };
     stage("fill the Textures section");
@@ -784,7 +797,7 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     let sky_draws = counts.next();
     let all_draws: Vec<&Draw> = map_draws.draws.iter().chain(sky_draws.iter().flat_map(|s| s.draws.iter())).collect();
     let sum = |f: fn(&geometry::Draws) -> u32| f(&map_draws) + sky_draws.as_ref().map_or(0, f);
-    let mut shading = [0u32; 6];
+    let mut shading = [0u32; 8];
     for m in &materials {
         shading[materials::family(&m.shading)] += 1;
     }
@@ -827,7 +840,7 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
         }),
         _ => None,
     };
-    let scene = Scene { draws: map_draws.draws, materials, textures, chunks, lightmaps, probes, sun, sky, skybox, post, stats };
+    let scene = Scene { draws: map_draws.draws, materials, textures, chunks, lightmaps, probes, env_maps, lights, sun, sky, skybox, post, stats };
     scene.validate(geometry.bytes.len() as u64, textures_section.len() as u64).map_err(|e| anyhow::anyhow!("the scene the packer made is invalid: {e}"))?;
     stage("scene and its checks");
 

@@ -402,6 +402,32 @@ pub struct Facing {
     pub max: f32,
 }
 
+/// Wetness and puddle parameters for `csgo_environment_blend.vfx` when `F_WETNESS == 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Wetness {
+    /// `g_fPuddleHeight` (default 0.5).
+    pub puddle_height: f32,
+    /// `g_fPuddleRoughness` (default 0.02).
+    pub puddle_roughness: f32,
+    /// `g_fPuddleBlendSoftness` (default 0.08).
+    pub puddle_softness: f32,
+    /// `g_fPuddleStrength` (default 1.0).
+    pub puddle_strength: f32,
+    /// `g_fWetnessStrength` (default 1.0).
+    pub wetness_strength: f32,
+    /// `g_fWetEdgeStrength` (default 0.5), `g_fWetEdgeSpread` (default 0.2), `g_fWetEdgeSoftness` (default 0.2).
+    pub edge_strength: f32,
+    pub edge_spread: f32,
+    pub edge_softness: f32,
+    /// `g_flWetnessDarkeningStrength{1,2,3}` (default `[1.0; 3]`).
+    pub darkening: [f32; 3],
+    /// `g_vPuddleSedimentColor` (linear RGB) and `g_fPuddleSedimentOpacity` (default 0.25).
+    pub sediment_color: [f32; 3],
+    pub sediment_opacity: f32,
+    /// `g_bPuddlesOnVerticalSurfaces` (default false).
+    pub vertical_puddles: bool,
+}
+
 /// csgo_environment and csgo_environment_blend: one to three [`Layer`]s, the upper ones blended in by the vertex
 /// paint ([`Draw::paint`]) against their height maps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -413,6 +439,10 @@ pub struct Environment {
     /// tint mask, by `tint_amount` (`g_flModelTintAmount`).
     pub tint: [f32; 3],
     pub tint_amount: f32,
+    /// `F_WETNESS`: whether painted wetness (`in.paint.z`) forms wet surfaces and puddles on this material.
+    pub wetness: bool,
+    /// Wetness and puddle parameters when `wetness` is true.
+    pub wetness_params: Option<Wetness>,
 }
 
 /// csgo_lightmappedgeneric with two layers: the second layer's colour blended in by the vertex paint, sharpened by a
@@ -439,9 +469,12 @@ pub struct Layered {
 pub struct Effects {
     /// Added to what is behind rather than blended over it.
     pub additive: bool,
-    /// The panning masks the export leaves out: per mask, its scale and pan speed (`g_vMaskNScale`, `…PanSpeed`),
-    /// or none where the material's mask is a constant. A renderer stands a tiling noise in for each.
+    /// Per mask (1..=3): its scale and pan speed (`g_vMaskNScale`, `…PanSpeed`),
+    /// or none where the material's mask is a constant 1.0 (`_vmat_g_tmaskN_` or `default_mask`).
     pub masks: [Option<[f32; 4]>; 3],
+    /// Real `g_tMask1..3` texture indices into [`Scene::textures`] (`Semantic::Data`, linear, read `.r`),
+    /// when resolved from the game's files; `None` falls back to procedural noise when `masks[k]` is `Some`.
+    pub mask_textures: [Option<u32>; 3],
     /// `g_flColorBoost` and `g_flOpacityScale` (× the export's alpha).
     pub color_boost: f32,
     pub opacity: f32,
@@ -453,12 +486,158 @@ pub struct Effects {
     pub feather: [f32; 2],
 }
 
+/// Where a [`Complex`] material's metalness comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Metalness {
+    /// Scalar constant (`g_flMetalness`, or folded constant `TextureMetalness`).
+    Constant(f32),
+    /// Stored in `Material::base_color`'s alpha channel (`csgo_complex` opaque with `F_METALNESS_TEXTURE == 1`
+    /// and a game `.vtex_c` base colour).
+    BaseColorAlpha,
+    /// Stored in the GREEN channel (`.g`) of this texture index into [`Scene::textures`] (`Semantic::Data`, linear).
+    TextureGreen(u32),
+}
+
+/// `F_TINT_MASK` on [`Complex`] or [`Parallax`]: modulates how much `Material::base_color_factor.rgb`
+/// tints the base albedo (`albedo *= mix(vec3(1.0), base_color_factor.rgb, mask)`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TintMask {
+    /// `g_tTintMask` texture index into [`Scene::textures`] (`Semantic::Data`, linear, read `.r`).
+    /// When `None`, use [`TintMask::constant`] (preserving constant-0 compiled masks like `TextureTintMask = [0,0,0,0]`).
+    pub texture: Option<u32>,
+    /// Fallback scalar mask when `texture` is `None`.
+    pub constant: f32,
+    /// `g_bUseSecondaryUvForTintMask` (default false): sample with `uv1` instead of `uv0`.
+    pub uv2: bool,
+}
+
+/// `F_SELF_ILLUM` emissive parameters on [`Complex`].
+///
+/// Formula (`surface_material.slang`):
+/// `emissive = color * mask_rgb * mix(vec3(1.0), albedo, albedo_factor)`
+/// where `mask_rgb` is `tex.rrr` (with gamma-to-linear `pow(r, 2.2)`) when `mono` is true,
+/// `tex.rgb` when `mask` is `Some` and `!mono`, or `vec3(1.0)` when `mask` is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SelfIllum {
+    /// `g_tSelfIllumMask` texture index into [`Scene::textures`]. May be sRGB (`Bc1`/`Bc7`) or linear `Bc4` (`mono == true`).
+    pub mask: Option<u32>,
+    /// True when `mask` is single-channel `TextureFormat::Bc4` (`ATI1N`, e.g. lamps/bulbs): sample `.rrr` instead of `.rgb`.
+    pub mono: bool,
+    /// Pre-multiplied linear HDR colour: `linear(g_vSelfIllumTint) * exp2(g_flSelfIllumBrightness) * g_flSelfIllumScale`.
+    pub color: [f32; 3],
+    /// `g_flSelfIllumAlbedoFactor` (default 1.0): blends emissive between untinted (0) and albedo-tinted (1).
+    pub albedo_factor: f32,
+    /// `g_vSelfIllumScrollSpeed` (default `[0.0, 0.0]`): UV scroll speed in cycles/sec.
+    pub scroll_speed: [f32; 2],
+    /// `g_bUseSecondaryUvForSelfIllum` (default false): sample with `uv1` instead of `uv0`.
+    pub uv2: bool,
+}
+
+/// `F_DETAIL_TEXTURE` blend mode (`detail_texture_ps.slang`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DetailMode {
+    /// Mode 1: `albedo *= mix(vec3(1.0), detail.rgb * 1.9922, mask)`.
+    Mod2x,
+    /// Mode 2: Photoshop overlay of `0.9961 * detail.rgb` over gamma albedo, back to linear, `mix(albedo, blended, mask)`.
+    Overlay,
+    /// Mode 3: tangent-space normal detail (`g_tNormalDetail`).
+    Normal,
+    /// Mode 4: both `Overlay` colour and `Normal` detail.
+    OverlayNormal,
+}
+
+/// `F_DETAIL_TEXTURE` parameters on [`Complex`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Detail {
+    pub mode: DetailMode,
+    /// `g_tDetail` (`Semantic::Data`, linear `srgb: false`).
+    pub color: Option<u32>,
+    /// True when `color` is single-channel `TextureFormat::Bc4` (splat `.rrr`).
+    pub color_mono: bool,
+    /// `g_tDetailMask` (`Semantic::Data`, linear, read `.r`; default 1.0 when `None`).
+    pub mask: Option<u32>,
+    /// `g_tNormalDetail` (`Semantic::NormalHemiOct`, used in `Normal` and `OverlayNormal` modes).
+    pub normal: Option<u32>,
+    /// Affine UV transform from `g_vDetailTexCoordScale`, `g_vDetailTexCoordOffset`, center `[0.5, 0.5]`, `g_flDetailTexCoordRotation`.
+    pub uv: UvTransform,
+    /// `g_flDetailBlendFactor` (default 1.0).
+    pub blend_factor: f32,
+    /// `g_flDetailBlendToFull` (default 0.0): `mask = blend_factor * max(detail_mask.r, blend_to_full)`.
+    pub blend_to_full: f32,
+    /// `g_flDetailNormalStrength` (default 1.0).
+    pub normal_strength: f32,
+    /// `g_bUseSecondaryUvForDetailTexture` (default true).
+    pub uv2_color: bool,
+    /// `g_bUseSecondaryUvForDetailMask` (default true).
+    pub uv2_mask: bool,
+    /// True for `csgo_vertexlitgeneric.vfx` (sRGB transfer for overlay), false for `csgo_complex.vfx` (`pow(1/2.2)`).
+    pub srgb_overlay: bool,
+}
+
+/// `csgo_complex.vfx` and `csgo_vertexlitgeneric.vfx`: full PBR metalness, emissive self-illum,
+/// tint mask, detail textures, and per-shader specular/AO controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Complex {
+    pub metalness: Metalness,
+    /// Optional roughness scale and bias applied to `g_tNormal.b` (`clamp(rough * scale + bias, 0.0, 1.0)`).
+    /// Default `(1.0, 0.0)` because CS2 bakes roughness contrast into `g_tNormal.b`.
+    pub roughness_scale: f32,
+    pub roughness_bias: f32,
+    /// `g_flAmbientOcclusionScale` on `csgo_vertexlitgeneric`: `0.0` = raw `Material::occlusion`;
+    /// `> 0.0` = `min(mix(1.0, 2.0 * ao, ao_scale), 1.0)`.
+    pub ao_scale: f32,
+    /// `F_SPECULAR_DIRECT` (always true on `csgo_complex`).
+    pub specular_direct: bool,
+    /// `F_SPECULAR_INDIRECT` (always true on `csgo_complex`).
+    pub specular_indirect: bool,
+    pub tint_mask: Option<TintMask>,
+    pub self_illum: Option<SelfIllum>,
+    pub detail: Option<Detail>,
+}
+
+/// `csgo_simple_3layer_parallax.vfx`: 3-layer tangent-space interior parallax window behind outer glass/frame
+/// (`csgo_simple_3layer_parallax.frag.slang`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Parallax {
+    /// `g_tColor`: Layer 0 outer frame/grime (sRGB; `.a` is metalness when `metalness_from_color_alpha` is true).
+    pub color0: Option<u32>,
+    /// `g_tLayer0Mask` (`Semantic::Data`, linear, `.r`: 1 = outer frame/surface, 0 = window opening).
+    pub layer0_mask: Option<u32>,
+    /// `g_tLayer1Color` (sRGB RGB + `.a` alpha over layer 2).
+    pub layer1_color: Option<u32>,
+    /// `g_tLayer2Color` (sRGB RGB deep interior backdrop).
+    pub layer2_color: Option<u32>,
+    /// `g_tLayer2Cubemap` when `F_SECOND_LAYER_CUBEMAP == 1`: 6-face cube (`Semantic::EnvMap`, linear).
+    pub layer2_cubemap: Option<u32>,
+    /// `g_tTintMask` when `F_TINT_MASK == 1`.
+    pub tint_mask: Option<TintMask>,
+    /// `g_tTransmissiveMask` (`Semantic::Data`, linear, `.r`) when `F_TRANSMISSIVE_BACKFACE_NDOTL == 1`.
+    pub transmissive_mask: Option<u32>,
+    /// True when `F_METALNESS_TEXTURE == 1` (read `color0.a`, masked by `layer0_mask`); else use `metalness`.
+    pub metalness_from_color_alpha: bool,
+    /// `g_flMetalness` (default 0.0), used when `!metalness_from_color_alpha` (masked by `layer0_mask`).
+    pub metalness: f32,
+    /// `[g_flLayer1Offset, g_flLayer2Offset]` (divide by `1024.0` in tangent-space UV parallax).
+    pub layer_offsets: [f32; 2],
+    /// `[g_flLayer1RefractionAmount, g_flLayer2RefractionAmount]`.
+    pub refraction: [f32; 2],
+    /// `[g_flLayer1RoughnessBlurMin, g_flLayer1RoughnessBlurMax]` mip bias range for layer 1.
+    pub layer1_blur: [f32; 2],
+    /// `[g_flLayer2RoughnessBlurMin, g_flLayer2RoughnessBlurMax]` mip bias range for layer 2.
+    pub layer2_blur: [f32; 2],
+    /// Layer 1 linear emissive colour: `linear(g_vLayer1EmissiveTint) * g_flLayer1EmissiveLevel`.
+    pub layer1_emissive: [f32; 3],
+    /// Layer 2 linear emissive colour: `linear(g_vLayer2EmissiveTint) * g_flLayer2EmissiveLevel`.
+    pub layer2_emissive: [f32; 3],
+    /// `g_flLayer2EmissiveFresnel` (exponent on `NdotV` for layer 2 emissive).
+    pub layer2_emissive_fresnel: f32,
+}
+
 /// How a material is shaded: CS2's shader families as the pack draws them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Shading {
-    /// Lit, one layer: base colour, its normal map and ambient occlusion. csgo_complex, csgo_vertexlitgeneric,
-    /// csgo_lightmappedgeneric (one layer), csgo_static_overlay, csgo_foliage, csgo_glass,
-    /// csgo_simple_3layer_parallax, generic and anything not recognised.
+    /// Lit, one layer: base colour, its normal map and ambient occlusion. csgo_lightmappedgeneric (one layer),
+    /// csgo_static_overlay, csgo_foliage, csgo_glass, csgo_water_fancy, generic and anything not recognised.
     Generic,
     /// csgo_environment and csgo_environment_blend.
     Environment(Environment),
@@ -470,6 +649,10 @@ pub enum Shading {
     Unlit { additive: bool },
     /// csgo_black_unlit: black.
     Black,
+    /// csgo_complex and csgo_vertexlitgeneric.
+    Complex(Complex),
+    /// csgo_simple_3layer_parallax.
+    Parallax(Parallax),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -500,9 +683,93 @@ impl Material {
         match &self.shading {
             Shading::Environment(e) => all.extend(e.layers.iter().flat_map(|l| [l.color, l.normal, l.height])),
             Shading::Layered(l) => all.extend([l.color2, l.modulation]),
-            Shading::Generic | Shading::Effects(_) | Shading::Unlit { .. } | Shading::Black => {}
+            Shading::Effects(e) => all.extend(e.mask_textures),
+            Shading::Complex(c) => {
+                if let Metalness::TextureGreen(t) = c.metalness {
+                    all.push(Some(t));
+                }
+                if let Some(tm) = c.tint_mask {
+                    all.push(tm.texture);
+                }
+                if let Some(si) = c.self_illum {
+                    all.push(si.mask);
+                }
+                if let Some(d) = c.detail {
+                    all.extend([d.color, d.mask, d.normal]);
+                }
+            }
+            Shading::Parallax(p) => {
+                all.extend([
+                    p.color0,
+                    p.layer0_mask,
+                    p.layer1_color,
+                    p.layer2_color,
+                    p.layer2_cubemap,
+                    p.tint_mask.and_then(|t| t.texture),
+                    p.transmissive_mask,
+                ]);
+            }
+            Shading::Generic | Shading::Unlit { .. } | Shading::Black => {}
         }
         all.into_iter().flatten().collect()
+    }
+
+    /// Rewrites every texture index referenced by this material using `f`.
+    pub fn remap_textures(&mut self, mut f: impl FnMut(u32) -> u32) {
+        let opt = |t: &mut Option<u32>, f: &mut dyn FnMut(u32) -> u32| {
+            if let Some(i) = t {
+                *i = f(*i);
+            }
+        };
+        opt(&mut self.base_color, &mut f);
+        opt(&mut self.normal, &mut f);
+        opt(&mut self.occlusion, &mut f);
+        match &mut self.shading {
+            Shading::Environment(e) => {
+                for l in &mut e.layers {
+                    opt(&mut l.color, &mut f);
+                    opt(&mut l.normal, &mut f);
+                    opt(&mut l.height, &mut f);
+                }
+            }
+            Shading::Layered(l) => {
+                opt(&mut l.color2, &mut f);
+                opt(&mut l.modulation, &mut f);
+            }
+            Shading::Effects(e) => {
+                for t in &mut e.mask_textures {
+                    opt(t, &mut f);
+                }
+            }
+            Shading::Complex(c) => {
+                if let Metalness::TextureGreen(i) = &mut c.metalness {
+                    *i = f(*i);
+                }
+                if let Some(tm) = &mut c.tint_mask {
+                    opt(&mut tm.texture, &mut f);
+                }
+                if let Some(si) = &mut c.self_illum {
+                    opt(&mut si.mask, &mut f);
+                }
+                if let Some(d) = &mut c.detail {
+                    opt(&mut d.color, &mut f);
+                    opt(&mut d.mask, &mut f);
+                    opt(&mut d.normal, &mut f);
+                }
+            }
+            Shading::Parallax(p) => {
+                opt(&mut p.color0, &mut f);
+                opt(&mut p.layer0_mask, &mut f);
+                opt(&mut p.layer1_color, &mut f);
+                opt(&mut p.layer2_color, &mut f);
+                opt(&mut p.layer2_cubemap, &mut f);
+                if let Some(tm) = &mut p.tint_mask {
+                    opt(&mut tm.texture, &mut f);
+                }
+                opt(&mut p.transmissive_mask, &mut f);
+            }
+            Shading::Generic | Shading::Unlit { .. } | Shading::Black => {}
+        }
     }
 
     /// Whether it draws in the effects pass, after every other draw.
@@ -629,6 +896,8 @@ pub enum Semantic {
     Shadows,
     /// The sky's cube map.
     Sky,
+    /// Indoor parallax-corrected cubemap array (`env_cubemap_array.vtex_c`) or per-material cubemap (`g_tLayer2Cubemap`).
+    EnvMap,
     /// The light probes' ambient cubes (a BC6H volume) and their baked shadows (a volume of shadow masks).
     ProbeIrradiance,
     ProbeShadows,
@@ -673,6 +942,16 @@ impl Texture {
 
     pub fn is_cube(&self) -> bool {
         self.layers == 6 && !self.volume
+    }
+
+    /// A cube map or cube map array (`layers >= 6 && layers % 6 == 0`, square, not a volume).
+    pub fn is_cube_array(&self) -> bool {
+        !self.volume && self.layers >= 6 && self.layers.is_multiple_of(6) && self.width == self.height
+    }
+
+    /// Number of cubemaps held in this texture (`layers / 6`) if it is a cube or cube array, else 0.
+    pub fn cube_count(&self) -> u32 {
+        if self.is_cube_array() { self.layers / 6 } else { 0 }
     }
 
     pub fn local_chunk(&self) -> Option<u32> {
@@ -747,6 +1026,124 @@ pub struct ProbeVolume {
     /// indoor_outdoor_level.
     pub priority: i32,
     /// Its box in the scene's frame.
+    pub bounds: Bounds,
+}
+
+/// The map's baked indoor parallax-corrected cubemaps (`env_combined_light_probe_volume`,
+/// `env_cubemap_box`, `env_cubemap`), stored in one BC6H cube map array (`env_cubemap_array.vtex_c`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvMaps {
+    /// Index into [`Scene::textures`]: a linear BC6H cube map array (`layers == 6 * cube_count`, `Semantic::EnvMap`), mipmapped.
+    pub texture: u32,
+    /// Sorted by priority: highest `indoor_outdoor_level` first, then smallest influence volume, then `array_index` ascending.
+    pub volumes: Vec<EnvMapVolume>,
+}
+
+/// One baked indoor cubemap volume (`env_combined_light_probe_volume`, `env_cubemap_box`, or `env_cubemap`).
+///
+/// Coordinate frame (matching Source 2 Viewer's `SceneEnvMap`):
+/// - `to_local` maps a world position (glTF metres) into entity-local Source Hammer units.
+/// - `local_pos = (to_local * vec4(world, 1.0)).xyz` and `local_r = (to_local * vec4(R, 0.0)).xyz`.
+/// - For box projection (`projection == 1`), intersect `(local_pos, local_r)` against `[proj_mins, proj_maxs]`;
+///   the hit vector is already in entity-local Source cubemap coordinates (no extra axis swizzle).
+/// - For sphere projection (`projection == 0`), sample using `local_r` directly (radius is `proj_maxs[0]`).
+/// - Containment and edge fade test `local_pos` against `[box_mins, box_maxs]` (with `0.1` Hammer-unit extend already applied)
+///   using `inv_edge` (`1.0 / edge_fade_dists`, or `f32::MAX` where fade is 0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnvMapVolume {
+    /// Scene position (glTF metres) → entity-local Source Hammer units (column-major 4×4).
+    pub to_local: [f32; 16],
+    /// Influence box in entity-local Hammer units (with `0.1` Hammer-unit extend applied).
+    pub box_mins: [f32; 3],
+    pub box_maxs: [f32; 3],
+    /// Parallax projection box in entity-local Hammer units (`boxproject_mins`/`boxproject_maxs`, fallback `box_mins`/`box_maxs`).
+    pub proj_mins: [f32; 3],
+    pub proj_maxs: [f32; 3],
+    /// `1.0 / edge_fade_dists` per axis in entity-local Hammer units (`f32::MAX` when fade distance is ≤ 0).
+    pub inv_edge: [f32; 3],
+    /// Slice index into [`EnvMaps::texture`] (`0..cube_count`).
+    pub array_index: u32,
+    /// `0` = sphere (`env_cubemap`), `1` = box (`env_cubemap_box` / `env_combined_light_probe_volume`).
+    pub projection: u8,
+    /// `indoor_outdoor_level` (higher priority checked first).
+    pub priority: i32,
+    /// Optional L0/L1 luminance spherical harmonics (`CUBEMAP_RADIANCE_SH` from VTEX extra data type 5),
+    /// rotated into glTF world space as `[sh_x, sh_y, sh_z, sh_dc]` so `baked_luma = dot(vec4(world_N, 1.0), normalization_sh)`.
+    pub normalization_sh: Option<[f32; 4]>,
+    /// Axis-aligned bounding box in world space (glTF metres), for per-draw spatial culling.
+    pub bounds: Bounds,
+}
+
+/// Indoor direct light shape and shaping parameters (`light_omni2`, `light_barn`, `light_rect`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum LightKind {
+    /// `light_omni2`: point, spot, sphere, or tube luminaire with optional cone (`inner_cos`, `outer_cos`).
+    Omni {
+        /// `cos(inner_angle)` (`1.0` for 0°).
+        inner_cos: f32,
+        /// `cos(outer_angle)` (`-1.0` for 180° full sphere).
+        outer_cos: f32,
+        /// `0` = sphere, `1` = tube, `2` = tube+caps, `3` = point.
+        shape: u8,
+        /// `luminaire_size` in scene metres.
+        luminaire_size: f32,
+        /// `size_params` in scene metres (tube half-length, etc.).
+        size_params: [f32; 2],
+    },
+    /// `light_barn`: rectangular or elliptical frustum luminaire (perspective if `inv_near > 0`, orthographic if `<= 0`).
+    Barn {
+        /// Aperture half-width and half-height at origin, in scene metres (`size_params.xy * 0.0254`).
+        half_size: [f32; 2],
+        /// Inverse near distance in `1 / metres` (`size_params.z / 0.0254`). `> 0` = perspective (`near_m = 1.0 / inv_near`), `<= 0` = orthographic.
+        inv_near: f32,
+        /// Horizontal and vertical edge softness (`soft_x`, `soft_y`, default `0.25`).
+        softness: [f32; 2],
+        /// Near-plane fade skirt (`skirt_near`, default `0.05`).
+        skirt_near: f32,
+        /// Superellipse shape factor (`0.0` = rectangle, `1.0` = ellipse).
+        shape: f32,
+        /// Frustum shear `[shear_x, shear_y]` (dimensionless).
+        shear: [f32; 2],
+        /// `luminaire_size` in scene metres and `luminaire_shape` (`0` = point, `1` = disk, `2` = rect).
+        luminaire_size: f32,
+        luminaire_shape: u8,
+    },
+    /// `light_rect`: rectangular or disc area luminaire (hemisphere along `direction`).
+    Rect {
+        /// Half-width and half-height in scene metres (`size_params.xy * 0.0254`).
+        half_size: [f32; 2],
+        /// `0` = rectangle, `1` = disc.
+        shape: u8,
+    },
+}
+
+/// One non-sun indoor direct light (`light_omni2`, `light_barn`, `light_rect`) with `directlight` Dynamic (2) or Stationary (3).
+/// Static-only (`directlight == 1`) and disabled lights are excluded so baked `irradiance.vtex_c` is never double-lit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Light {
+    pub kind: LightKind,
+    /// World position in scene metres (glTF frame).
+    pub position: [f32; 3],
+    /// Unit forward direction (`+X` in Source entity frame, swizzled to glTF frame).
+    pub direction: [f32; 3],
+    /// Unit right vector (`+Y` in Source entity frame, swizzled to glTF frame).
+    pub right: [f32; 3],
+    /// Unit up vector (`+Z` in Source entity frame, swizzled to glTF frame).
+    pub up: [f32; 3],
+    /// Linear RGB × `exp2(brightness) * brightnessscale` (irradiance at the 100-Hammer-unit / 2.54 m reference distance).
+    pub color: [f32; 3],
+    /// Maximum reach in scene metres (`range * 0.0254`).
+    pub range: f32,
+    /// Far-range fade fraction (`skirt`, default `0.1`): smoothstep from `1` at `(1 - skirt) * range` to `0` at `range`.
+    pub skirt: f32,
+    /// Minimum GGX roughness clamp (`minroughness`, clamped to `>= 0.04`).
+    pub min_roughness: f32,
+    /// Whether this light contributes diffuse (`renderdiffuse`, default `true`) and specular (`renderspecular != 0`, default `true`).
+    pub render_diffuse: bool,
+    pub render_specular: bool,
+    /// Baked shadow channel in `direct_light_shadows.vtex_c` and probe `dlshd` (`0..4`), or `None` if unshadowed.
+    pub shadow_channel: Option<u8>,
+    /// Conservative world-space culling AABB in scene metres.
     pub bounds: Bounds,
 }
 
@@ -952,8 +1349,8 @@ pub struct Stats {
     /// Triangles drawn, counting instances, and vertices stored.
     pub triangles: u64,
     pub vertices: u64,
-    /// Materials by shading family: generic, environment, layered, effects, unlit, black.
-    pub shading: [u32; 6],
+    /// Materials by shading family: generic, environment, layered, effects, unlit, black, complex, parallax.
+    pub shading: [u32; 8],
     /// What was left out, by reason: primitives that are not triangle lists, images that could not be read, ….
     pub skipped: Vec<Skipped>,
 }
@@ -970,6 +1367,10 @@ pub struct Scene {
     pub chunks: Vec<Chunk>,
     pub lightmaps: Option<Lightmaps>,
     pub probes: Option<Probes>,
+    /// Baked indoor parallax-corrected cubemaps (`env_cubemap_array.vtex_c` + box/sphere volumes).
+    pub env_maps: Option<EnvMaps>,
+    /// Non-sun dynamic and stationary indoor direct lights (`light_omni2`, `light_barn`, `light_rect`).
+    pub lights: Vec<Light>,
     pub sun: Option<Sun>,
     pub sky: Option<Sky>,
     pub skybox: Option<Skybox>,
@@ -1102,6 +1503,19 @@ impl Scene {
                     }
                 }
             }
+            if let Shading::Complex(c) = &m.shading
+                && !(c.roughness_scale.is_finite() && c.roughness_bias.is_finite() && c.ao_scale.is_finite())
+            {
+                return fail(format!("{what} has non-finite complex roughness/AO parameters"));
+            }
+            if let Shading::Parallax(p) = &m.shading
+                && let Some(cube) = p.layer2_cubemap
+            {
+                match self.textures.get(cube as usize) {
+                    Some(t) if t.is_cube() && !t.srgb => {}
+                    _ => return fail(format!("{what} layer2_cubemap names texture {cube}, which is not a linear cube map")),
+                }
+            }
         }
         let mut end = 0;
         for (i, c) in self.chunks.iter().enumerate() {
@@ -1138,8 +1552,8 @@ impl Scene {
                 if t.mips.len() != 1 || t.layers == 0 {
                     return fail(what(format!("is a volume of {} slices with {} mips", t.layers, t.mips.len())));
                 }
-            } else if t.layers != 1 && (t.layers != 6 || t.width != t.height) {
-                return fail(what(format!("has {} layers of {}x{}: neither a 2D texture nor a square cube map", t.layers, t.width, t.height)));
+            } else if t.layers != 1 && (t.layers == 0 || !t.layers.is_multiple_of(6) || t.width != t.height) {
+                return fail(what(format!("has {} layers of {}x{}: neither a 2D texture nor a square cube map / cube array", t.layers, t.width, t.height)));
             }
             let block = t.format.block_dim();
             if t.width == 0 || t.height == 0 || !t.width.is_multiple_of(block) || !t.height.is_multiple_of(block) {
@@ -1206,6 +1620,33 @@ impl Scene {
                     Some(t) if t.volume && shadow_channels(t.format).is_some() && t.layers * 6 == self.textures[p.irradiance as usize].layers => {}
                     _ => return fail(format!("the probes' shadows name texture {s}, which is not a shadow mask volume a sixth of the irradiance's depth")),
                 }
+            }
+        }
+        if let Some(em) = &self.env_maps {
+            let cube_count = match self.textures.get(em.texture as usize) {
+                Some(t) if t.is_cube_array() && !t.srgb && t.format == TextureFormat::Bc6h => t.cube_count(),
+                _ => return fail(format!("the env maps name texture {}, which is not a linear BC6H cube map array", em.texture)),
+            };
+            for (i, v) in em.volumes.iter().enumerate() {
+                if v.array_index >= cube_count || v.projection > 1 {
+                    return fail(format!("env map volume {i} has array_index {} of {cube_count} or projection {}", v.array_index, v.projection));
+                }
+            }
+        }
+        let max_shadow_ch = self
+            .lightmaps
+            .and_then(|l| l.shadows)
+            .and_then(|s| self.textures.get(s as usize))
+            .and_then(|t| shadow_channels(t.format))
+            .unwrap_or(4);
+        for (i, l) in self.lights.iter().enumerate() {
+            if !(l.range.is_finite() && l.range > 0.0 && l.min_roughness.is_finite() && l.min_roughness >= 0.0) {
+                return fail(format!("light {i} has invalid range {} or min_roughness {}", l.range, l.min_roughness));
+            }
+            if let Some(ch) = l.shadow_channel
+                && (ch >= 4 || ch >= max_shadow_ch)
+            {
+                return fail(format!("light {i} shadow channel {ch} exceeds available shadow channels ({max_shadow_ch})"));
             }
         }
         if let Some(lut) = &self.post.lut
@@ -1336,9 +1777,11 @@ mod tests {
         let (light_mips, light_len) = mip_chain(TextureFormat::Bc6h, 8, 8, 2, 1);
         let (height_mips, height_len) = mip_chain(TextureFormat::Bc4, 8, 8, 1, 1);
         let (sky_mips, sky_len) = mip_chain(TextureFormat::Bc6h, 4, 4, 1, 6);
+        let (env_mips, env_len) = mip_chain(TextureFormat::Bc6h, 4, 4, 1, 12);
         let second = align_up(light_len, u64::from(ROW_ALIGN));
         let third = second + align_up(height_len, u64::from(ROW_ALIGN));
-        let chunk1 = third + sky_len;
+        let fourth = third + align_up(sky_len, u64::from(ROW_ALIGN));
+        let chunk1 = fourth + env_len;
         let chunks = vec![Chunk { offset: 0, len: align_up(base_len, CHUNK_ALIGN) }, Chunk { offset: CHUNK_ALIGN, len: align_up(chunk1, CHUNK_ALIGN) }];
         let shift = |mips: Vec<Mip>, by: u64| mips.into_iter().map(|m| Mip { offset: m.offset + by, ..m }).collect::<Vec<_>>();
         let mut textures_bytes = vec![0u8; (chunks[1].offset + chunks[1].len) as usize];
@@ -1347,8 +1790,88 @@ mod tests {
         }
         let texture = |name: &str, format, srgb, semantic, (width, height, layers), chunk, mips, source| Texture { name: name.into(), format, srgb, semantic, width, height, layers, volume: false, storage: TextureStorage::Local { chunk }, mips, source };
         let vpk = |entry: &str| TextureSource::MapVpk { vpk: "maps/de_test.vpk".into(), entry: entry.into() };
-        let environment = Environment { layers: vec![layer(Some(0), 1), layer(Some(0), 2)], new_blending: true, tint: [1.0, 0.5, 0.25], tint_amount: 1.0 };
-        let effects = Effects { additive: true, masks: [Some([1.0, 1.0, 0.1, 0.0]), None, None], color_boost: 2.0, opacity: 1.0, fade: [10.0, 1.0, 0.0, 1.0], fresnel: [0.001, 1.0, 0.0, 1.0], feather: [0.5, 1.0] };
+        let environment = Environment {
+            layers: vec![layer(Some(0), 1), layer(Some(0), 2)],
+            new_blending: true,
+            tint: [1.0, 0.5, 0.25],
+            tint_amount: 1.0,
+            wetness: true,
+            wetness_params: Some(Wetness {
+                puddle_height: 0.5,
+                puddle_roughness: 0.02,
+                puddle_softness: 0.08,
+                puddle_strength: 1.0,
+                wetness_strength: 1.0,
+                edge_strength: 0.5,
+                edge_spread: 0.2,
+                edge_softness: 0.2,
+                darkening: [1.0; 3],
+                sediment_color: [0.34, 0.27, 0.21],
+                sediment_opacity: 0.25,
+                vertical_puddles: false,
+            }),
+        };
+        let effects = Effects { additive: true, masks: [Some([1.0, 1.0, 0.1, 0.0]), None, None], mask_textures: [Some(2), None, None], color_boost: 2.0, opacity: 1.0, fade: [10.0, 1.0, 0.0, 1.0], fresnel: [0.001, 1.0, 0.0, 1.0], feather: [0.5, 1.0] };
+        let complex = Complex {
+            metalness: Metalness::TextureGreen(2),
+            roughness_scale: 1.0,
+            roughness_bias: 0.0,
+            ao_scale: 0.0,
+            specular_direct: true,
+            specular_indirect: true,
+            tint_mask: Some(TintMask { texture: Some(2), constant: 1.0, uv2: false }),
+            self_illum: Some(SelfIllum { mask: Some(2), mono: true, color: [4.0, 3.5, 3.0], albedo_factor: 0.5, scroll_speed: [0.0; 2], uv2: false }),
+            detail: Some(Detail { mode: DetailMode::Overlay, color: Some(0), color_mono: false, mask: Some(2), normal: None, uv: UV_IDENTITY, blend_factor: 0.5, blend_to_full: 0.0, normal_strength: 1.0, uv2_color: true, uv2_mask: true, srgb_overlay: false }),
+        };
+        let parallax = Parallax {
+            color0: Some(0),
+            layer0_mask: Some(2),
+            layer1_color: Some(0),
+            layer2_color: Some(0),
+            layer2_cubemap: Some(3),
+            tint_mask: None,
+            transmissive_mask: None,
+            metalness_from_color_alpha: true,
+            metalness: 0.0,
+            layer_offsets: [-32.0, -96.0],
+            refraction: [0.05, 0.1],
+            layer1_blur: [0.0, 1.0],
+            layer2_blur: [0.0, 2.0],
+            layer1_emissive: [1.0, 0.9, 0.8],
+            layer2_emissive: [0.5, 0.5, 0.5],
+            layer2_emissive_fresnel: 1.0,
+        };
+        let env_maps = EnvMaps {
+            texture: 4,
+            volumes: vec![EnvMapVolume {
+                to_local: identity(),
+                box_mins: [-100.1; 3],
+                box_maxs: [100.1; 3],
+                proj_mins: [-100.0; 3],
+                proj_maxs: [100.0; 3],
+                inv_edge: [1.0 / 32.0; 3],
+                array_index: 1,
+                projection: 1,
+                priority: 1,
+                normalization_sh: Some([0.0, 0.1, 0.0, 0.5]),
+                bounds,
+            }],
+        };
+        let lights = vec![Light {
+            kind: LightKind::Omni { inner_cos: 1.0, outer_cos: -1.0, shape: 0, luminaire_size: 0.1, size_params: [0.0; 2] },
+            position: [1.0, 2.0, 3.0],
+            direction: [0.0, -1.0, 0.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            color: [2.0, 1.8, 1.5],
+            range: 10.0,
+            skirt: 0.1,
+            min_roughness: 0.04,
+            render_diffuse: true,
+            render_specular: true,
+            shadow_channel: Some(1),
+            bounds,
+        }];
         let skybox_draw = Draw { name: "sky island".into(), material: 2, ..draw.clone() };
         let scene = Scene {
             draws: vec![draw, instanced],
@@ -1366,16 +1889,21 @@ mod tests {
                 },
                 Material { name: "leaves".into(), shader: "csgo_foliage.vfx".into(), shading: Shading::Generic, base_color: None, base_color_factor: [0.5, 0.5, 0.5, 1.0], normal: None, occlusion: Some(2), alpha: AlphaMode::Mask { cutoff: 0.5 }, double_sided: true },
                 Material { name: "shaft".into(), shader: "csgo_effects.vfx".into(), shading: Shading::Effects(effects), base_color: Some(0), base_color_factor: [1.0; 4], normal: None, occlusion: None, alpha: AlphaMode::Blend, double_sided: true },
+                Material { name: "lamp".into(), shader: "csgo_complex.vfx".into(), shading: Shading::Complex(complex), base_color: Some(0), base_color_factor: [1.0; 4], normal: None, occlusion: Some(2), alpha: AlphaMode::Opaque, double_sided: false },
+                Material { name: "window".into(), shader: "csgo_simple_3layer_parallax.vfx".into(), shading: Shading::Parallax(parallax), base_color: Some(0), base_color_factor: [1.0; 4], normal: None, occlusion: Some(2), alpha: AlphaMode::Opaque, double_sided: false },
             ],
             textures: vec![
                 texture("wall_color.vtex", TextureFormat::Bc7, true, Semantic::Color, (16, 8, 1), 0, base_mips, TextureSource::ByName { file: "materials/wall_color.vtex_c".into(), first_mip: 1 }),
                 texture("irradiance", TextureFormat::Bc6h, false, Semantic::Irradiance, (8, 8, 1), 1, light_mips, vpk("maps/de_test/lightmaps/irradiance.vtex_c")),
                 texture("wall_height.vtex", TextureFormat::Bc4, false, Semantic::Data, (8, 8, 1), 1, shift(height_mips, second), TextureSource::ByTextureParams { param: "g_tHeight1".into(), file: "materials/wall_height.vtex".into(), first_mip: 0 }),
                 texture("sky", TextureFormat::Bc6h, false, Semantic::Sky, (4, 4, 6), 1, shift(sky_mips, third), TextureSource::ByTextureParams { param: "g_tSkyTexture".into(), file: "materials/sky.vtex".into(), first_mip: 0 }),
+                texture("env_cubemap_array", TextureFormat::Bc6h, false, Semantic::EnvMap, (4, 4, 12), 1, shift(env_mips, fourth), vpk("maps/de_test/cubemaps/env_cubemap_array.vtex_c")),
             ],
             chunks,
             lightmaps: Some(Lightmaps { irradiance: 1, directional: None, shadows: None, sun_channel: None }),
             probes: None,
+            env_maps: Some(env_maps),
+            lights,
             sun: Some(Sun { direction: [0.0, 1.0, 0.0], color: [1.9, 1.7, 1.4] }),
             sky: Some(Sky { texture: 3, yaw: 116.0, tint: [4.0, 4.0, 4.0] }),
             skybox: Some(Skybox { draws: vec![skybox_draw], lightmaps: None, scale: 16.0, origin: [0.0; 3], reference: [1.0, 0.0, 0.0], gradient_fog: None }),
@@ -1419,20 +1947,21 @@ mod tests {
         assert_eq!(draw.world_transforms(pack.geometry()), vec![translation(1.0, 2.0, 3.0)]);
         assert_eq!(back.draws[1].world_transforms(pack.geometry()), vec![translation(11.0, 2.0, 3.0), translation(1.0, 2.0, -2.0)]);
         assert_eq!((back.draws[1].instance_count(), back.draws[1].triangles()), (2, 2));
-        assert_eq!((back.chunk_textures(0), back.chunk_textures(1), back.chunk_textures(2)), (0..1, 1..4, 0..0));
+        assert_eq!((back.chunk_textures(0), back.chunk_textures(1), back.chunk_textures(2)), (0..1, 1..5, 0..0));
         assert_eq!(back.all_draws().count(), 3);
         assert_eq!(back.materials[0].textures(), vec![0, 0, 2, 0, 2]);
+        assert_eq!(back.textures[4].cube_count(), 2);
     }
 
     /// The Scene section is postcard: a change to any of its types changes the bytes a pack holds. This hash of the
     /// sample scene's bytes moves with them, and when it does, `VERSION` must move too, or old packs would be misread.
     #[test]
-    fn the_scene_layout_is_format_4() {
+    fn the_scene_layout_is_format_5() {
         let bytes = sample().0.to_bytes();
         let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         assert_eq!(
             (crate::VERSION, bytes.len(), hash),
-            (4, 1632, 15_859_320_577_563_425_385),
+            (5, 2382, 13_426_880_571_426_281_430),
             "the Scene section's layout changed: bump nades_pack::VERSION, then update the length and hash here"
         );
     }
@@ -1484,6 +2013,15 @@ mod tests {
             ("textures out of chunk order", Box::new(|s| s.textures.swap(0, 1))),
             ("a lookup table of the wrong size", Box::new(|s| s.post.lut.as_mut().unwrap().dim = 3)),
             ("a skybox of no scale", Box::new(|s| s.skybox.as_mut().unwrap().scale = 0.0)),
+            ("an env map array that is not BC6H cube array", Box::new(|s| s.env_maps.as_mut().unwrap().texture = 0)),
+            ("an env map array_index out of bounds", Box::new(|s| s.env_maps.as_mut().unwrap().volumes[0].array_index = 2)),
+            ("a light with invalid range", Box::new(|s| s.lights[0].range = 0.0)),
+            ("a light with shadow channel >= 4", Box::new(|s| s.lights[0].shadow_channel = Some(4))),
+            ("a parallax layer2_cubemap that is not a cube", Box::new(|s| {
+                if let Shading::Parallax(p) = &mut s.materials[4].shading {
+                    p.layer2_cubemap = Some(0);
+                }
+            })),
         ];
         for (what, breaks) in broken {
             let mut scene = good.clone();

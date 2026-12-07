@@ -563,7 +563,7 @@ impl Map {
                 })
             }
         };
-        let views: Vec<wgpu::TextureView> = scene.textures.iter().zip(&textures).map(|(t, texture)| if t.is_cube() || t.volume { shared.white.clone() } else { texture.create_view(&Default::default()) }).collect();
+        let views: Vec<wgpu::TextureView> = scene.textures.iter().zip(&textures).map(|(t, texture)| if t.layers != 1 || t.volume { shared.white.clone() } else { texture.create_view(&Default::default()) }).collect();
         let volume_view = |t: Option<u32>| match t {
             Some(t) => textures[t as usize].create_view(&Default::default()),
             None => device
@@ -1117,7 +1117,7 @@ fn gpu_material(m: &Material, scene: &Scene) -> GpuMaterial {
     }
     let cutoff = if let AlphaMode::Mask { cutoff } = m.alpha { cutoff } else { 0.0 };
     match &m.shading {
-        Shading::Generic => g.info[0] = 0,
+        Shading::Generic | Shading::Complex(_) | Shading::Parallax(_) => g.info[0] = 0,
         Shading::Environment(e) => {
             g.info[0] = 1;
             g.info[1] = e.layers.len() as u32;
@@ -1362,6 +1362,7 @@ fn uploads(scene: &Scene) -> Vec<Cow<'_, Texture>> {
         .iter()
         .flat_map(Material::textures)
         .chain(scene.sky.map(|s| s.texture))
+        .chain(scene.env_maps.iter().map(|e| e.texture))
         .chain(scene.probes.iter().flat_map(|p| [Some(p.irradiance), p.shadows]).flatten())
         .chain(lightmaps().flat_map(|l| [Some(l.irradiance), l.directional]).flatten())
         .collect();

@@ -9,16 +9,22 @@
 //! mask and metalness, its normal map the hemi-octahedral normal and the roughness.
 
 use glam::{Mat4, Vec3};
-use nades_pack::scene::{AlphaMode, COLOR_IDENTITY, ColorMatrix, Effects, Environment, Facing, Layer, Layered, Material, Semantic, Shading, UvTransform};
+use nades_pack::scene::{
+    AlphaMode, COLOR_IDENTITY, ColorMatrix, Complex, Detail, DetailMode, Effects, Environment, Facing, Layer, Layered, Material, Metalness, Parallax, SelfIllum, Semantic, Shading, TextureFormat,
+    TintMask, UvTransform, Wetness,
+};
 
 use crate::geometry::Group;
 use crate::gltf;
 
 /// Scene units per Hammer unit: the export's metres.
 pub const INCH: f32 = 0.0254;
-/// The longest side a texture keeps, by what it holds: colour and normals as the export resized them, height maps
-/// and masks (smooth) at half that.
-pub const DETAIL_SIZE: u32 = 1024;
+/// The longest side a colour, normal, detail, self-illum, or window-mask texture keeps (2048 px in Pack v5;
+/// `crates/twin/src/upload.rs` slices down to 1024 px on Medium/High and 512 px on Low).
+pub const DETAIL_SIZE: u32 = 2048;
+/// The longest side metalness, tint, detail, and effect masks keep.
+pub const MASK_SIZE: u32 = 1024;
+/// The longest side smooth data textures (height maps, ambient occlusion, blend modulation) keep.
 pub const DATA_SIZE: u32 = 512;
 
 /// Which of a material's slots a texture fills.
@@ -37,6 +43,25 @@ pub enum Slot {
     /// A two-layer csgo_lightmappedgeneric's second colour and its modulation.
     Color2,
     Modulation,
+    /// Real `g_tMask1..3` textures on `csgo_effects.vfx` (0..3).
+    EffectMask(usize),
+    /// `g_tMetalness` on `csgo_complex.vfx` (alpha-test/blend) and `csgo_vertexlitgeneric.vfx`.
+    Metalness,
+    /// `g_tTintMask` on `csgo_complex.vfx`, `csgo_vertexlitgeneric.vfx`, and `csgo_simple_3layer_parallax.vfx`.
+    TintMask,
+    /// `g_tSelfIllumMask` on `csgo_complex.vfx` and `csgo_vertexlitgeneric.vfx`.
+    SelfIllumMask,
+    /// `g_tDetail`, `g_tDetailMask`, `g_tNormalDetail` on `csgo_complex.vfx` and `csgo_vertexlitgeneric.vfx`.
+    DetailColor,
+    DetailMask,
+    DetailNormal,
+    /// Explicit layer slots for `csgo_simple_3layer_parallax.vfx`.
+    ParallaxColor0,
+    ParallaxLayer0Mask,
+    ParallaxLayer1,
+    ParallaxLayer2,
+    ParallaxLayer2Cubemap,
+    ParallaxTransmissiveMask,
 }
 
 /// A texture a material wants for one slot.
@@ -169,12 +194,32 @@ fn image(doc: &gltf::Document, info: Option<&gltf::TextureInfo>) -> Option<usize
     doc.textures.get(info?.index)?.image()
 }
 
-/// Whether a compiled mask is a constant the material set rather than a texture (Source 2 makes one for it).
+/// Whether a compiled texture path is a Source 2 constant dummy (`*_vmat_<slot>_*`).
+fn is_compiled_constant(path: &str, slot: &str) -> bool {
+    path.to_ascii_lowercase().contains(&format!("_vmat_{}_", slot.to_ascii_lowercase()))
+}
+
+/// Whether a compiled mask is a constant the material set rather than a texture (Source 2 makes one for it,
+/// or points at `materials/default/default_mask`).
 fn constant_mask(vmat: &gltf::Vmat, slot: &str) -> bool {
     match vmat.texture(slot) {
         None => true,
-        Some(name) => name.contains(&format!("_vmat_{}_", slot.to_lowercase())),
+        Some(name) => is_compiled_constant(name, slot) || name.to_ascii_lowercase().contains("/default/default_mask"),
     }
+}
+
+/// Builds a [`TintMask`] when `F_TINT_MASK == 1`, returning whether a real `g_tTintMask` texture should be planned.
+fn describe_tint_mask(vmat: &gltf::Vmat) -> (Option<TintMask>, bool) {
+    if vmat.int("F_TINT_MASK").unwrap_or(0) != 1 {
+        return (None, false);
+    }
+    let uv2 = vmat.int("g_bUseSecondaryUvForTintMask").unwrap_or(0) != 0;
+    let constant = vmat.vector::<4>("TextureTintMask", 0.0).map_or(1.0, |v| v[0]);
+    let want_tex = match vmat.texture("g_tTintMask") {
+        None => false,
+        Some(path) => !is_compiled_constant(path, "g_tTintMask") && !path.to_ascii_lowercase().contains("/default/default_mask"),
+    };
+    (Some(TintMask { texture: None, constant, uv2 }), want_tex)
 }
 
 /// Describes material `index` of `doc`. Its base colour is not among the wants: the packer finds it on its own, by
@@ -258,11 +303,34 @@ pub fn describe(doc: &gltf::Document, index: usize) -> Described {
                     }
                 })
                 .collect();
+            let puddle_strength = float("g_fPuddleStrength", 1.0);
+            let wetness_strength = float("g_fWetnessStrength", 1.0);
+            let wetness = int("F_WETNESS", 0) == 1 && (puddle_strength + wetness_strength) > 0.0;
+            let wetness_params = wetness.then(|| Wetness {
+                puddle_height: float("g_fPuddleHeight", 0.5),
+                puddle_roughness: float("g_fPuddleRoughness", 0.02),
+                puddle_softness: float("g_fPuddleBlendSoftness", 0.08),
+                puddle_strength,
+                wetness_strength,
+                edge_strength: float("g_fWetEdgeStrength", 0.5),
+                edge_spread: float("g_fWetEdgeSpread", 0.2),
+                edge_softness: float("g_fWetEdgeSoftness", 0.2),
+                darkening: [
+                    float("g_flWetnessDarkeningStrength1", 1.0),
+                    float("g_flWetnessDarkeningStrength2", 1.0),
+                    float("g_flWetnessDarkeningStrength3", 1.0),
+                ],
+                sediment_color: vmat.vector::<3>("g_vPuddleSedimentColor", 1.0).unwrap_or([0.62, 0.56, 0.5]).map(srgb_to_linear),
+                sediment_opacity: float("g_fPuddleSedimentOpacity", 0.25),
+                vertical_puddles: int("g_bPuddlesOnVerticalSurfaces", 0) != 0,
+            });
             material.shading = Shading::Environment(Environment {
                 layers,
                 new_blending: int("F_USE_NEW_BLENDING", 0) == 1,
                 tint,
                 tint_amount: float("g_flModelTintAmount", 1.0) * (1.0 - tint[0].min(tint[1]).min(tint[2])),
+                wetness,
+                wetness_params,
             });
             want(Slot::Normal, "g_tNormal1", normal_image, Semantic::NormalHemiOct, DETAIL_SIZE);
             want(Slot::LayerHeight(0), "g_tHeight1", None, Semantic::Data, DATA_SIZE);
@@ -288,18 +356,20 @@ pub fn describe(doc: &gltf::Document, index: usize) -> Described {
             want(Slot::Modulation, "g_tBlendModulation", None, Semantic::Data, DATA_SIZE);
         }
         "csgo_effects.vfx" => {
-            let pan = |n: u32| -> Option<[f32; 4]> {
+            let mut masks = [None; 3];
+            for n in 1..=3usize {
                 let slot = format!("g_tMask{n}");
-                if constant_mask(vmat, &slot) {
-                    return None;
+                if !constant_mask(vmat, &slot) {
+                    let [sx, sy] = vmat.vector::<2>(&format!("g_vMask{n}Scale"), 1.0).unwrap_or([1.0; 2]);
+                    let [px, py] = vmat.vector::<2>(&format!("g_vMask{n}PanSpeed"), 0.0).unwrap_or([0.0; 2]);
+                    masks[n - 1] = Some([sx, sy, px, py]);
+                    want(Slot::EffectMask(n - 1), &slot, None, Semantic::Data, MASK_SIZE);
                 }
-                let [sx, sy] = vmat.vector::<2>(&format!("g_vMask{n}Scale"), 1.0).unwrap_or([1.0; 2]);
-                let [px, py] = vmat.vector::<2>(&format!("g_vMask{n}PanSpeed"), 0.0).unwrap_or([0.0; 2]);
-                Some([sx, sy, px, py])
-            };
+            }
             material.shading = Shading::Effects(Effects {
                 additive: int("F_ADDITIVE_BLEND", 0) == 1,
-                masks: [pan(1), pan(2), pan(3)],
+                masks,
+                mask_textures: [None; 3],
                 color_boost: float("g_flColorBoost", 1.0),
                 opacity: float("g_flOpacityScale", 1.0) * factor[3],
                 fade: [float("g_flFadeDistance", 1.0).max(0.0001) * INCH, float("g_flFadeFalloff", 1.0), float("g_flFadeMin", 0.0), float("g_flFadeMax", 1.0)],
@@ -308,6 +378,152 @@ pub fn describe(doc: &gltf::Document, index: usize) -> Described {
             });
             material.alpha = AlphaMode::Blend;
             material.double_sided = int("F_RENDER_BACKFACES", 0) == 1;
+        }
+        "csgo_complex.vfx" | "csgo_vertexlitgeneric.vfx" => {
+            let is_vlg = shader == "csgo_vertexlitgeneric.vfx";
+            let metalness = if is_vlg {
+                match vmat.texture("g_tMetalness") {
+                    Some(path) if !is_compiled_constant(path, "g_tMetalness") => {
+                        want(Slot::Metalness, "g_tMetalness", None, Semantic::Data, MASK_SIZE);
+                        Metalness::Constant(vmat.vector::<4>("TextureMetalness", 0.0).map_or(float("g_flMetalness", 0.0), |v| v[0]))
+                    }
+                    _ => Metalness::Constant(vmat.vector::<4>("TextureMetalness", 0.0).map_or(float("g_flMetalness", 0.0), |v| v[0])),
+                }
+            } else if int("F_METALNESS_TEXTURE", 0) == 1 {
+                let opaque = int("F_ALPHA_TEST", 0) == 0 && int("F_TRANSLUCENT", 0) == 0 && material.alpha == AlphaMode::Opaque;
+                if opaque && vmat.texture("g_tMetalness").is_none() {
+                    Metalness::BaseColorAlpha
+                } else {
+                    match vmat.texture("g_tMetalness") {
+                        Some(path) if !is_compiled_constant(path, "g_tMetalness") => {
+                            want(Slot::Metalness, "g_tMetalness", None, Semantic::Data, MASK_SIZE);
+                            Metalness::Constant(float("g_flMetalness", 0.0))
+                        }
+                        Some(_) => Metalness::Constant(vmat.vector::<4>("TextureMetalness", 0.0).map_or(float("g_flMetalness", 0.0), |v| v[0])),
+                        None => Metalness::Constant(float("g_flMetalness", 0.0)),
+                    }
+                }
+            } else {
+                Metalness::Constant(float("g_flMetalness", 0.0))
+            };
+            let (tint_mask, want_tint_mask) = describe_tint_mask(vmat);
+            if want_tint_mask {
+                want(Slot::TintMask, "g_tTintMask", None, Semantic::Data, MASK_SIZE);
+            }
+            let self_illum = if int("F_SELF_ILLUM", 0) == 1 {
+                let tint = vmat.vector::<3>("g_vSelfIllumTint", 1.0).unwrap_or([1.0; 3]).map(srgb_to_linear);
+                let mult = float("g_flSelfIllumBrightness", 0.0).exp2() * float("g_flSelfIllumScale", 1.0);
+                let mut color = tint.map(|c| c * mult);
+                if let Some(path) = vmat.texture("g_tSelfIllumMask") {
+                    if is_compiled_constant(path, "g_tSelfIllumMask") {
+                        if let Some(c) = vmat.vector::<3>("TextureSelfIllumMask", 1.0) {
+                            for k in 0..3 {
+                                color[k] *= srgb_to_linear(c[k]);
+                            }
+                        }
+                    } else {
+                        want(Slot::SelfIllumMask, "g_tSelfIllumMask", None, Semantic::Color, DETAIL_SIZE);
+                    }
+                }
+                Some(SelfIllum {
+                    mask: None,
+                    mono: false,
+                    color,
+                    albedo_factor: float("g_flSelfIllumAlbedoFactor", 1.0),
+                    scroll_speed: vmat.vector::<2>("g_vSelfIllumScrollSpeed", 0.0).unwrap_or([0.0; 2]),
+                    uv2: int("g_bUseSecondaryUvForSelfIllum", 0) != 0,
+                })
+            } else {
+                None
+            };
+            let detail_mode = match int("F_DETAIL_TEXTURE", 0) {
+                1 => Some(DetailMode::Mod2x),
+                2 => Some(DetailMode::Overlay),
+                3 => Some(DetailMode::Normal),
+                4 => Some(DetailMode::OverlayNormal),
+                _ => None,
+            };
+            let detail = detail_mode.map(|mode| {
+                if matches!(mode, DetailMode::Mod2x | DetailMode::Overlay | DetailMode::OverlayNormal) {
+                    want(Slot::DetailColor, "g_tDetail", None, Semantic::Data, DETAIL_SIZE);
+                }
+                if !constant_mask(vmat, "g_tDetailMask") {
+                    want(Slot::DetailMask, "g_tDetailMask", None, Semantic::Data, MASK_SIZE);
+                }
+                if matches!(mode, DetailMode::Normal | DetailMode::OverlayNormal) {
+                    want(Slot::DetailNormal, "g_tNormalDetail", None, Semantic::NormalHemiOct, DETAIL_SIZE);
+                }
+                Detail {
+                    mode,
+                    color: None,
+                    color_mono: false,
+                    mask: None,
+                    normal: None,
+                    uv: uv_transform(
+                        vmat.vector::<2>("g_vDetailTexCoordScale", 1.0).unwrap_or([1.0; 2]),
+                        vmat.vector::<2>("g_vDetailTexCoordOffset", 0.0).unwrap_or([0.0; 2]),
+                        [0.5, 0.5],
+                        float("g_flDetailTexCoordRotation", 0.0),
+                    ),
+                    blend_factor: float("g_flDetailBlendFactor", 1.0),
+                    blend_to_full: float("g_flDetailBlendToFull", 0.0),
+                    normal_strength: float("g_flDetailNormalStrength", 1.0),
+                    uv2_color: int("g_bUseSecondaryUvForDetailTexture", 1) != 0,
+                    uv2_mask: int("g_bUseSecondaryUvForDetailMask", 1) != 0,
+                    srgb_overlay: is_vlg,
+                }
+            });
+            material.shading = Shading::Complex(Complex {
+                metalness,
+                roughness_scale: 1.0,
+                roughness_bias: 0.0,
+                ao_scale: if is_vlg { float("g_flAmbientOcclusionScale", 0.0) } else { 0.0 },
+                specular_direct: !is_vlg || int("F_SPECULAR_DIRECT", 0) != 0,
+                specular_indirect: !is_vlg || int("F_SPECULAR_INDIRECT", 0) != 0,
+                tint_mask,
+                self_illum,
+                detail,
+            });
+            want(Slot::Normal, "g_tNormal", normal_image, Semantic::NormalHemiOct, DETAIL_SIZE);
+            want(Slot::Occlusion, "g_tAmbientOcclusion", image(doc, m.occlusion_texture.as_ref()), Semantic::Data, DATA_SIZE);
+        }
+        "csgo_simple_3layer_parallax.vfx" => {
+            let (tint_mask, want_tint_mask) = describe_tint_mask(vmat);
+            if want_tint_mask {
+                want(Slot::TintMask, "g_tTintMask", None, Semantic::Data, MASK_SIZE);
+            }
+            want(Slot::ParallaxColor0, "g_tColor", None, Semantic::Color, DETAIL_SIZE);
+            want(Slot::ParallaxLayer0Mask, "g_tLayer0Mask", None, Semantic::Data, DETAIL_SIZE);
+            want(Slot::ParallaxLayer1, "g_tLayer1Color", None, Semantic::Color, DETAIL_SIZE);
+            want(Slot::ParallaxLayer2, "g_tLayer2Color", None, Semantic::Color, DETAIL_SIZE);
+            if int("F_SECOND_LAYER_CUBEMAP", 0) == 1 {
+                want(Slot::ParallaxLayer2Cubemap, "g_tLayer2Cubemap", None, Semantic::EnvMap, u32::MAX);
+            }
+            if int("F_TRANSMISSIVE_BACKFACE_NDOTL", 0) == 1 {
+                want(Slot::ParallaxTransmissiveMask, "g_tTransmissiveMask", None, Semantic::Data, MASK_SIZE);
+            }
+            want(Slot::Normal, "g_tNormal", normal_image, Semantic::NormalHemiOct, DETAIL_SIZE);
+            want(Slot::Occlusion, "g_tAmbientOcclusion", image(doc, m.occlusion_texture.as_ref()), Semantic::Data, DATA_SIZE);
+            let e1_level = float("g_flLayer1EmissiveLevel", 0.0);
+            let e2_level = float("g_flLayer2EmissiveLevel", 0.0);
+            material.shading = Shading::Parallax(Parallax {
+                color0: None,
+                layer0_mask: None,
+                layer1_color: None,
+                layer2_color: None,
+                layer2_cubemap: None,
+                tint_mask,
+                transmissive_mask: None,
+                metalness_from_color_alpha: int("F_METALNESS_TEXTURE", 0) == 1,
+                metalness: float("g_flMetalness", 0.0),
+                layer_offsets: [float("g_flLayer1Offset", 0.0), float("g_flLayer2Offset", 0.0)],
+                refraction: [float("g_flLayer1RefractionAmount", 0.0), float("g_flLayer2RefractionAmount", 0.0)],
+                layer1_blur: [float("g_flLayer1RoughnessBlurMin", 0.0), float("g_flLayer1RoughnessBlurMax", 0.0)],
+                layer2_blur: [float("g_flLayer2RoughnessBlurMin", 0.0), float("g_flLayer2RoughnessBlurMax", 0.0)],
+                layer1_emissive: vmat.vector::<3>("g_vLayer1EmissiveTint", 1.0).unwrap_or([1.0; 3]).map(|c| srgb_to_linear(c) * e1_level),
+                layer2_emissive: vmat.vector::<3>("g_vLayer2EmissiveTint", 1.0).unwrap_or([1.0; 3]).map(|c| srgb_to_linear(c) * e2_level),
+                layer2_emissive_fresnel: float("g_flLayer2EmissiveFresnel", 0.0),
+            });
         }
         "csgo_unlitgeneric.vfx" => {
             let additive = int("F_BLEND_MODE", 0) == 4 || int("F_ADDITIVE_BLEND", 0) == 1;
@@ -327,8 +543,8 @@ pub fn describe(doc: &gltf::Document, index: usize) -> Described {
     Described { material, wants, group }
 }
 
-/// Puts texture `texture` in `material`'s `slot`.
-pub fn fill(material: &mut Material, slot: Slot, texture: u32) {
+/// Puts texture `texture` (of GPU `format`) in `material`'s `slot`.
+pub fn fill(material: &mut Material, slot: Slot, texture: u32, format: TextureFormat) {
     let t = Some(texture);
     match (slot, &mut material.shading) {
         (Slot::BaseColor, Shading::Environment(e)) => {
@@ -347,6 +563,56 @@ pub fn fill(material: &mut Material, slot: Slot, texture: u32) {
         (Slot::LayerHeight(n), Shading::Environment(e)) => e.layers[n].height = t,
         (Slot::Color2, Shading::Layered(l)) => l.color2 = t,
         (Slot::Modulation, Shading::Layered(l)) => l.modulation = t,
+        (Slot::EffectMask(n), Shading::Effects(e)) => e.mask_textures[n] = t,
+        (Slot::Metalness, Shading::Complex(c)) => c.metalness = Metalness::TextureGreen(texture),
+        (Slot::TintMask, Shading::Complex(c)) => {
+            if let Some(tm) = &mut c.tint_mask {
+                tm.texture = t;
+            }
+        }
+        (Slot::TintMask, Shading::Parallax(p)) => {
+            if let Some(tm) = &mut p.tint_mask {
+                tm.texture = t;
+            }
+        }
+        (Slot::SelfIllumMask, Shading::Complex(c)) => {
+            if let Some(si) = &mut c.self_illum {
+                si.mask = t;
+                si.mono = format == TextureFormat::Bc4;
+            }
+        }
+        (Slot::DetailColor, Shading::Complex(c)) => {
+            if let Some(d) = &mut c.detail {
+                d.color = t;
+                d.color_mono = format == TextureFormat::Bc4;
+            }
+        }
+        (Slot::DetailMask, Shading::Complex(c)) => {
+            if let Some(d) = &mut c.detail {
+                d.mask = t;
+            }
+        }
+        (Slot::DetailNormal, Shading::Complex(c)) => {
+            if let Some(d) = &mut c.detail {
+                d.normal = t;
+            }
+        }
+        (Slot::ParallaxColor0, Shading::Parallax(p)) => {
+            p.color0 = t;
+            if material.base_color.is_none() {
+                material.base_color = t;
+            }
+        }
+        (Slot::ParallaxLayer0Mask, Shading::Parallax(p)) => p.layer0_mask = t,
+        (Slot::ParallaxLayer1, Shading::Parallax(p)) => {
+            p.layer1_color = t;
+            if material.base_color.is_none() {
+                material.base_color = t;
+            }
+        }
+        (Slot::ParallaxLayer2, Shading::Parallax(p)) => p.layer2_color = t,
+        (Slot::ParallaxLayer2Cubemap, Shading::Parallax(p)) => p.layer2_cubemap = t,
+        (Slot::ParallaxTransmissiveMask, Shading::Parallax(p)) => p.transmissive_mask = t,
         _ => {}
     }
 }
@@ -360,6 +626,8 @@ pub fn family(shading: &Shading) -> usize {
         Shading::Effects(_) => 3,
         Shading::Unlit { .. } => 4,
         Shading::Black => 5,
+        Shading::Complex(_) => 6,
+        Shading::Parallax(_) => 7,
     }
 }
 
@@ -437,5 +705,108 @@ mod tests {
         assert!((u - 0.5).abs() < 1e-6 && (v - 1.0).abs() < 1e-6, "({u}, {v})");
         // the offset comes last
         assert_eq!(apply(uv_transform([1.0; 2], [0.1, 0.2], [0.5; 2], 0.0), (0.0, 0.0)), (0.1, 0.2));
+    }
+
+    #[test]
+    fn pack_v5_complex_parallax_wetness_and_effects_resolve_parameters_and_slots() {
+        let doc: gltf::Document = serde_json::from_value(serde_json::json!({
+            "materials": [
+                {
+                    "name": "nuke_lamp",
+                    "extras": { "vmat": {
+                        "ShaderName": "csgo_complex.vfx",
+                        "IntParams": { "F_METALNESS_TEXTURE": 1, "F_SELF_ILLUM": 1, "F_TINT_MASK": 1, "F_DETAIL_TEXTURE": 4 },
+                        "FloatParams": { "g_flSelfIllumBrightness": 3.0, "g_flSelfIllumScale": 1.0, "g_flDetailBlendFactor": 0.6 },
+                        "VectorParams": { "g_vSelfIllumTint": [1.0, 1.0, 1.0, 1.0], "TextureTintMask": [0.0, 0.0, 0.0, 0.0] },
+                        "TextureParams": {
+                            "g_tColor": "materials/lamp_color.vtex",
+                            "g_tNormal": "materials/lamp_normal.vtex",
+                            "g_tSelfIllumMask": "materials/lamp_selfillum.vtex",
+                            "g_tTintMask": "materials/lamp_vmat_g_ttintmask_1234.vtex",
+                            "g_tDetail": "materials/detail_albedo.vtex",
+                            "g_tNormalDetail": "materials/detail_normal.vtex"
+                        }
+                    }}
+                },
+                {
+                    "name": "cache_window",
+                    "extras": { "vmat": {
+                        "ShaderName": "csgo_simple_3layer_parallax.vfx",
+                        "IntParams": { "F_SECOND_LAYER_CUBEMAP": 1, "F_METALNESS_TEXTURE": 1 },
+                        "FloatParams": { "g_flLayer1Offset": -32.0, "g_flLayer2Offset": -128.0, "g_flLayer2EmissiveLevel": 2.0 },
+                        "TextureParams": {
+                            "g_tColor": "materials/win_color.vtex",
+                            "g_tLayer0Mask": "materials/win_mask.vtex",
+                            "g_tLayer1Color": "materials/win_l1.vtex",
+                            "g_tLayer2Color": "materials/win_l2.vtex",
+                            "g_tLayer2Cubemap": "materials/win_cube.vtex"
+                        }
+                    }}
+                },
+                {
+                    "name": "wet_asphalt",
+                    "extras": { "vmat": {
+                        "ShaderName": "csgo_environment_blend.vfx",
+                        "IntParams": { "F_WETNESS": 1 },
+                        "FloatParams": { "g_fPuddleRoughness": 0.03 }
+                    }}
+                },
+                {
+                    "name": "steam_card",
+                    "extras": { "vmat": {
+                        "ShaderName": "csgo_effects.vfx",
+                        "TextureParams": {
+                            "g_tMask1": "materials/effects/smoke_mask.vtex",
+                            "g_tMask2": "materials/default/default_mask.vtex"
+                        }
+                    }}
+                }
+            ]
+        })).unwrap();
+
+        let mut d0 = describe(&doc, 0);
+        assert!(d0.wants.iter().any(|w| w.slot == Slot::SelfIllumMask));
+        assert!(!d0.wants.iter().any(|w| w.slot == Slot::TintMask), "compiled constant tint mask folded");
+        fill(&mut d0.material, Slot::SelfIllumMask, 9, TextureFormat::Bc4);
+        match &d0.material.shading {
+            Shading::Complex(c) => {
+                assert_eq!(c.metalness, Metalness::BaseColorAlpha);
+                assert_eq!(c.tint_mask.unwrap().constant, 0.0);
+                let si = c.self_illum.unwrap();
+                assert!(si.mono && si.mask == Some(9) && (si.color[0] - 8.0).abs() < 1e-4);
+                assert_eq!(c.detail.unwrap().mode, DetailMode::OverlayNormal);
+            }
+            other => panic!("expected Complex, got {other:?}"),
+        }
+
+        let d1 = describe(&doc, 1);
+        assert!(d1.wants.iter().any(|w| w.slot == Slot::ParallaxLayer2Cubemap && w.semantic == Semantic::EnvMap));
+        match &d1.material.shading {
+            Shading::Parallax(p) => {
+                assert!(p.metalness_from_color_alpha);
+                assert_eq!(p.layer_offsets, [-32.0, -128.0]);
+                assert!((p.layer2_emissive[0] - 2.0).abs() < 1e-4);
+            }
+            other => panic!("expected Parallax, got {other:?}"),
+        }
+
+        let d2 = describe(&doc, 2);
+        match &d2.material.shading {
+            Shading::Environment(e) => {
+                assert!(e.wetness);
+                assert!((e.wetness_params.unwrap().puddle_roughness - 0.03).abs() < 1e-5);
+            }
+            other => panic!("expected Environment, got {other:?}"),
+        }
+
+        let d3 = describe(&doc, 3);
+        assert_eq!(d3.wants.len(), 1);
+        assert_eq!(d3.wants[0].slot, Slot::EffectMask(0));
+        match &d3.material.shading {
+            Shading::Effects(e) => {
+                assert!(e.masks[0].is_some() && e.masks[1].is_none());
+            }
+            other => panic!("expected Effects, got {other:?}"),
+        }
     }
 }

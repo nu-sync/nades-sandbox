@@ -344,10 +344,50 @@ fn plans(gltf: &Json) -> Vec<Plan> {
     plans
 }
 
-/// The `pak01` entries the layer step decompiles for an exported glTF.
+/// The `pak01` entries the layer step and Pack v5 materials need for an exported glTF: layered colours/heights
+/// plus Pack v5 material texture parameters (parallax layers/cubemap, metalness, self-illum, tint/detail/effect masks).
 pub fn layer_entries(gltf: &Path, pak: &Vpk) -> Result<Vec<String>> {
+    const V5_PARAMS: [&str; 20] = [
+        "g_tColor",
+        "g_tNormal",
+        "g_tNormal1",
+        "g_tNormal2",
+        "g_tNormal3",
+        "g_tAmbientOcclusion",
+        "g_tLayer0Mask",
+        "g_tLayer1Color",
+        "g_tLayer2Color",
+        "g_tLayer2Cubemap",
+        "g_tMetalness",
+        "g_tSelfIllumMask",
+        "g_tTintMask",
+        "g_tDetail",
+        "g_tDetailMask",
+        "g_tNormalDetail",
+        "g_tMask1",
+        "g_tMask2",
+        "g_tMask3",
+        "g_tTransmissiveMask",
+    ];
     let gltf = ojson::parse(&std::fs::read_to_string(gltf).with_context(|| gltf.display().to_string())?)?;
-    let wanted: BTreeSet<String> = plans(&gltf).iter().flat_map(|p| p.data.iter().chain(&p.colors)).flatten().map(|p| format!("{p}_c")).filter(|p| pak.entry(p).is_some()).collect();
+    let mut wanted: BTreeSet<String> = plans(&gltf)
+        .iter()
+        .flat_map(|p| p.data.iter().chain(&p.colors))
+        .flatten()
+        .map(|p| format!("{p}_c"))
+        .filter(|p| pak.entry(p).is_some())
+        .collect();
+    for material in gltf.get("materials").and_then(Json::as_array).unwrap_or_default() {
+        let Some(textures) = material.get("extras").and_then(|e| e.get("vmat")).and_then(|v| v.get("TextureParams")) else { continue };
+        for key in V5_PARAMS {
+            if let Some(path) = param(Some(textures), key).and_then(Json::as_str) {
+                let compiled = format!("{path}_c");
+                if pak.entry(&compiled).is_some() {
+                    wanted.insert(compiled);
+                }
+            }
+        }
+    }
     Ok(wanted.into_iter().collect())
 }
 

@@ -269,9 +269,9 @@ fn base_colour_blocks_match_the_exports_images() {
             let view = &doc.buffer_views[doc.images[image].buffer_view.unwrap()];
             let webp = &buffers[view.buffer][view.byte_offset..view.byte_offset + view.byte_length];
             let (ww, wh, export) = textures::decode_webp(webp).unwrap();
-            assert_eq!((ww, wh), (t.width, t.height), "{}", t.name);
-            let (w, h, bpr) = (t.width as usize, t.height as usize, t.mips[0].bytes_per_row as usize);
-            let bytes = scene.mip_bytes(pack.textures(), k as u32, 0);
+            let level = t.mips.iter().position(|m| (m.width, m.height) == (ww, wh)).unwrap_or_else(|| panic!("{}: no mip matches export {ww}x{wh} (pack is {}x{})", t.name, t.width, t.height));
+            let (w, h, bpr) = (ww as usize, wh as usize, t.mips[level].bytes_per_row as usize);
+            let bytes = scene.mip_bytes(pack.textures(), k as u32, level);
             let mut game = vec![0u8; w * h * 4];
             let size = t.format.block_bytes() as usize;
             for by in 0..h / 4 {
@@ -334,4 +334,88 @@ fn base_colour_blocks_match_the_exports_images() {
     assert!(mean < 6.0 && mean * 3.0 < flipped);
     assert!(results.iter().all(|r| r.colour < 20.0 && r.colour <= r.colour_flipped + 0.05), "each texture is its image, the right way up");
     assert!(tested.iter().all(|r| r.alpha_agrees.unwrap() > 0.97));
+}
+
+#[test]
+#[ignore = "inspects Pack v5 de_nuke and de_cache in ~/.cache/nades/packs"]
+fn pack_v5_features_are_populated_on_nuke_and_cache() {
+    use nades_pack::scene::{Metalness, Shading};
+    for map in ["de_nuke", "de_cache"] {
+        let path = Inputs::for_map(map).unwrap().out;
+        let pack = Pack::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let scene = pack.scene().unwrap();
+        let (mut complex, mut metal_alpha, mut metal_tex, mut metal_const_nz, mut self_illum, mut self_illum_mono, mut tint_mask, mut detail) = (0, 0, 0, 0, 0, 0, 0, 0);
+        let (mut parallax, mut parallax_cube, mut parallax_full) = (0, 0, 0);
+        let (mut env_wet, mut effects_real_masks) = (0, 0);
+        for m in &scene.materials {
+            match &m.shading {
+                Shading::Complex(c) => {
+                    complex += 1;
+                    match c.metalness {
+                        Metalness::BaseColorAlpha => metal_alpha += 1,
+                        Metalness::TextureGreen(_) => metal_tex += 1,
+                        Metalness::Constant(v) if v > 0.0 => metal_const_nz += 1,
+                        Metalness::Constant(_) => {}
+                    }
+                    if let Some(si) = c.self_illum {
+                        self_illum += 1;
+                        if si.mono {
+                            self_illum_mono += 1;
+                        }
+                        if self_illum <= 6 {
+                            let desc = si.mask.map(|t| {
+                                let tx = &scene.textures[t as usize];
+                                format!("{} ({:?}, srgb={})", tx.name, tx.format, tx.srgb)
+                            });
+                            println!("  {map} self_illum [{}]: color={:?} mask={desc:?} mono={}", m.name, si.color, si.mono);
+                        }
+                    }
+                    if c.tint_mask.is_some() {
+                        tint_mask += 1;
+                    }
+                    if c.detail.is_some() {
+                        detail += 1;
+                    }
+                }
+                Shading::Parallax(p) => {
+                    parallax += 1;
+                    if p.layer2_cubemap.is_some() {
+                        parallax_cube += 1;
+                    }
+                    if p.color0.is_some() && p.layer0_mask.is_some() && p.layer1_color.is_some() && p.layer2_color.is_some() {
+                        parallax_full += 1;
+                    }
+                }
+                Shading::Environment(e) if e.wetness => env_wet += 1,
+                Shading::Effects(e) => {
+                    effects_real_masks += e.mask_textures.iter().flatten().count();
+                }
+                _ => {}
+            }
+        }
+        let tex_2k = scene
+            .textures
+            .iter()
+            .filter(|t| matches!(t.semantic, Semantic::Color | Semantic::NormalHemiOct | Semantic::Data) && t.width.max(t.height) > 1024)
+            .count();
+        let env_vols = scene.env_maps.as_ref().map_or(0, |e| e.volumes.len());
+        let env_sh = scene.env_maps.as_ref().map_or(0, |e| e.volumes.iter().filter(|v| v.normalization_sh.is_some()).count());
+        println!(
+            "{map}: complex={complex} (metal_alpha={metal_alpha}, metal_tex={metal_tex}, metal_const>0={metal_const_nz}, self_illum={self_illum} [bc4_mono={self_illum_mono}], tint_mask={tint_mask}, detail={detail}), \
+             parallax={parallax} (full_3layer={parallax_full}, cubemap={parallax_cube}), env_wet={env_wet}, effects_real_masks={effects_real_masks}, tex_2048={tex_2k}, env_maps={env_vols} (sh={env_sh}), lights={}",
+            scene.lights.len()
+        );
+        assert!(complex > 100, "{map} expected >100 complex materials");
+        assert!(env_vols > 50, "{map} expected >50 env map volumes");
+        assert!(tex_2k > 0, "{map} expected >0 2048px material textures");
+        if map == "de_nuke" {
+            assert!(self_illum > 0, "de_nuke should have emissive complex materials");
+            assert!(!scene.lights.is_empty(), "de_nuke should have indoor direct lights");
+        }
+        if map == "de_cache" {
+            assert!(parallax >= 40, "de_cache should have >=40 parallax windows");
+            assert!(parallax_cube > 0, "de_cache should have parallax cubemaps");
+            assert!(env_wet > 0, "de_cache should have wet environment materials");
+        }
+    }
 }

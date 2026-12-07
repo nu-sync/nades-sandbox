@@ -29,7 +29,7 @@ use thiserror::Error;
 
 pub const MAGIC: [u8; 8] = *b"NADESPK\0";
 /// Bumped whenever a section's layout changes: an old pack is then rebuilt, never misread.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// Sections start on this boundary.
 pub const ALIGN: u64 = 16 * 1024;
 const HEADER: usize = 16;

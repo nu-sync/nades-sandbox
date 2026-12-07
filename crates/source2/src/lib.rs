@@ -99,7 +99,7 @@ pub mod flags {
 }
 
 /// A VTEX texture's header and where its mips are.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Vtex {
     pub width: u32,
     pub height: u32,
@@ -113,6 +113,9 @@ pub struct Vtex {
     pub lz4: bool,
     /// Where the mip data starts in the file.
     pub data_start: usize,
+    /// Optional per-cube L0–L2 spherical harmonics (`CUBEMAP_RADIANCE_SH`, extra data type 5): 27 floats per cube
+    /// (9 R, 9 G, 9 B). Empty when absent.
+    pub cubemap_sh: Vec<[f32; 27]>,
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Result<u16, VtexError> {
@@ -146,14 +149,18 @@ pub fn parse(bytes: &[u8]) -> Result<Vtex, VtexError> {
     let depth = u32::from(u16_at(bytes, at + 24)?);
     let format = Format::from_byte(*bytes.get(at + 26).ok_or(VtexError::Malformed("cut short"))?)?;
     let mips = u32::from(*bytes.get(at + 27).ok_or(VtexError::Malformed("cut short"))?);
+    let extra_rel = u32_at(bytes, at + 32)? as usize;
+    let extra_base = if extra_rel >= 8 { at + 32 + extra_rel } else { at + 40 };
     let extras = u32_at(bytes, at + 36)? as usize;
     let mut stored = None;
     let mut lz4 = false;
+    let mut cubemap_sh = Vec::new();
     for i in 0..extras {
-        let entry = at + 40 + i * 12;
+        let entry = extra_base + i * 12;
+        let kind = u32_at(bytes, entry)?;
         // COMPRESSED_MIP_SIZE: the method (u32: 1 LZ4, 0 none), the array's offset (relative to its own field) and
         // its count, then one u32 per mip
-        if u32_at(bytes, entry)? == 4 {
+        if kind == 4 {
             let extra = entry + 4 + u32_at(bytes, entry + 4)? as usize;
             lz4 = match u32_at(bytes, extra)? {
                 0 => false,
@@ -163,9 +170,25 @@ pub fn parse(bytes: &[u8]) -> Result<Vtex, VtexError> {
             let array = extra + 4 + u32_at(bytes, extra + 4)? as usize;
             let count = u32_at(bytes, extra + 8)? as usize;
             stored = Some((0..count).map(|k| u32_at(bytes, array + k * 4)).collect::<Result<Vec<_>, _>>()?);
+        } else if kind == 5 {
+            // CUBEMAP_RADIANCE_SH: u32 coeffs_offset (relative to ed), u32 float count (27 * N cubes)
+            if let Ok(rel) = u32_at(bytes, entry + 4) {
+                let ed = entry + 4 + rel as usize;
+                if let (Ok(c_rel), Ok(count)) = (u32_at(bytes, ed), u32_at(bytes, ed + 4)) {
+                    let count = count as usize;
+                    let start = ed + c_rel as usize;
+                    if count > 0
+                        && count.is_multiple_of(27)
+                        && let Some(slice) = bytes.get(start..start + count * 4)
+                    {
+                        let floats: Vec<f32> = slice.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        cubemap_sh = floats.chunks_exact(27).map(|c| c.try_into().expect("27 floats")).collect();
+                    }
+                }
+            }
         }
     }
-    let mut vtex = Vtex { width, height, depth, format, mips, flags, stored: Vec::new(), lz4, data_start };
+    let mut vtex = Vtex { width, height, depth, format, mips, flags, stored: Vec::new(), lz4, data_start, cubemap_sh };
     vtex.stored = match stored {
         Some(sizes) if sizes.len() == mips as usize => sizes,
         Some(_) => return Err(VtexError::Malformed("COMPRESSED_MIP_SIZE does not list every mip")),
@@ -184,14 +207,19 @@ impl Vtex {
         self.flags & (flags::CUBE | flags::VOLUME) == 0 && self.depth <= 1
     }
 
-    /// A cube map: six faces in each mip.
+    /// A single cube map: six faces in each mip.
     pub fn is_cube(&self) -> bool {
         self.flags & flags::CUBE != 0 && self.flags & flags::VOLUME == 0 && self.depth <= 1
     }
 
-    /// Faces (or layers) in each mip: 6 for a cube map, 1 for a plain 2D texture.
+    /// A cube map or cube map array (`flags::CUBE` without `flags::VOLUME`, `depth >= 1` cubes).
+    pub fn is_cube_array(&self) -> bool {
+        self.flags & flags::CUBE != 0 && self.flags & flags::VOLUME == 0
+    }
+
+    /// Faces (or layers) in each mip: `6 * depth.max(1)` for a cube map or cube array, 1 for a plain 2D texture.
     pub fn faces(&self) -> u32 {
-        if self.is_cube() { 6 } else { 1 }
+        if self.is_cube_array() { 6 * self.depth.max(1) } else { 1 }
     }
 
     /// A volume texture: `depth` slices, halved with each mip (the light probes' atlases).
@@ -384,6 +412,55 @@ mod tests {
         // without COMPRESSED_MIP_SIZE every face of every mip is raw
         let raw = vtex_file_with(19, (4, 4, 1), flags::CUBE, std::slice::from_ref(&mip0), None);
         assert_eq!(parse(&raw).unwrap().stored, vec![96]);
+    }
+
+    #[test]
+    fn a_cube_array_holds_six_faces_per_cube_and_optional_sh() {
+        let mip0: Vec<u8> = (0..192).map(|i| (i / 16) as u8).collect();
+        let file = vtex_file_with(19, (4, 4, 2), flags::CUBE | flags::ARRAY, std::slice::from_ref(&mip0), None);
+        let vtex = parse(&file).unwrap();
+        assert!(vtex.is_cube_array() && !vtex.is_cube() && !vtex.is_2d());
+        assert_eq!((vtex.faces(), vtex.slices(0), vtex.mip_bytes(0)), (12, 12, 192));
+        let mut out = vec![0; 192];
+        vtex.read_mip(&file, 0, &mut out).unwrap();
+        assert_eq!(out, mip0);
+
+        // With CUBEMAP_RADIANCE_SH (extra data type 5): 27 floats for 1 cube
+        let mut f = vec![0u8; 16];
+        f[8..12].copy_from_slice(&8u32.to_le_bytes());
+        f[12..16].copy_from_slice(&1u32.to_le_bytes());
+        f.extend_from_slice(b"DATA");
+        f.extend_from_slice(&8u32.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        let mut header = vec![0u8; 40];
+        header[0..2].copy_from_slice(&1u16.to_le_bytes());
+        header[2..4].copy_from_slice(&(flags::CUBE | flags::ARRAY).to_le_bytes());
+        header[20..22].copy_from_slice(&4u16.to_le_bytes());
+        header[22..24].copy_from_slice(&4u16.to_le_bytes());
+        header[24..26].copy_from_slice(&1u16.to_le_bytes());
+        header[26] = 19;
+        header[27] = 1;
+        header[32..36].copy_from_slice(&8u32.to_le_bytes());
+        header[36..40].copy_from_slice(&1u32.to_le_bytes());
+        f.extend_from_slice(&header);
+        // extra entry type 5: offset 8 from entry+4 -> right after entry+12
+        f.extend_from_slice(&5u32.to_le_bytes());
+        f.extend_from_slice(&8u32.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        // ed: coeffs_offset = 8 (right after ed+8), count = 27
+        f.extend_from_slice(&8u32.to_le_bytes());
+        f.extend_from_slice(&27u32.to_le_bytes());
+        for k in 0..27u32 {
+            f.extend_from_slice(&(k as f32 * 0.25).to_le_bytes());
+        }
+        let start = f.len() as u32;
+        f[0..4].copy_from_slice(&start.to_le_bytes());
+        f.extend_from_slice(&[0u8; 96]);
+        let vtex = parse(&f).unwrap();
+        assert_eq!(vtex.cubemap_sh.len(), 1);
+        assert_eq!(vtex.cubemap_sh[0][0], 0.0);
+        assert_eq!(vtex.cubemap_sh[0][1], 0.25);
+        assert_eq!(vtex.cubemap_sh[0][26], 6.5);
     }
 
     #[test]

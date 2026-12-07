@@ -309,8 +309,8 @@ fn print(inputs: &Inputs, r: &Report, seconds: f64) {
         s.materials.iter().filter(|m| m.double_sided).count(),
         s.materials.iter().filter(|m| m.base_color.is_none()).count()
     );
-    let [generic, environment, layered, effects, unlit, black] = st.shading;
-    println!("  shading: generic {generic}, environment {environment}, two-layer {layered}, effects {effects}, unlit {unlit}, black {black}");
+    let [generic, environment, layered, effects, unlit, black, complex, parallax] = st.shading;
+    println!("  shading: generic {generic}, environment {environment}, two-layer {layered}, effects {effects}, unlit {unlit}, black {black}, complex {complex}, parallax {parallax}");
     println!(
         "  base colour images {} of the export's {}: by name {}, through TextureParams {}, from the export's WebP {}",
         st.base_color_images, st.images, st.by_name, st.by_texture_params, st.by_fallback
@@ -372,6 +372,25 @@ fn print(inputs: &Inputs, r: &Report, seconds: f64) {
     }
     if let Some(p) = &s.probes {
         println!("  light probes: {} volumes; atlas {}, shadows {}", p.volumes.len(), describe(p.irradiance), p.shadows.map_or("none".into(), describe));
+    }
+    if let Some(em) = &s.env_maps {
+        let cubes = s.textures[em.texture as usize].cube_count();
+        let with_sh = em.volumes.iter().filter(|v| v.normalization_sh.is_some()).count();
+        println!("  env maps: {} volumes ({cubes} cubes, {with_sh} with SH); array {}", em.volumes.len(), describe(em.texture));
+    }
+    if !s.lights.is_empty() {
+        let (mut omni, mut barn, mut rect, mut shadowed) = (0usize, 0usize, 0usize, 0usize);
+        for l in &s.lights {
+            match l.kind {
+                nades_pack::scene::LightKind::Omni { .. } => omni += 1,
+                nades_pack::scene::LightKind::Barn { .. } => barn += 1,
+                nades_pack::scene::LightKind::Rect { .. } => rect += 1,
+            }
+            if l.shadow_channel.is_some() {
+                shadowed += 1;
+            }
+        }
+        println!("  indoor lights: {} (omni {omni}, barn {barn}, rect {rect}; {shadowed} with baked shadow channel)", s.lights.len());
     }
     match &s.sky {
         Some(sky) => println!("  sky: {} cube, yaw {}°, tint {:?}", describe(sky.texture), sky.yaw, sky.tint),
