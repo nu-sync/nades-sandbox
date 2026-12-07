@@ -21,8 +21,15 @@ fn report(step: &str) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().nth(1).ok_or("a pack's path")?;
     report("start");
-    let pack: &'static Pack = Box::leak(Box::new(Pack::open(std::path::Path::new(&path))?));
+    let pack_path = std::path::Path::new(&path);
+    let pack: &'static Pack = Box::leak(Box::new(Pack::open(pack_path)?));
     let scene = pack.scene()?;
+    let shared_source = pack_path
+        .parent()
+        .map(|d| d.join("shared").join("textures.pack"))
+        .filter(|p| p.is_file())
+        .and_then(|p| Pack::open(&p).ok())
+        .and_then(|p| map::SharedTextureSource::open(Box::leak(Box::new(p))).ok());
     let gpu = Gpu::new(nades_render::instance(), None)?;
     let (device, queue) = (&gpu.device, &gpu.queue);
     let blocks: u64 = scene
@@ -73,7 +80,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     report("textures section: buffer over the mapping");
     let mut encoder = device.create_command_encoder(&Default::default());
     for (t, texture) in scene.textures.iter().zip(&textures) {
-        let chunk = scene.chunks[t.chunk as usize].offset;
+        let Some(chunk_idx) = t.local_chunk() else { continue };
+        let chunk = scene.chunks[chunk_idx as usize].offset;
         for (level, mip) in t.mips.iter().enumerate() {
             let (width, height) = mip.copy_size(t.format);
             encoder.copy_buffer_to_texture(
@@ -115,7 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // the real path: the map as the app makes it, then frames drawn offscreen at the app's view size
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
-    let map = map::Map::new(device, queue, pack, &scene, format, &|_| {});
+    let map = map::Map::new(device, queue, pack, &scene, shared_source, format, &|_| {});
     wait();
     report("Map::new, its copies finished");
     let (width, height) = (1444, 1420);

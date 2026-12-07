@@ -12,15 +12,16 @@
 //!   shown throw's flight ([`crate::throw`]); the map's effects and the throw's fire; the composite, which adds the
 //!   smoke ([`crate::smoke`]); then exposure, bloom and the present pass ([`crate::post`]).
 
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU32, NonZeroU64};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use nades_pack::Pack;
-use nades_pack::scene::{AlphaMode, Chunk, CubemapFog, Draw, GradientFog, IndexFormat, Lightmaps, Material, Scene, Semantic, Shading, Texture, TextureFormat};
+use nades_pack::scene::{AlphaMode, Chunk, CubemapFog, Draw, GradientFog, IndexFormat, Lightmaps, Material, Scene, Semantic, Shading, Texture, TextureFormat, TextureStorage, UvEncoding};
+use nades_pack::shared_textures::SharedTextures;
 use wgpu::util::DeviceExt as _;
 
 use crate::post::{self, HDR_FORMAT};
@@ -51,7 +52,11 @@ struct Slot {
     material: u32,
     probe_offset: u32,
     probe_count: u32,
-    _pad: [u32; 2],
+    /// bit 0: uv0 is Float32 (else Unorm16); bit 1: uv1 is Float32.
+    uv_flags: u32,
+    _pad1: u32,
+    uv0_xform: [f32; 4],
+    uv1_xform: [f32; 4],
 }
 
 /// A material, as `map.wgsl` reads it.
@@ -166,12 +171,76 @@ fn key(scene: &Scene, material: u32) -> Key {
     Key { stage: stage(m), double_sided: m.double_sided }
 }
 
+/// One map draw (opaque, alpha-tested or blended) with its world-space AABB for per-frame frustum culling.
+struct MapDraw {
+    center: Vec3,
+    half: Vec3,
+    key: Key,
+    format: wgpu::IndexFormat,
+    indices: std::ops::Range<u32>,
+    slots: std::ops::Range<u32>,
+}
+
 /// One effects draw, recorded each frame (it reads the depth drawn before it).
 struct EffectDraw {
+    center: Vec3,
+    half: Vec3,
     key: Key,
-    indices: std::ops::Range<u32>,
     format: wgpu::IndexFormat,
+    indices: std::ops::Range<u32>,
     slots: std::ops::Range<u32>,
+}
+
+/// Six reversed-Z WebGPU clip planes (pointing inward) for conservative AABB frustum culling.
+struct Frustum {
+    planes: [(Vec3, f32, Vec3); 6],
+    disabled: bool,
+}
+
+impl Frustum {
+    fn from_view_proj(vp: Mat4) -> Self {
+        static NO_CULL: OnceLock<bool> = OnceLock::new();
+        let disabled = *NO_CULL.get_or_init(|| std::env::var_os("NADES_NO_CULL").is_some());
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        // WebGPU reversed-Z clip volume: -w <= x <= w, -w <= y <= w, 0 <= z <= w (far: z >= 0, near: w - z >= 0).
+        let raw = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2];
+        let planes = raw.map(|p: Vec4| {
+            let n = Vec3::new(p.x, p.y, p.z);
+            (n, p.w, n.abs())
+        });
+        Self { planes, disabled }
+    }
+
+    #[inline]
+    fn intersects(&self, center: Vec3, half: Vec3) -> bool {
+        if self.disabled {
+            return true;
+        }
+        for &(n, d, abs_n) in &self.planes {
+            if n.dot(center) + d + abs_n.dot(half) < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Opened `<packs>/shared/textures.pack` mapped once per process for zero-copy shared texture uploads.
+pub struct SharedTextureSource {
+    pub pack: &'static Pack,
+    pub table: SharedTextures,
+    pub index: HashMap<[u64; 2], usize>,
+}
+
+impl SharedTextureSource {
+    pub fn open(pack: &'static Pack) -> Result<Arc<Self>, nades_pack::PackError> {
+        let table = pack.shared_textures()?;
+        let index = table.index();
+        Ok(Arc::new(Self { pack, table, index }))
+    }
 }
 
 /// One pass's camera-independent constants.
@@ -262,8 +331,9 @@ impl Targets {
     }
 }
 
-/// Shader modules, layouts, pipelines, samplers and static textures shared across every resident map so background
-/// map opens avoid recompiling `map.wgsl`, `post.wgsl`, `smoke.wgsl` and `throw.wgsl`.
+/// Shader modules, layouts, pipelines, samplers, static textures, and the cross-map GPU texture cache
+/// shared across every resident map so background opens avoid recompiling WGSL modules and never duplicate
+/// shared `pak01` textures in VRAM.
 pub struct SharedPipelines {
     shader: wgpu::ShaderModule,
     frame_layout: wgpu::BindGroupLayout,
@@ -275,6 +345,8 @@ pub struct SharedPipelines {
     noise: wgpu::TextureView,
     material_sampler: wgpu::Sampler,
     clamp_sampler: wgpu::Sampler,
+    shared_source: Option<Arc<SharedTextureSource>>,
+    shared_textures: Mutex<HashMap<[u64; 2], wgpu::Texture>>,
 }
 
 pub struct Map {
@@ -288,7 +360,7 @@ pub struct Map {
     scene_group: wgpu::BindGroup,
     map_frame: (wgpu::Buffer, wgpu::BindGroup),
     sky_frame: (wgpu::Buffer, wgpu::BindGroup),
-    map_bundle: wgpu::RenderBundle,
+    map_draws: Vec<MapDraw>,
     sky_bundle: Option<wgpu::RenderBundle>,
     map_effects: Vec<EffectDraw>,
     sky_effects: Vec<EffectDraw>,
@@ -332,23 +404,22 @@ pub struct FrameEffects {
 impl Map {
     /// Puts `scene` on the GPU from `pack` and records its draws for `output` targets. The texture copies are
     /// submitted before it returns; the GPU runs them ahead of any frame. `mark` records start-up stages.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
-        Self::build(device, queue, pack, scene, output, mark, false, None)
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, shared_source: Option<Arc<SharedTextureSource>>, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
+        Self::build(device, queue, pack, scene, shared_source, output, mark, false, None)
     }
 
     /// As [`Map::new`], for a map opened beside a window's frames: the texture copies go to the GPU in submissions of
     /// about 0.8 ms of copying, at most two of them on the GPU at once, the older waited for without holding wgpu's
-    /// device lock ([`crate::Submitted`]). One submission of all of a map's copies took the GPU 13–64 ms, and every
-    /// window frame submitted meanwhile waited behind it; now a frame waits behind two at most. The last ones may
-    /// still be on the GPU when it returns.
-    pub fn new_paced(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
-        Self::build(device, queue, pack, scene, output, mark, true, None)
+    /// device lock ([`crate::Submitted`]).
+    pub fn new_paced(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, shared_source: Option<Arc<SharedTextureSource>>, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
+        Self::build(device, queue, pack, scene, shared_source, output, mark, true, None)
     }
 
-    /// As [`Map::new_paced`], reusing shader modules, pipelines, samplers and static textures from an already-opened
-    /// map ([`Map::shared`]).
+    /// As [`Map::new_paced`], reusing shader modules, pipelines, samplers, static textures and the cross-map GPU
+    /// shared texture cache from an already-opened map ([`Map::shared`]).
     pub fn new_paced_shared(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, output: wgpu::TextureFormat, shared: Arc<SharedPipelines>, mark: &(dyn Fn(&'static str) + Sync)) -> Self {
-        Self::build(device, queue, pack, scene, output, mark, true, Some(shared))
+        let source = shared.shared_source.clone();
+        Self::build(device, queue, pack, scene, source, output, mark, true, Some(shared))
     }
 
     /// Pipelines, layouts, samplers and static textures that another map on the same device can reuse.
@@ -357,7 +428,7 @@ impl Map {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync), paced: bool, existing: Option<Arc<SharedPipelines>>) -> Self {
+    fn build(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, scene: &Scene, shared_source: Option<Arc<SharedTextureSource>>, output: wgpu::TextureFormat, mark: &(dyn Fn(&'static str) + Sync), paced: bool, existing: Option<Arc<SharedPipelines>>) -> Self {
         let count = scene.textures.len().max(1) as u32;
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene"),
@@ -410,14 +481,13 @@ impl Map {
         keys.dedup();
 
         let uploads = uploads(scene);
-        let kinds = kinds(&uploads);
 
         let shared_post = existing.as_ref().filter(|s| s.post.output() == output).map(|s| s.post.clone());
         let shared_smoke = existing.as_ref().map(|s| s.smoke.clone());
         let shared_throw = existing.as_ref().map(|s| s.throw.clone());
-        let (layout, effects_layout, uploads, kinds) = (&layout, &effects_layout, &uploads, &kinds);
-        let (pipelines, sky_pipeline, post, textures, firsts, geometry, composite, mut throw) = std::thread::scope(|s| {
-            let copies = compare_textures(s, pack.textures(), &scene.chunks, uploads, kinds);
+        let shared_cache_opt = existing.as_ref().map(|s| &s.shared_textures);
+        let (layout, effects_layout, uploads) = (&layout, &effects_layout, &uploads);
+        let (pipelines, sky_pipeline, post, textures, owned, newly_shared, geometry, composite, mut throw) = std::thread::scope(|s| {
             // each pipeline on its own thread, while this one sets up the buffers and textures
             let pipelines: Vec<_> = keys.iter().map(|&k| s.spawn(move || (k, pipeline(device, if matches!(k.stage, Stage::Effects | Stage::EffectsAdditive) { effects_layout } else { layout }, shader, k)))).collect();
             let sky = s.spawn(move || sky_pipeline(device, layout, shader));
@@ -435,8 +505,8 @@ impl Map {
             });
             let geometry = buffer_over(device, "geometry", pack.geometry(), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE);
             mark("map:buffers");
-            // one GPU texture for each set of byte-identical ones, each made once the comparisons say whether it is a copy
-            let (textures, firsts) = upload_textures(device, queue, pack, &scene.chunks, uploads, (kinds, &copies), paced);
+            // Pack v4 deduplicates identical textures at pack time and resolves shared textures through the cross-map cache.
+            let (textures, owned, newly_shared) = upload_textures(device, queue, pack, &scene.chunks, uploads, shared_source.as_deref(), shared_cache_opt, paced);
             mark("map:copies");
             let pipelines: HashMap<Key, wgpu::RenderPipeline> = pipelines.into_iter().map(|p| p.join().expect("a pipeline thread")).collect();
             let sky = sky.join().expect("the sky's pipeline thread");
@@ -444,10 +514,10 @@ impl Map {
             let composite = composite.join().expect("the composite's thread");
             let throw = throw.join().expect("the throw's thread");
             mark("map:pipelines");
-            (pipelines, sky, post, textures, firsts, geometry, composite, throw)
+            (pipelines, sky, post, textures, owned, newly_shared, geometry, composite, throw)
         });
 
-        let gpu_bytes = geometry.size() + uploads.iter().zip(&textures).enumerate().filter(|&(i, _)| firsts[i] == i).map(|(_, (t, texture))| allocated_bytes(texture).unwrap_or_else(|| texture_bytes(t))).sum::<u64>();
+        let gpu_bytes = geometry.size() + uploads.iter().zip(&textures).enumerate().filter(|&(i, _)| owned[i]).map(|(_, (t, texture))| allocated_bytes(texture).unwrap_or_else(|| texture_bytes(t))).sum::<u64>();
         let shared = match existing {
             Some(sp) => sp,
             None => {
@@ -488,6 +558,8 @@ impl Map {
                     noise,
                     material_sampler,
                     clamp_sampler,
+                    shared_source,
+                    shared_textures: Mutex::new(newly_shared),
                 })
             }
         };
@@ -566,46 +638,80 @@ impl Map {
         let map_frame = frame("map frame");
         let sky_frame = frame("sky frame");
 
-        // the draws: a bundle of the opaque and blended ones per pass, the effects listed for each frame
-        let record = |draws: &[Draw], first_slot: u32, frame: &wgpu::BindGroup| -> (Option<wgpu::RenderBundle>, Vec<EffectDraw>) {
-            let mut encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-                label: Some("map"),
-                color_formats: &[Some(HDR_FORMAT)],
-                depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: DEPTH_FORMAT, depth_read_only: false, stencil_read_only: true }),
-                sample_count: 1,
-                multiview: None,
-            });
-            encoder.set_bind_group(0, frame, &[]);
-            encoder.set_bind_group(1, &scene_group, &[]);
-            let (mut bound_key, mut bound_format) = (None, None);
-            let mut slot = first_slot;
-            let mut effects = Vec::new();
-            for d in draws {
-                let k = key(scene, d.material);
-                let (first, format) = index_range(d);
-                let instances = d.instance_count();
-                if matches!(k.stage, Stage::Effects | Stage::EffectsAdditive) {
-                    effects.push(EffectDraw { key: k, indices: first..first + d.index_count, format, slots: slot..slot + instances });
-                    slot += instances;
-                    continue;
-                }
-                if bound_key != Some(k) {
-                    encoder.set_pipeline(&pipelines[&k]);
-                    bound_key = Some(k);
-                }
-                if bound_format != Some(format) {
-                    encoder.set_index_buffer(geometry.slice(..), format);
-                    bound_format = Some(format);
-                }
-                encoder.draw_indexed(first..first + d.index_count, 0, slot..slot + instances);
-                slot += instances;
-            }
-            (Some(encoder.finish(&wgpu::RenderBundleDescriptor { label: Some("map") })), effects)
+        // Build frustum-cullable map draw list: opaque & alpha-tested draws sorted by (pipeline, index format)
+        // to minimize state changes, followed by blended draws in their exact original order.
+        let aabb_of = |d: &Draw| {
+            let mn = Vec3::from_array(d.bounds.min);
+            let mx = Vec3::from_array(d.bounds.max);
+            ((mn + mx) * 0.5, (mx - mn) * 0.5)
         };
-        let (map_bundle, map_effects) = record(&scene.draws, 0, &map_frame.1);
-        let map_slots = scene.draws.iter().map(Draw::instance_count).sum();
+        let mut opaque_draws = Vec::new();
+        let mut blend_draws = Vec::new();
+        let mut map_effects = Vec::new();
+        let mut slot = 0u32;
+        for d in &scene.draws {
+            let k = key(scene, d.material);
+            let (first, format) = index_range(d);
+            let instances = d.instance_count();
+            let (center, half) = aabb_of(d);
+            let indices = first..first + d.index_count;
+            let slots = slot..slot + instances;
+            slot += instances;
+            match k.stage {
+                Stage::Effects | Stage::EffectsAdditive => {
+                    map_effects.push(EffectDraw { center, half, key: k, indices, format, slots });
+                }
+                Stage::Opaque | Stage::Mask => {
+                    opaque_draws.push(MapDraw { center, half, key: k, format, indices, slots });
+                }
+                Stage::Blend | Stage::Additive => {
+                    blend_draws.push(MapDraw { center, half, key: k, format, indices, slots });
+                }
+            }
+        }
+        opaque_draws.sort_by_key(|d| (d.key.stage, d.key.double_sided, matches!(d.format, wgpu::IndexFormat::Uint32)));
+        let mut map_draws = opaque_draws;
+        map_draws.extend(blend_draws);
+
+        // The 3D skybox surrounds the viewer and stays in a single pre-recorded render bundle.
+        let map_slots = slot;
         let (sky_bundle, sky_effects) = match &scene.skybox {
-            Some(skybox) if !skybox.draws.is_empty() => record(&skybox.draws, map_slots, &sky_frame.1),
+            Some(skybox) if !skybox.draws.is_empty() => {
+                let mut encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                    label: Some("skybox"),
+                    color_formats: &[Some(HDR_FORMAT)],
+                    depth_stencil: Some(wgpu::RenderBundleDepthStencil { format: DEPTH_FORMAT, depth_read_only: false, stencil_read_only: true }),
+                    sample_count: 1,
+                    multiview: None,
+                });
+                encoder.set_bind_group(0, &sky_frame.1, &[]);
+                encoder.set_bind_group(1, &scene_group, &[]);
+                let (mut bound_key, mut bound_format) = (None, None);
+                let mut s_slot = map_slots;
+                let mut effects = Vec::new();
+                for d in &skybox.draws {
+                    let k = key(scene, d.material);
+                    let (first, format) = index_range(d);
+                    let instances = d.instance_count();
+                    let (center, half) = aabb_of(d);
+                    if matches!(k.stage, Stage::Effects | Stage::EffectsAdditive) {
+                        effects.push(EffectDraw { center, half, key: k, indices: first..first + d.index_count, format, slots: s_slot..s_slot + instances });
+                        s_slot += instances;
+                        continue;
+                    }
+                    if bound_key != Some(k) {
+                        encoder.set_pipeline(&pipelines[&k]);
+                        bound_key = Some(k);
+                    }
+                    if bound_format != Some(format) {
+                        encoder.set_index_buffer(geometry.slice(..), format);
+                        bound_format = Some(format);
+                    }
+                    encoder.draw_indexed(first..first + d.index_count, 0, s_slot..s_slot + instances);
+                    s_slot += instances;
+                }
+                (Some(encoder.finish(&wgpu::RenderBundleDescriptor { label: Some("skybox") })), effects)
+            }
             _ => (None, Vec::new()),
         };
         mark("map:bundle");
@@ -644,7 +750,7 @@ impl Map {
             scene_group,
             map_frame,
             sky_frame,
-            map_bundle: map_bundle.expect("recorded"),
+            map_draws,
             sky_bundle,
             map_effects,
             sky_effects,
@@ -744,9 +850,10 @@ impl Map {
     }
 
     /// The csgo_effects surfaces of one pass (and, in the map's, the throw's fire), over the depth drawn before them.
-    fn effects_pass(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets, frame: &wgpu::BindGroup, draws: &[EffectDraw], throw: bool) {
+    fn effects_pass(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets, frame: &wgpu::BindGroup, draws: &[EffectDraw], frustum: Option<&Frustum>, throw: bool) {
         let throw = throw && self.throw.has_effects();
-        if draws.is_empty() && !throw {
+        let any_draw = draws.iter().any(|d| frustum.is_none_or(|f| f.intersects(d.center, d.half)));
+        if !any_draw && !throw {
             return;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -755,12 +862,17 @@ impl Map {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: None, stencil_ops: None }),
             ..Default::default()
         });
-        if !draws.is_empty() {
+        if any_draw {
             pass.set_bind_group(0, frame, &[]);
             pass.set_bind_group(1, &self.scene_group, &[]);
             pass.set_bind_group(2, &targets.depth_group, &[]);
             let (mut bound_key, mut bound_format) = (None, None);
             for d in draws {
+                if let Some(f) = frustum
+                    && !f.intersects(d.center, d.half)
+                {
+                    continue;
+                }
                 if bound_key != Some(d.key) {
                     pass.set_pipeline(&self.pipelines[&d.key]);
                     bound_key = Some(d.key);
@@ -793,6 +905,7 @@ impl Map {
         let size = targets.size();
         let aspect = size.0 as f32 / size.1 as f32;
         let sky_view = self.placement.map_or(*view, |p| p.view(view));
+        let map_frustum = Frustum::from_view_proj(view.view_proj(aspect));
         queue.write_buffer(&self.map_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(view, aspect, &self.map_light, size, seconds, effects.light.as_ref())));
         queue.write_buffer(&self.sky_frame.0, 0, bytemuck::bytes_of(&self.frame_uniform(&sky_view, aspect, &self.sky_light, size, seconds, None)));
         {
@@ -810,7 +923,7 @@ impl Map {
                 pass.execute_bundles(std::iter::once(bundle));
             }
         }
-        self.effects_pass(encoder, targets, &self.sky_frame.1, &self.sky_effects, false);
+        self.effects_pass(encoder, targets, &self.sky_frame.1, &self.sky_effects, None, false);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("map"),
@@ -818,10 +931,26 @@ impl Map {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
                 ..Default::default()
             });
-            pass.execute_bundles(std::iter::once(&self.map_bundle));
+            pass.set_bind_group(0, &self.map_frame.1, &[]);
+            pass.set_bind_group(1, &self.scene_group, &[]);
+            let (mut bound_key, mut bound_format) = (None, None);
+            for d in &self.map_draws {
+                if !map_frustum.intersects(d.center, d.half) {
+                    continue;
+                }
+                if bound_key != Some(d.key) {
+                    pass.set_pipeline(&self.pipelines[&d.key]);
+                    bound_key = Some(d.key);
+                }
+                if bound_format != Some(d.format) {
+                    pass.set_index_buffer(self.geometry.slice(..), d.format);
+                    bound_format = Some(d.format);
+                }
+                pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+            }
             self.throw.draw_scene(&mut pass);
         }
-        self.effects_pass(encoder, targets, &self.map_frame.1, &self.map_effects, true);
+        self.effects_pass(encoder, targets, &self.map_frame.1, &self.map_effects, Some(&map_frustum), true);
     }
 
     /// The composite: the scene [`Map::render_scene`] left, through the smoke's `accumulated`-th jittered sample, averaged
@@ -907,6 +1036,16 @@ fn slots_with_probes(draws: &[&Draw], map_draws: usize, geometry: &[u8], probes:
             }
         }
         let probe_count = indices.len() as u32 - probe_offset;
+        let (uv0_f32, uv0_xform) = match d.uv0.encoding {
+            UvEncoding::Unorm16 { offset, scale } => (0u32, [offset[0], offset[1], scale[0], scale[1]]),
+            UvEncoding::Float32 => (1u32, [0.0; 4]),
+        };
+        let (uv1_f32, uv1_xform) = match d.uv1.map(|u| u.encoding) {
+            Some(UvEncoding::Unorm16 { offset, scale }) => (0u32, [offset[0], offset[1], scale[0], scale[1]]),
+            Some(UvEncoding::Float32) => (2u32, [0.0; 4]),
+            None => (0u32, [0.0; 4]),
+        };
+        let uv_flags = uv0_f32 | uv1_f32;
         for world in d.world_transforms(geometry) {
             let m = Mat4::from_cols_array(&world);
             let n = glam::Mat3::from_mat4(m).inverse().transpose();
@@ -915,8 +1054,8 @@ fn slots_with_probes(draws: &[&Draw], map_draws: usize, geometry: &[u8], probes:
                 world,
                 normal_matrix,
                 positions: word(d.positions.offset),
-                uv0: word(d.uv0.offset),
-                uv1: d.uv1.map_or(NONE, |s| word(s.offset)),
+                uv0: word(d.uv0.span.offset),
+                uv1: d.uv1.map_or(NONE, |s| word(s.span.offset)),
                 lightmap: d.lightmap.map_or(NONE, |l| word(l.uv.offset)),
                 frames: word(d.frames.offset),
                 colors: d.colors.map_or(NONE, |s| word(s.offset)),
@@ -924,7 +1063,10 @@ fn slots_with_probes(draws: &[&Draw], map_draws: usize, geometry: &[u8], probes:
                 material: d.material,
                 probe_offset,
                 probe_count,
-                _pad: [0; 2],
+                uv_flags,
+                _pad1: 0,
+                uv0_xform,
+                uv1_xform,
             });
         }
     }
@@ -1227,77 +1369,24 @@ fn uploads(scene: &Scene) -> Vec<Cow<'_, Texture>> {
     scene.textures.iter().enumerate().map(|(i, t)| if level0(i) && t.mips.len() > 1 { Cow::Owned(Texture { mips: t.mips[..1].to_vec(), ..t.clone() }) } else { Cow::Borrowed(t) }).collect()
 }
 
-/// For each texture, the first with its description: format, sRGB, size, layers and mip layout. Only textures of one
-/// description can be copies of each other ([`compare_textures`]).
-fn kinds(textures: &[impl Borrow<Texture>]) -> Vec<usize> {
-    type Kind = (TextureFormat, bool, u32, u32, u32, bool, Vec<(u32, u32, u32, u32, u32)>);
-    let mut firsts: HashMap<Kind, usize> = HashMap::new();
-    textures.iter().enumerate().map(|(i, t)| (i, t.borrow())).map(|(i, t)| *firsts.entry((t.format, t.srgb, t.width, t.height, t.layers, t.volume, t.mips.iter().map(|m| (m.width, m.height, m.bytes_per_row, m.rows, m.layers)).collect())).or_insert(i)).collect()
-}
-
-/// Compares, on threads of `s`, each texture that has an earlier one of its description ([`kinds`]) with those, and
-/// sends what they find as they find it, in each thread's order: (the texture, the first with its description and its
-/// bytes), whose GPU texture both use. The packer plans a game file once for each name its materials give it (its path,
-/// the export's image name, `.vtex` or `.vtex_c`), so a pack holds some of its textures two or three times (Cache 140
-/// copies, 110 MB as Metal allocates them; 263 MB across the seven pool maps).
+/// Uploads every texture of `uploads` (Pack v4: already deduplicated at pack time, so no runtime byte-compare
+/// threads or startup page faults). `TextureStorage::Shared { key }` entries reuse already-uploaded GPU textures
+/// from `shared_cache` with zero GPU copies and zero additional VRAM, or upload once from `shared_source`
+/// (`<packs>/shared/textures.pack`) and populate the cache for subsequent resident maps.
 ///
-/// A texture is compared only with earlier ones of its description, its smallest mips first, so two that differ part
-/// within a few bytes. What costs is reading both of each copy's bytes out of the mapping (Cache: 220 MB, mostly page
-/// faults), which the threads share while the GPU textures are made in order.
-fn compare_textures<'scope, 'env, T: Borrow<Texture> + Sync>(s: &'scope std::thread::Scope<'scope, 'env>, section: &'env [u8], chunks: &'env [Chunk], textures: &'env [T], kinds: &'env [usize]) -> std::sync::mpsc::Receiver<(usize, usize)> {
-    let bytes = move |i: usize| {
-        let t: &Texture = textures[i].borrow();
-        let base = chunks[t.chunk as usize].offset;
-        t.mips.iter().rev().map(move |m| &section[(base + m.offset) as usize..(base + m.offset + m.len()) as usize])
-    };
-    // the earliest equal one is its own first: bytes equal to the same bytes are equal
-    let first = move |i: usize| (kinds[i]..i).filter(|&j| kinds[j] == kinds[i]).find(|&j| bytes(j).eq(bytes(i))).unwrap_or(i);
-    let later = move || (0..kinds.len()).filter(move |&i| kinds[i] != i);
-    let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(COMPARE_THREADS).min(later().count()).max(1);
-    let (found, copies) = std::sync::mpsc::channel();
-    for k in 0..threads {
-        let found = found.clone();
-        s.spawn(move || {
-            for i in later().skip(k).step_by(threads) {
-                // the receiver stops listening only when Map::new is unwinding
-                let _ = found.send((i, first(i)));
-            }
-        });
-    }
-    copies
-}
-
-/// Threads at most that compare a map's textures ([`compare_textures`]).
-const COMPARE_THREADS: usize = 6;
-
-/// Texture `i`'s first ([`compare_textures`]): itself unless it is a copy of an earlier one, waiting for the comparisons
-/// to say.
-fn first_of(firsts: &mut [Option<usize>], copies: &std::sync::mpsc::Receiver<(usize, usize)>, i: usize) -> usize {
-    loop {
-        if let Some(first) = firsts[i] {
-            return first;
-        }
-        let (j, first) = copies.recv().expect("the textures' comparisons");
-        firsts[j] = Some(first);
-    }
-}
-
-/// Creates every texture of `uploads` ([`create_texture`], in order) but the copies of earlier ones (their
-/// GPU texture is the earlier one's, [`compare_textures`]) and copies its mips from the pack's Textures section into
-/// it. Answers the textures and each one's first.
-///
-/// - On Metal the GPU reads the mapping itself: one buffer over the whole section. The pack's pages are the staging,
-///   and macOS charges them to the file's cache, not to the process (S20). The textures are created and their copies
-///   recorded and submitted a run at a time ([`FIRST_RUN`] bytes, then [`RUN`]), so that the GPU copies while the rest
-///   are created and recorded: in one submission, de_cache's 687 textures and 5,263 copies took ≈10 ms of the CPU
-///   before the GPU began its ≈30 ms of copies, on the start's critical path.
-/// - Elsewhere the section goes through staging buffers a chunk (≈32 MiB) at a time, at most [`STAGING`] bytes of them in
-///   flight, so an upload never holds a copy of a whole map's textures.
-/// - `paced` ([`Map::new_paced`]): submissions of [`PACED_SUBMISSION`] (Metal) or a chunk (elsewhere), at most
-///   [`PACED_AHEAD`] of them on the GPU, the older ones waited for without holding wgpu's device lock.
-fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pack, chunks: &[Chunk], uploads: &[Cow<'_, Texture>], (kinds, copies): (&[usize], &std::sync::mpsc::Receiver<(usize, usize)>), paced: bool) -> (Vec<wgpu::Texture>, Vec<usize>) {
-    let mut firsts: Vec<Option<usize>> = kinds.iter().enumerate().map(|(i, &kind)| (kind == i).then_some(i)).collect();
-    let done = |firsts: Vec<Option<usize>>| firsts.into_iter().map(|f| f.expect("every texture compared")).collect();
+/// Returns `(textures, owned_mask, newly_shared)` where `owned_mask[i]` is true when this map newly allocated
+/// GPU VRAM for texture `i` (so `gpu_bytes` never double-counts shared textures across resident maps).
+#[allow(clippy::too_many_arguments)]
+fn upload_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pack: &'static Pack,
+    chunks: &[Chunk],
+    uploads: &[Cow<'_, Texture>],
+    shared_source: Option<&SharedTextureSource>,
+    shared_cache: Option<&Mutex<HashMap<[u64; 2], wgpu::Texture>>>,
+    paced: bool,
+) -> (Vec<wgpu::Texture>, Vec<bool>, HashMap<[u64; 2], wgpu::Texture>) {
     let copy = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, base: u64, t: &Texture, texture: &wgpu::Texture| {
         for (level, mip) in t.mips.iter().enumerate() {
             let (width, height) = mip.copy_size(t.format);
@@ -1308,7 +1397,6 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
             );
         }
     };
-    // a paced upload's submissions that may still be on the GPU, oldest first
     let mut ahead: std::collections::VecDeque<crate::Submitted> = Default::default();
     let mut submit = |encoder: wgpu::CommandEncoder| {
         let commands = encoder.finish();
@@ -1324,64 +1412,128 @@ fn upload_textures(device: &wgpu::Device, queue: &wgpu::Queue, pack: &'static Pa
         }
         index
     };
-    #[cfg(target_os = "macos")]
-    if let Some(texels) = metal::no_copy(device, "textures", pack.textures(), wgpu::BufferUsages::COPY_SRC) {
-        let encoder = || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
-        let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(uploads.len());
-        let (mut recording, mut recorded, mut run, mut cost) = (encoder(), 0, FIRST_RUN, 0);
+
+    let mut textures: Vec<Option<wgpu::Texture>> = vec![None; uploads.len()];
+    let mut owned = vec![false; uploads.len()];
+    let mut newly_shared: HashMap<[u64; 2], wgpu::Texture> = HashMap::new();
+
+    // First resolve shared textures that are already resident on the GPU.
+    let mut shared_to_upload: Vec<(usize, [u64; 2], usize)> = Vec::new();
+    let mut local_to_upload: Vec<usize> = Vec::new();
+    {
+        let mut cache_guard = shared_cache.map(|m| m.lock().expect("shared textures cache"));
         for (i, t) in uploads.iter().enumerate() {
-            let first = first_of(&mut firsts, copies, i);
-            if first != i {
-                textures.push(textures[first].clone());
+            match t.storage {
+                TextureStorage::Local { .. } => local_to_upload.push(i),
+                TextureStorage::Shared { key } => {
+                    if let Some(hit) = cache_guard.as_ref().and_then(|c| c.get(&key)).or_else(|| newly_shared.get(&key)) {
+                        textures[i] = Some(hit.clone());
+                    } else {
+                        let src = shared_source.expect("map references shared texture without shared/textures.pack");
+                        let &entry_idx = src.index.get(&key).expect("shared texture key present in shared/textures.pack");
+                        let st = &src.table.entries[entry_idx].texture;
+                        let gpu_tex = create_texture(device, st);
+                        if let Some(c) = cache_guard.as_mut() {
+                            c.insert(key, gpu_tex.clone());
+                        } else {
+                            newly_shared.insert(key, gpu_tex.clone());
+                        }
+                        textures[i] = Some(gpu_tex);
+                        owned[i] = true;
+                        shared_to_upload.push((i, key, entry_idx));
+                    }
+                }
+            }
+        }
+    }
+
+    // Upload local + newly-allocated shared textures.
+    #[cfg(target_os = "macos")]
+    {
+        let local_buf = if !local_to_upload.is_empty() { metal::no_copy(device, "textures", pack.textures(), wgpu::BufferUsages::COPY_SRC) } else { None };
+        let shared_buf = if !shared_to_upload.is_empty() {
+            shared_source.and_then(|src| metal::no_copy(device, "shared textures", src.pack.textures(), wgpu::BufferUsages::COPY_SRC))
+        } else {
+            None
+        };
+        if (local_to_upload.is_empty() || local_buf.is_some()) && (shared_to_upload.is_empty() || shared_buf.is_some()) {
+            let encoder = || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
+            let (mut recording, mut recorded, mut run, mut cost) = (encoder(), 0u64, FIRST_RUN, 0u64);
+            if let Some(texels) = &local_buf {
+                for &i in &local_to_upload {
+                    let t = &uploads[i];
+                    let chunk = t.local_chunk().expect("local");
+                    let texture = create_texture(device, t);
+                    copy(&mut recording, texels, chunks[chunk as usize].offset, t, &texture);
+                    textures[i] = Some(texture);
+                    owned[i] = true;
+                    recorded += texture_bytes(t);
+                    cost += texture_bytes(t) + COPY_BYTES * t.mips.len() as u64;
+                    if if paced { cost >= PACED_SUBMISSION } else { recorded >= run } {
+                        submit(std::mem::replace(&mut recording, encoder()));
+                        (recorded, run, cost) = (0, RUN, 0);
+                    }
+                }
+            }
+            if let (Some(texels), Some(src)) = (&shared_buf, shared_source) {
+                for &(i, _, entry_idx) in &shared_to_upload {
+                    let st = &src.table.entries[entry_idx].texture;
+                    let chunk = st.local_chunk().expect("shared entry local");
+                    let texture = textures[i].as_ref().expect("created");
+                    copy(&mut recording, texels, src.table.chunks[chunk as usize].offset, st, texture);
+                    recorded += texture_bytes(st);
+                    cost += texture_bytes(st) + COPY_BYTES * st.mips.len() as u64;
+                    if if paced { cost >= PACED_SUBMISSION } else { recorded >= run } {
+                        submit(std::mem::replace(&mut recording, encoder()));
+                        (recorded, run, cost) = (0, RUN, 0);
+                    }
+                }
+            }
+            submit(recording);
+            return (textures.into_iter().map(|t| t.expect("uploaded")).collect(), owned, newly_shared);
+        }
+    }
+
+    // Portable chunked staging path (Linux Vulkan / Windows DX12 / non-page-aligned fallback).
+    for &i in &local_to_upload {
+        textures[i] = Some(create_texture(device, &uploads[i]));
+        owned[i] = true;
+    }
+    let mut in_flight: std::collections::VecDeque<(wgpu::SubmissionIndex, u64)> = Default::default();
+    let mut held = 0u64;
+    let mut stage_chunks = |section: &[u8], chunk_list: &[Chunk], items: &[(usize, &Texture)]| {
+        for (k, chunk) in chunk_list.iter().enumerate() {
+            let mut in_chunk = items.iter().filter(|(_, t)| t.local_chunk() == Some(k as u32)).peekable();
+            if in_chunk.peek().is_none() {
                 continue;
             }
-            let texture = create_texture(device, t);
-            copy(&mut recording, &texels, chunks[t.chunk as usize].offset, t, &texture);
-            textures.push(texture);
-            recorded += texture_bytes(t);
-            cost += texture_bytes(t) + COPY_BYTES * t.mips.len() as u64;
-            // paced, submissions the GPU copies in ≈0.8 ms; otherwise runs recorded while the GPU copies the last
-            if if paced { cost >= PACED_SUBMISSION } else { recorded >= run } {
-                submit(std::mem::replace(&mut recording, encoder()));
-                (recorded, run, cost) = (0, RUN, 0);
+            let staging = buffer_copy(device, "textures chunk", &section[chunk.range()], wgpu::BufferUsages::COPY_SRC);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
+            for &(i, t) in in_chunk {
+                copy(&mut encoder, &staging, 0, t, textures[i].as_ref().expect("created"));
+            }
+            let size = staging.size();
+            in_flight.push_back((submit(encoder), size));
+            held += size;
+            while held > STAGING
+                && let Some((index, size)) = in_flight.pop_front()
+            {
+                let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+                held -= size;
             }
         }
-        submit(recording);
-        return (textures, done(firsts));
+    };
+    let local_items: Vec<(usize, &Texture)> = local_to_upload.iter().map(|&i| (i, uploads[i].as_ref())).collect();
+    if !local_items.is_empty() {
+        stage_chunks(pack.textures(), chunks, &local_items);
     }
-    let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(uploads.len());
-    for (i, t) in uploads.iter().enumerate() {
-        let first = first_of(&mut firsts, copies, i);
-        textures.push(if first == i { create_texture(device, t) } else { textures[first].clone() });
+    if let Some(src) = shared_source
+        && !shared_to_upload.is_empty()
+    {
+        let shared_items: Vec<(usize, &Texture)> = shared_to_upload.iter().map(|&(i, _, entry_idx)| (i, &src.table.entries[entry_idx].texture)).collect();
+        stage_chunks(src.pack.textures(), &src.table.chunks, &shared_items);
     }
-    let firsts: Vec<usize> = done(firsts);
-    let own = || uploads.iter().zip(&textures).enumerate().filter(|&(i, _)| firsts[i] == i).map(|(_, pair)| pair);
-    let section = pack.textures();
-    let mut in_flight: std::collections::VecDeque<(wgpu::SubmissionIndex, u64)> = Default::default();
-    let mut held = 0;
-    for (k, chunk) in chunks.iter().enumerate() {
-        // a chunk of copies only is not staged
-        let mut own = own().filter(|(t, _)| t.chunk as usize == k).peekable();
-        if own.peek().is_none() {
-            continue;
-        }
-        let staging = buffer_copy(device, "textures chunk", &section[chunk.range()], wgpu::BufferUsages::COPY_SRC);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("textures") });
-        for (t, texture) in own {
-            copy(&mut encoder, &staging, 0, t, texture);
-        }
-        let size = staging.size();
-        in_flight.push_back((submit(encoder), size));
-        held += size;
-        // the oldest chunks' staging is let go once the GPU has copied out of it (paced, it has: no wait)
-        while held > STAGING
-            && let Some((index, size)) = in_flight.pop_front()
-        {
-            let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
-            held -= size;
-        }
-    }
-    (textures, firsts)
+    (textures.into_iter().map(|t| t.expect("uploaded")).collect(), owned, newly_shared)
 }
 
 /// A texture's bytes as the GPU stores them: whole blocks, every mip and layer, no row padding.
@@ -1466,7 +1618,7 @@ fn sampler(binding: u32) -> wgpu::BindGroupLayoutEntry {
 
 #[cfg(test)]
 mod tests {
-    use nades_pack::scene::{Bounds, Instances, LightmapUv, Span, UvSet};
+    use nades_pack::scene::{Bounds, Instances, LightmapUv, Span, UvSet, UvSpan};
 
     use super::*;
 
@@ -1489,7 +1641,7 @@ mod tests {
             model: scaled,
             vertex_count: 3,
             positions: span(0),
-            uv0: span(256),
+            uv0: UvSpan { span: span(256), encoding: UvEncoding::Unorm16 { offset: [0.0, 0.0], scale: [1.0, 1.0] } },
             uv1: None,
             lightmap: Some(LightmapUv { uv: span(512), from: UvSet::Texcoord2 }),
             frames: span(0),
@@ -1510,58 +1662,27 @@ mod tests {
         assert_eq!(slots[0].normal_matrix[0], 0.5);
         assert_eq!((slots[1].lightmap, slots[1].material), (NONE, 1));
         assert_eq!([slots[1].world, slots[2].world], [translation(11.0), translation(21.0)]);
-        assert_eq!(std::mem::size_of::<Slot>(), 160, "map.wgsl's Slot is 160 bytes");
+        assert_eq!(std::mem::size_of::<Slot>(), 192, "map.wgsl's Slot is 192 bytes");
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 784, "map.wgsl's Material is 784 bytes");
         assert_eq!(std::mem::size_of::<FrameUniform>(), 416, "map.wgsl's Frame is 416 bytes");
         assert_eq!(std::mem::size_of::<GpuProbeVolume>(), 160, "map.wgsl's ProbeVolume is 160 bytes");
     }
 
-    /// A texture is a copy only of an earlier one with its description and its bytes: the same bytes in another format
-    /// (here sRGB) or the same description with other bytes are textures of their own.
     #[test]
-    fn copies_are_textures_of_one_description_and_the_same_bytes() {
-        use nades_pack::scene::{Chunk, Mip, TextureSource};
-        let texture = |format, srgb, size: u32, rows, offset| Texture {
-            name: String::new(),
-            format,
-            srgb,
-            semantic: Semantic::Data,
-            width: size,
-            height: size,
-            layers: 1,
-            volume: false,
-            chunk: 0,
-            mips: vec![Mip { width: size, height: size, offset, bytes_per_row: 256, rows, layers: 1 }],
-            source: TextureSource::ExportImage { image: 0 },
-        };
-        // four BC4 textures (bytes a, b, a, b) and two RGBA8 ones of the same bytes, linear and sRGB
-        let scene = Scene {
-            textures: vec![
-                texture(TextureFormat::Bc4, false, 8, 2, 0),
-                texture(TextureFormat::Bc4, false, 8, 2, 512),
-                texture(TextureFormat::Bc4, false, 8, 2, 1024),
-                texture(TextureFormat::Rgba8, false, 4, 4, 2048),
-                texture(TextureFormat::Rgba8, true, 4, 4, 3072),
-                texture(TextureFormat::Bc4, false, 8, 2, 1536),
-            ],
-            chunks: vec![Chunk { offset: 0, len: 4096 }],
-            ..Default::default()
-        };
-        let mut section = vec![0u8; 4096];
-        for (at, value) in [(0, 1), (512, 2), (1024, 1), (1536, 2), (2048, 3), (3072, 3)] {
-            section[at..at + 512].fill(value);
-        }
-        // the last byte differs from texture 0's: compared to the end
-        section[1024 + 511] = 9;
-        let kinds = kinds(&scene.textures);
-        assert_eq!(kinds, [0, 0, 0, 3, 4, 0]);
-        let mut firsts: Vec<usize> = (0..kinds.len()).collect();
-        std::thread::scope(|s| {
-            for (i, first) in compare_textures(s, &section, &scene.chunks, &scene.textures, &kinds) {
-                firsts[i] = first;
-            }
-        });
-        assert_eq!(firsts, [0, 1, 2, 3, 4, 1]);
+    fn reversed_z_frustum_keeps_visible_and_culls_outside_boxes() {
+        let view = View { eye: Vec3::ZERO, rotation: glam::Quat::IDENTITY, fov_y: std::f32::consts::FRAC_PI_2, near: 0.1, far: 100.0 };
+        let f = Frustum::from_view_proj(view.view_proj(16.0 / 9.0));
+        // In right-handed glTF view space with identity rotation, camera looks down -Z.
+        assert!(f.intersects(Vec3::new(0.0, 0.0, -10.0), Vec3::splat(0.5)), "in front");
+        assert!(!f.intersects(Vec3::new(0.0, 0.0, 10.0), Vec3::splat(0.5)), "behind camera");
+        assert!(!f.intersects(Vec3::new(0.0, 0.0, -150.0), Vec3::splat(1.0)), "past far plane");
+        assert!(!f.intersects(Vec3::new(0.0, 0.0, -0.02), Vec3::splat(0.01)), "before near plane");
+        assert!(!f.intersects(Vec3::new(50.0, 0.0, -10.0), Vec3::splat(0.5)), "far right");
+        assert!(!f.intersects(Vec3::new(-50.0, 0.0, -10.0), Vec3::splat(0.5)), "far left");
+        assert!(!f.intersects(Vec3::new(0.0, 50.0, -10.0), Vec3::splat(0.5)), "far above");
+        assert!(!f.intersects(Vec3::new(0.0, -50.0, -10.0), Vec3::splat(0.5)), "far below");
+        // Straddling the frustum boundary must NOT be culled.
+        assert!(f.intersects(Vec3::new(0.0, 0.0, -0.05), Vec3::splat(0.2)), "straddling near");
     }
 
     /// The lightmaps' baked shadows go to the GPU with level 0 only, the map's and the 3D skybox's, unless something that
@@ -1570,7 +1691,7 @@ mod tests {
     fn only_the_baked_shadows_lose_their_mips() {
         use nades_pack::scene::{Mip, Skybox, TextureSource};
         let mip = |size: u32| Mip { width: size, height: size, offset: 0, bytes_per_row: 256, rows: size / 4, layers: 1 };
-        let texture = || Texture { name: String::new(), format: TextureFormat::Bc4, srgb: false, semantic: Semantic::Shadows, width: 16, height: 16, layers: 1, volume: false, chunk: 0, mips: vec![mip(16), mip(8), mip(4)], source: TextureSource::ExportImage { image: 0 } };
+        let texture = || Texture { name: String::new(), format: TextureFormat::Bc4, srgb: false, semantic: Semantic::Shadows, width: 16, height: 16, layers: 1, volume: false, storage: TextureStorage::Local { chunk: 0 }, mips: vec![mip(16), mip(8), mip(4)], source: TextureSource::ExportImage { image: 0 } };
         let lightmaps = |irradiance, shadows| Some(Lightmaps { irradiance, directional: None, shadows: Some(shadows), sun_channel: Some(0) });
         let wall = Material { name: "wall".into(), shader: String::new(), shading: Shading::Generic, base_color: Some(3), base_color_factor: [1.0; 4], normal: None, occlusion: None, alpha: AlphaMode::Opaque, double_sided: false };
         // 0 the map's irradiance, 1 its shadows, 2 the skybox's shadows, 3 the skybox's irradiance and a wall's colour

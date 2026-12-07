@@ -399,7 +399,7 @@ pub struct VideoParams {
     /// The most the MP4 may weigh, megabytes (1–500, default 25).
     #[serde(default)]
     pub max_megabytes: Option<f64>,
-    /// Frames to keep as PNGs too: {"at": "aim_point" | "aim" | "spot" | "flight" | "detonation" | "bloom" | "result" | seconds, "path": "/abs/x.png"}.
+    /// Frames to keep as stills too (.png or .webp): {"at": "aim_point" | "aim" | "spot" | "flight" | "detonation" | "bloom" | "result" | seconds, "path": "/abs/x.webp"}.
     #[serde(default)]
     pub stills: Vec<nades_control::video::Still>,
     /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
@@ -819,7 +819,7 @@ impl NadesMcp {
         let stem = output.with_extension("");
         let moments = [nades_control::video::Moment::Aim, nades_control::video::Moment::AimPoint, nades_control::video::Moment::Flight, nades_control::video::Moment::Bloom, nades_control::video::Moment::Result];
         let stills: Vec<nades_control::video::Still> = if params.stills {
-            moments.iter().map(|m| nades_control::video::Still { at: nades_control::video::StillAt::Moment(*m), path: format!("{}-{}.png", stem.display(), m.name()) }).collect()
+            moments.iter().map(|m| nades_control::video::Still { at: nades_control::video::StillAt::Moment(*m), path: format!("{}-{}.webp", stem.display(), m.name()) }).collect()
         } else {
             Vec::new()
         };
@@ -1169,14 +1169,18 @@ fn list_maps(directory: &std::path::Path) -> Result<Vec<MapInfo>, ControlError> 
         }
         let (status, pack_version, issue) = match nades_pack::Pack::open(&path) {
             Ok(pack) => {
-                let result = pack.scene().map(|_| ()).and_then(|()| {
-                    if pack.contents().source.map == map {
-                        Ok(())
-                    } else {
-                        Err(nades_pack::PackError::Scene(
+                let result = pack.scene().and_then(|scene| {
+                    if pack.contents().source.map != map {
+                        return Err(nades_pack::PackError::Scene(
                             "map ID does not match pack filename".into(),
-                        ))
+                        ));
                     }
+                    if scene.has_shared_textures() {
+                        let shared_path = nades_config::shared_textures_pack(directory);
+                        let shared_pack = nades_pack::Pack::open(&shared_path)?;
+                        shared_pack.shared_textures()?;
+                    }
+                    Ok(())
                 });
                 match result {
                     Ok(()) => ("usable", Some(nades_pack::VERSION), None),

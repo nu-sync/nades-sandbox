@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use glam::{Mat4, Vec3};
-use nades_pack::scene::{Bounds, Draw, IndexFormat, Instances, LightmapUv, SPAN_ALIGN, Span, UvSet, align_up};
+use nades_pack::scene::{Bounds, Draw, IndexFormat, Instances, LightmapUv, QUANTIZED_UV_MAX_SPAN, SPAN_ALIGN, Span, UvEncoding, UvSet, UvSpan, align_up};
 
 use crate::gltf::{Component, Document, Elements, elements};
 
@@ -76,8 +76,8 @@ pub fn web_lightmap_set(has_texcoord2: bool, texcoord1: Option<&[f32]>) -> Optio
 struct Streams {
     vertex_count: u32,
     positions: Span,
-    uv0: Span,
-    uv1: Option<Span>,
+    uv0: UvSpan,
+    uv1: Option<UvSpan>,
     lightmap: Option<LightmapUv>,
     frames: Span,
     colors: Option<Span>,
@@ -90,7 +90,9 @@ struct Streams {
     /// The positions' box before the node's transform.
     min: Vec3,
     max: Vec3,
-    /// The raw indices, kept to reverse them on demand.
+    /// Dequantized local positions, kept for spatial draw clustering.
+    pos_local: Vec<Vec3>,
+    /// The raw indices, kept to reverse or spatially cluster them on demand.
     index_data: Vec<u32>,
     /// A skinned primitive's own placement, its vertices posed by its skin and quantized afresh.
     model: Option<Mat4>,
@@ -112,13 +114,70 @@ pub struct Draws {
     /// primitives of a mesh the game said nothing about.
     pub probe_lit_by_game: u32,
     pub lightmapped_unknown: u32,
+    pub texcoord2_outside: u32,
 }
 
 /// What the game says of a mesh (by the export's mesh name): lightmapped, lit by probes, or nothing known.
 pub type Lightmapped<'a> = &'a dyn Fn(&str) -> Option<bool>;
 
-fn floats_le(values: &[f32]) -> Vec<u8> {
+pub(crate) fn floats_le(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Encodes `uv` (`f32 × 2` interleaved) as quantized `unorm16 × 2` (4 B/vert) when both axes fit
+/// within `QUANTIZED_UV_MAX_SPAN`, otherwise falls back to `f32 × 2` (8 B/vert).
+pub(crate) fn pack_uv(geometry: &mut Geometry, uv: &[f32]) -> UvSpan {
+    let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut all_finite = true;
+    for pair in uv.chunks_exact(2) {
+        let (u, v) = (pair[0], pair[1]);
+        if !u.is_finite() || !v.is_finite() {
+            all_finite = false;
+            break;
+        }
+        min_u = min_u.min(u);
+        max_u = max_u.max(u);
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    let span_u = max_u - min_u;
+    let span_v = max_v - min_v;
+    if all_finite && !uv.is_empty() && span_u <= QUANTIZED_UV_MAX_SPAN && span_v <= QUANTIZED_UV_MAX_SPAN {
+        let inv_u = if span_u > 0.0 { 65535.0 / span_u } else { 0.0 };
+        let inv_v = if span_v > 0.0 { 65535.0 / span_v } else { 0.0 };
+        let mut bytes = Vec::with_capacity(uv.len() * 2);
+        for pair in uv.chunks_exact(2) {
+            let qu = ((pair[0] - min_u) * inv_u).round().clamp(0.0, 65535.0) as u16;
+            let qv = ((pair[1] - min_v) * inv_v).round().clamp(0.0, 65535.0) as u16;
+            bytes.extend_from_slice(&qu.to_le_bytes());
+            bytes.extend_from_slice(&qv.to_le_bytes());
+        }
+        UvSpan { span: geometry.put(&bytes), encoding: UvEncoding::Unorm16 { offset: [min_u, min_v], scale: [span_u, span_v] } }
+    } else {
+        UvSpan { span: geometry.put(&floats_le(uv)), encoding: UvEncoding::Float32 }
+    }
+}
+
+/// Encodes lightmap coordinates in `[0, 1]` as `unorm16 × 2` (4 B/vert; 1/8th texel precision at 8192²).
+pub(crate) fn pack_lightmap_uv(geometry: &mut Geometry, uv: &[f32]) -> Span {
+    let mut bytes = Vec::with_capacity(uv.len() * 2);
+    for pair in uv.chunks_exact(2) {
+        let qu = (pair[0].clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let qv = (pair[1].clamp(0.0, 1.0) * 65535.0).round() as u16;
+        bytes.extend_from_slice(&qu.to_le_bytes());
+        bytes.extend_from_slice(&qv.to_le_bytes());
+    }
+    geometry.put(&bytes)
+}
+
+/// Encodes vertex paint (`_TEXCOORD_4`) in `[0, 1]` as `unorm8 × 4` (4 B/vert, −75% vs f32×4).
+fn pack_paint(geometry: &mut Geometry, e: &Elements) -> Span {
+    let bytes: Vec<u8> = match (e.component, e.normalized) {
+        (Component::U8, true) => e.bytes.clone(),
+        _ => e.floats().iter().map(|&c| (c.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
+    };
+    geometry.put(&bytes)
 }
 
 fn indices_le(indices: &[u32], format: IndexFormat) -> Vec<u8> {
@@ -160,6 +219,7 @@ struct Noticed {
     missing_frames: bool,
     probe_lit_by_game: bool,
     lightmapped_unknown: bool,
+    texcoord2_outside: bool,
 }
 
 /// Reads one primitive into the Geometry section, or says why it cannot be represented. Its lightmap coordinates are
@@ -189,9 +249,10 @@ fn streams(doc: &Document, buffers: &[Cow<'_, [u8]>], mesh: usize, primitive: us
     }
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut pos_local = Vec::with_capacity(count);
     for v in shorts.chunks_exact(3) {
-        let at = Vec3::new(f32::from(v[0]), f32::from(v[1]), f32::from(v[2])) / 32767.0;
-        let at = at.max(Vec3::splat(-1.0));
+        let at = (Vec3::new(f32::from(v[0]), f32::from(v[1]), f32::from(v[2])) / 32767.0).max(Vec3::splat(-1.0));
+        pos_local.push(at);
         min = min.min(at);
         max = max.max(at);
     }
@@ -237,11 +298,19 @@ fn streams(doc: &Document, buffers: &[Cow<'_, [u8]>], mesh: usize, primitive: us
 
     // snorm16 × 4 with w = 32767, so the attribute reads as (x, y, z, 1)
     let positions = geometry.put(&shorts.chunks_exact(3).flat_map(|v| [v[0], v[1], v[2], i16::MAX]).flat_map(i16::to_le_bytes).collect::<Vec<u8>>());
-    let uv0 = geometry.put(&floats_le(&uv0));
-    let uv1 = texcoord1.as_deref().map(|uv| geometry.put(&floats_le(uv)));
+    let uv0 = pack_uv(geometry, &uv0);
+    let uv1 = texcoord1.as_deref().map(|uv| pack_uv(geometry, uv));
+    let mut texcoord2_outside = false;
     let lightmap = match set {
-        Some(UvSet::Texcoord2) => Some(LightmapUv { uv: geometry.put(&floats_le(&coordinates("TEXCOORD_2")?.expect("present"))), from: UvSet::Texcoord2 }),
-        Some(UvSet::Texcoord1) => Some(LightmapUv { uv: uv1.expect("TEXCOORD_1 is present"), from: UvSet::Texcoord1 }),
+        Some(UvSet::Texcoord2) => {
+            let tc2 = coordinates("TEXCOORD_2")?.expect("present");
+            texcoord2_outside = tc2.iter().copied().any(outside_atlas);
+            Some(LightmapUv { uv: pack_lightmap_uv(geometry, &tc2), from: UvSet::Texcoord2 })
+        }
+        Some(UvSet::Texcoord1) => {
+            let tc1 = texcoord1.as_deref().expect("TEXCOORD_1 is present");
+            Some(LightmapUv { uv: pack_lightmap_uv(geometry, tc1), from: UvSet::Texcoord1 })
+        }
         None => None,
     };
     let frames = geometry.put(&frames(normals.as_ref(), tangents.as_ref(), count));
@@ -252,7 +321,7 @@ fn streams(doc: &Document, buffers: &[Cow<'_, [u8]>], mesh: usize, primitive: us
         };
         geometry.put(&bytes)
     });
-    let paint = paint.map(|e| geometry.put(&floats_le(&e.floats())));
+    let paint = paint.map(|e| pack_paint(geometry, &e));
     let indices = geometry.put(&indices_le(&index_data, index_format));
     let streams = Streams {
         vertex_count: count as u32,
@@ -269,10 +338,11 @@ fn streams(doc: &Document, buffers: &[Cow<'_, [u8]>], mesh: usize, primitive: us
         index_count: index_data.len() as u32,
         min,
         max,
+        pos_local,
         index_data,
         model,
     };
-    Ok(Ok((streams, Noticed { missing_uv0, missing_frames, ..noticed })))
+    Ok(Ok((streams, Noticed { missing_uv0, missing_frames, texcoord2_outside, ..noticed })))
 }
 
 /// A vertex attribute of `components` components for `count` vertices, or none.
@@ -396,12 +466,135 @@ pub fn walk(doc: &Document) -> Result<Vec<(usize, Mat4)>> {
     Ok(out)
 }
 
+/// World-space spatial extent (metres; 12 m ≈ 472 Hammer units) above which opaque draws are split
+/// into spatial clusters for frustum culling and tighter per-slot probe volume overlap.
+pub(crate) const CLUSTER_EXTENT: f32 = 12.0;
+pub(crate) const CLUSTER_MAX_TRIS: usize = 4096;
+pub(crate) const CLUSTER_MIN_TRIS: usize = 384;
+const CLUSTER_LEAF_TRIS: usize = 256;
+pub(crate) const INST_CLUSTER_EXTENT: f32 = 14.0;
+pub(crate) const INST_CLUSTER_MIN: usize = 8;
+
+/// Splits a large non-instanced opaque/alpha-test draw into tight spatial clusters by recursively
+/// partitioning its triangles along the longest centroid axis. Every cluster shares the exact same
+/// vertex streams (zero vertex duplication) and gets its own tight world-space `Bounds` and index slice.
+pub(crate) fn cluster_triangles(
+    world: Mat4,
+    pos_local: &[Vec3],
+    index_data: &[u32],
+    mirrored: bool,
+    index_format: IndexFormat,
+    geometry: &mut Geometry,
+) -> Vec<(Span, u32, Bounds)> {
+    let tri_count = index_data.len() / 3;
+    let world_pos: Vec<Vec3> = pos_local.iter().map(|&p| world.transform_point3(p)).collect();
+    let mut tris: Vec<([u32; 3], Vec3)> = Vec::with_capacity(tri_count);
+    for t in index_data.chunks_exact(3) {
+        let tri = if mirrored { [t[0], t[2], t[1]] } else { [t[0], t[1], t[2]] };
+        let c = (world_pos[tri[0] as usize] + world_pos[tri[1] as usize] + world_pos[tri[2] as usize]) * (1.0 / 3.0);
+        tris.push((tri, c));
+    }
+
+    fn split(slice: &mut [([u32; 3], Vec3)], world_pos: &[Vec3], index_format: IndexFormat, geometry: &mut Geometry, out: &mut Vec<(Span, u32, Bounds)>) {
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        let (mut clo, mut chi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for &(tri, c) in slice.iter() {
+            clo = clo.min(c);
+            chi = chi.max(c);
+            for &vi in &tri {
+                let p = world_pos[vi as usize];
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+        }
+        let extent = (hi - lo).max_element();
+        let c_ext = chi - clo;
+        if slice.len() <= CLUSTER_LEAF_TRIS || (slice.len() <= CLUSTER_MAX_TRIS && extent <= CLUSTER_EXTENT) || c_ext.max_element() < 1e-4 {
+            let mut flat = Vec::with_capacity(slice.len() * 3);
+            for &(tri, _) in slice.iter() {
+                flat.extend_from_slice(&tri);
+            }
+            let span = geometry.put(&indices_le(&flat, index_format));
+            out.push((span, flat.len() as u32, Bounds { min: lo.to_array(), max: hi.to_array() }));
+            return;
+        }
+        let axis = if c_ext.x >= c_ext.y && c_ext.x >= c_ext.z {
+            0
+        } else if c_ext.y >= c_ext.z {
+            1
+        } else {
+            2
+        };
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| a.1[axis].total_cmp(&b.1[axis]));
+        let (left, right) = slice.split_at_mut(mid);
+        split(left, world_pos, index_format, geometry, out);
+        split(right, world_pos, index_format, geometry, out);
+    }
+
+    let mut clusters = Vec::new();
+    split(&mut tris, &world_pos, index_format, geometry, &mut clusters);
+    clusters
+}
+
+/// Splits a wide-spanning instanced opaque draw into spatial instance clusters so distant instances
+/// can be frustum-culled without duplicating any mesh geometry.
+pub(crate) fn cluster_instances(
+    world: Mat4,
+    min: Vec3,
+    max: Vec3,
+    instances: Vec<Mat4>,
+    geometry: &mut Geometry,
+) -> Vec<(Instances, Bounds)> {
+    let center_local = (min + max) * 0.5;
+    let mut items: Vec<(Mat4, Vec3)> = instances
+        .into_iter()
+        .map(|m| {
+            let c = (world * m).transform_point3(center_local);
+            (m, c)
+        })
+        .collect();
+
+    fn split(slice: &mut [(Mat4, Vec3)], world: Mat4, min: Vec3, max: Vec3, geometry: &mut Geometry, out: &mut Vec<(Instances, Bounds)>) {
+        let bounds = world_bounds(min, max, slice.iter().map(|(m, _)| world * *m));
+        let ext = (Vec3::from_array(bounds.max) - Vec3::from_array(bounds.min)).max_element();
+        let (mut clo, mut chi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for &(_, c) in slice.iter() {
+            clo = clo.min(c);
+            chi = chi.max(c);
+        }
+        let c_ext = chi - clo;
+        if slice.len() <= INST_CLUSTER_MIN || ext <= INST_CLUSTER_EXTENT || c_ext.max_element() < 1e-4 {
+            let floats: Vec<f32> = slice.iter().flat_map(|(m, _)| m.to_cols_array()).collect();
+            let span = geometry.put(&floats_le(&floats));
+            out.push((Instances { count: slice.len() as u32, transforms: span }, bounds));
+            return;
+        }
+        let axis = if c_ext.x >= c_ext.y && c_ext.x >= c_ext.z {
+            0
+        } else if c_ext.y >= c_ext.z {
+            1
+        } else {
+            2
+        };
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| a.1[axis].total_cmp(&b.1[axis]));
+        let (left, right) = slice.split_at_mut(mid);
+        split(left, world, min, max, geometry, out);
+        split(right, world, min, max, geometry, out);
+    }
+
+    let mut out = Vec::new();
+    split(&mut items, world, min, max, geometry, &mut out);
+    out
+}
+
 /// Every drawn primitive of the default scene as draws, their streams added to `geometry`. `materials` maps the glTF
 /// material index to the pack's, `groups` gives each pack material's place in the order; primitives without a
 /// material use `default_material`.
 pub fn build(doc: &Document, buffers: &[Cow<'_, [u8]>], geometry: &mut Geometry, materials: &[u32], groups: &[Group], default_material: u32, lightmapped: Lightmapped) -> Result<Draws> {
     let mut cache: HashMap<(usize, usize, Option<usize>), Option<Streams>> = HashMap::new();
-    let mut out = Draws { draws: Vec::new(), skipped: BTreeMap::new(), texcoord2: 0, texcoord1: 0, unlit: 0, web_differs: 0, mirrored: 0, missing_uv0: 0, missing_frames: 0, probe_lit_by_game: 0, lightmapped_unknown: 0 };
+    let mut out = Draws { draws: Vec::new(), skipped: BTreeMap::new(), texcoord2: 0, texcoord1: 0, unlit: 0, web_differs: 0, mirrored: 0, missing_uv0: 0, missing_frames: 0, probe_lit_by_game: 0, lightmapped_unknown: 0, texcoord2_outside: 0 };
     let mut grouped: Vec<(Group, Draw)> = Vec::new();
     let nodes = walk(doc)?;
     let worlds: HashMap<usize, Mat4> = nodes.iter().copied().collect();
@@ -422,6 +615,7 @@ pub fn build(doc: &Document, buffers: &[Cow<'_, [u8]>], geometry: &mut Geometry,
                         out.missing_frames += u32::from(noticed.missing_frames);
                         out.probe_lit_by_game += u32::from(noticed.probe_lit_by_game);
                         out.lightmapped_unknown += u32::from(noticed.lightmapped_unknown);
+                        out.texcoord2_outside += u32::from(noticed.texcoord2_outside);
                         Some(s)
                     }
                     Err(reason) => {
@@ -437,6 +631,7 @@ pub fn build(doc: &Document, buffers: &[Cow<'_, [u8]>], geometry: &mut Geometry,
                 Some(m) => bail!("mesh {mesh} primitive {primitive} names material {m} of {}", materials.len()),
                 None => default_material,
             };
+            let group = groups.get(material as usize).copied().unwrap_or(Group::Opaque);
             // the instances that keep the winding and the ones that mirror it: a draw each
             let parts: Vec<(bool, Option<Vec<Mat4>>)> = match &instances {
                 None => vec![(world.determinant() < 0.0, None)],
@@ -446,6 +641,52 @@ pub fn build(doc: &Document, buffers: &[Cow<'_, [u8]>], geometry: &mut Geometry,
                 }
             };
             for (mirrored, part) in parts {
+                let name = n.name.clone().unwrap_or_else(|| format!("node {node}"));
+                let bounds = match &part {
+                    None => world_bounds(s.min, s.max, std::iter::once(world)),
+                    Some(g) => world_bounds(s.min, s.max, g.iter().map(|m| world * *m)),
+                };
+                let extent = (Vec3::from_array(bounds.max) - Vec3::from_array(bounds.min)).max_element();
+                let tri_count = (s.index_count / 3) as usize;
+
+                // Spatial clustering of large opaque/alpha-test draws for frustum culling (Pack v4).
+                // Blended and effects draws keep their exact original order without splitting.
+                if group == Group::Opaque && part.is_none() && tri_count >= CLUSTER_MIN_TRIS && (extent > CLUSTER_EXTENT || tri_count > CLUSTER_MAX_TRIS) {
+                    if mirrored {
+                        out.mirrored += 1;
+                    }
+                    let clusters = cluster_triangles(world, &s.pos_local, &s.index_data, mirrored, s.index_format, geometry);
+                    for (ci, (indices, index_count, cbounds)) in clusters.into_iter().enumerate() {
+                        match s.lightmap.map(|l| l.from) {
+                            Some(UvSet::Texcoord2) => out.texcoord2 += 1,
+                            Some(UvSet::Texcoord1) => out.texcoord1 += 1,
+                            None => out.unlit += 1,
+                        }
+                        grouped.push((
+                            group,
+                            Draw {
+                                name: format!("{name}#{ci}"),
+                                model: world.to_cols_array(),
+                                vertex_count: s.vertex_count,
+                                positions: s.positions,
+                                uv0: s.uv0,
+                                uv1: s.uv1,
+                                lightmap: s.lightmap,
+                                frames: s.frames,
+                                colors: s.colors,
+                                paint: s.paint,
+                                indices,
+                                index_format: s.index_format,
+                                index_count,
+                                instances: None,
+                                material,
+                                bounds: cbounds,
+                            },
+                        ));
+                    }
+                    continue;
+                }
+
                 let indices = if mirrored {
                     if s.reversed.is_none() {
                         let flipped: Vec<u32> = s.index_data.chunks_exact(3).flat_map(|t| [t[0], t[2], t[1]]).collect();
@@ -456,10 +697,44 @@ pub fn build(doc: &Document, buffers: &[Cow<'_, [u8]>], geometry: &mut Geometry,
                 } else {
                     s.indices
                 };
-                let bounds = match &part {
-                    None => world_bounds(s.min, s.max, std::iter::once(world)),
-                    Some(g) => world_bounds(s.min, s.max, g.iter().map(|m| world * *m)),
-                };
+
+                if group == Group::Opaque
+                    && extent > INST_CLUSTER_EXTENT
+                    && part.as_ref().is_some_and(|g| g.len() > INST_CLUSTER_MIN)
+                {
+                    let g = part.expect("checked above");
+                    let clusters = cluster_instances(world, s.min, s.max, g, geometry);
+                    for (ci, (inst, cbounds)) in clusters.into_iter().enumerate() {
+                        match s.lightmap.map(|l| l.from) {
+                            Some(UvSet::Texcoord2) => out.texcoord2 += 1,
+                            Some(UvSet::Texcoord1) => out.texcoord1 += 1,
+                            None => out.unlit += 1,
+                        }
+                        grouped.push((
+                            group,
+                            Draw {
+                                name: format!("{name}#i{ci}"),
+                                model: world.to_cols_array(),
+                                vertex_count: s.vertex_count,
+                                positions: s.positions,
+                                uv0: s.uv0,
+                                uv1: s.uv1,
+                                lightmap: s.lightmap,
+                                frames: s.frames,
+                                colors: s.colors,
+                                paint: s.paint,
+                                indices,
+                                index_format: s.index_format,
+                                index_count: s.index_count,
+                                instances: Some(inst),
+                                material,
+                                bounds: cbounds,
+                            },
+                        ));
+                    }
+                    continue;
+                }
+
                 let instances = part.map(|g| Instances { count: g.len() as u32, transforms: geometry.put(&floats_le(&g.iter().flat_map(|m| m.to_cols_array()).collect::<Vec<_>>())) });
                 match s.lightmap.map(|l| l.from) {
                     Some(UvSet::Texcoord2) => out.texcoord2 += 1,
@@ -467,7 +742,7 @@ pub fn build(doc: &Document, buffers: &[Cow<'_, [u8]>], geometry: &mut Geometry,
                     None => out.unlit += 1,
                 }
                 let draw = Draw {
-                    name: n.name.clone().unwrap_or_else(|| format!("node {node}")),
+                    name,
                     model: world.to_cols_array(),
                     vertex_count: s.vertex_count,
                     positions: s.positions,
@@ -484,7 +759,7 @@ pub fn build(doc: &Document, buffers: &[Cow<'_, [u8]>], geometry: &mut Geometry,
                     material,
                     bounds,
                 };
-                grouped.push((groups.get(material as usize).copied().unwrap_or(Group::Opaque), draw));
+                grouped.push((group, draw));
             }
         }
     }

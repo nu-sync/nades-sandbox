@@ -389,8 +389,11 @@ impl VideoRequest {
         }
         for still in &self.stills {
             let path = std::path::Path::new(&still.path);
-            if !path.is_absolute() || path.extension().is_none_or(|e| e != "png") || matches!(still.at, StillAt::Seconds(s) if !s.is_finite() || s < 0.0) {
-                return Err(invalid("A still's path is absolute and ends in .png; its seconds are 0 or more."));
+            let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("webp")
+            });
+            if !path.is_absolute() || !ext_ok || matches!(still.at, StillAt::Seconds(s) if !s.is_finite() || s < 0.0) {
+                return Err(invalid("A still's path is absolute and ends in .png or .webp; its seconds are 0 or more."));
             }
         }
         let end = self.end_seconds.unwrap_or(self.start_seconds + 1.0);
@@ -602,7 +605,7 @@ mod tests {
         // with no camera at all, a throw's lineup video
         let plain = serde_json::from_value::<VideoRequest>(serde_json::json!({"scene":scene})).unwrap().validated().unwrap();
         assert_eq!(plain.shot, [ShotMove::Lineup { throw: 0, seconds: None, after_player: false }]);
-        let stills = serde_json::json!({"scene":scene,"stills":[{"at":"aim_point","path":"/tmp/a.png"},{"at":2.5,"path":"/tmp/b.png"}]});
+        let stills = serde_json::json!({"scene":scene,"stills":[{"at":"aim_point","path":"/tmp/a.png"},{"at":2.5,"path":"/tmp/b.webp"}]});
         let stills = serde_json::from_value::<VideoRequest>(stills).unwrap().validated().unwrap().stills;
         assert_eq!((stills[0].at, stills[1].at), (StillAt::Moment(Moment::AimPoint), StillAt::Seconds(2.5)));
         let relative = serde_json::json!({"scene":scene,"stills":[{"at":"aim","path":"a.png"}]});

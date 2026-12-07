@@ -301,7 +301,11 @@ fn load(instance: wgpu::Instance, path: &Path, eye: Option<Eye>) -> Result<Loade
         bail!("{} has no texture binding arrays, which the renderer draws every material through", gpu.name());
     }
     clock::mark("load:device");
-    let map = Map::new(&gpu.device, &gpu.queue, pack, &scene, SURFACE_FORMAT, &|stage| {
+    let shared_tex = assets::shared_textures();
+    if scene.has_shared_textures() && shared_tex.is_none() {
+        bail!("{} uses shared textures, but {} is missing (run `nades-pack --shared-textures`)", path.display(), nades_config::shared_textures_pack(assets::packs()).display());
+    }
+    let map = Map::new(&gpu.device, &gpu.queue, pack, &scene, shared_tex, SURFACE_FORMAT, &|stage| {
         clock::mark(stage);
     });
     // the 3D view sits between the shell's panels
@@ -326,7 +330,11 @@ fn render_offscreen(args: &Args, out: &Path) -> Result<()> {
     if !gpu.capabilities.bindless {
         bail!("{} has no texture binding arrays, which the renderer draws every material through", gpu.name());
     }
-    let map = Map::new(&gpu.device, &gpu.queue, pack, &scene, OFFSCREEN_FORMAT, &|stage| {
+    let shared_tex = assets::shared_textures();
+    if scene.has_shared_textures() && shared_tex.is_none() {
+        bail!("map uses shared textures, but {} is missing (run `nades-pack --shared-textures`)", nades_config::shared_textures_pack(assets::packs()).display());
+    }
+    let map = Map::new(&gpu.device, &gpu.queue, pack, &scene, shared_tex, OFFSCREEN_FORMAT, &|stage| {
         clock::mark(stage);
     });
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
@@ -377,7 +385,8 @@ fn bench_offscreen(args: &Args, frames: usize) -> Result<()> {
     let (width, height) = args.size.unwrap_or(((WINDOW.0 * EXPECTED_SCALE) as u32, (WINDOW.1 * EXPECTED_SCALE) as u32));
     let (pack, scene) = open_pack(&pack_path(args.map.as_deref()))?;
     let gpu = Gpu::new(nades_render::instance(), None)?;
-    let map = Map::new(&gpu.device, &gpu.queue, pack, &scene, SURFACE_FORMAT, &|_| {});
+    let shared_tex = assets::shared_textures();
+    let map = Map::new(&gpu.device, &gpu.queue, pack, &scene, shared_tex, SURFACE_FORMAT, &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
     let output = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench"),
@@ -472,7 +481,8 @@ fn write_frame(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, size:
 }
 
 fn write_png(gpu: &Gpu, buffer: &wgpu::Buffer, width: u32, height: u32, path: &Path, order: [usize; 3]) -> Result<()> {
-    let bytes = encode_png(gpu, buffer, width, height, order)?;
+    let rgb = read_rgb(gpu, buffer, width, order)?;
+    let bytes = image_of(&rgb, width, height, path)?;
     std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
@@ -522,6 +532,68 @@ fn rgb_rows(rows: &[u8], row: usize, width: usize, order: [usize; 3]) -> Vec<u8>
         }
     });
     rgb
+}
+
+/// Packed 8-bit RGB encoded as WebP (lossless VP8L) when `path` ends in `.webp`, otherwise PNG.
+fn image_of(rgb: &[u8], width: u32, height: u32, path: &Path) -> Result<Vec<u8>> {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("webp")) {
+        webp_of(rgb, width, height)
+    } else {
+        png_of(rgb, width, height)
+    }
+}
+
+/// Packed 8-bit RGB as WebP: lossy Q=88 via FFmpeg `libwebp` (−85–90% size vs PNG) when available,
+/// falling back to pure-Rust lossless VP8L (`image-webp`) if FFmpeg or `libwebp` is unavailable.
+fn webp_of(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    if let Ok(mut child) = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            &format!("{width}x{height}"),
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libwebp",
+            "-quality",
+            "88",
+            "-compression_level",
+            "4",
+            "-f",
+            "webp",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let wrote = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(rgb).is_ok());
+        if wrote
+            && let Ok(out) = child.wait_with_output()
+            && out.status.success()
+            && !out.stdout.is_empty()
+            && out.stdout.len() <= nades_control::MAX_PNG_BYTES
+        {
+            return Ok(out.stdout);
+        }
+    }
+    let mut output = Vec::new();
+    image_webp::WebPEncoder::new(&mut output)
+        .encode(rgb, width, height, image_webp::ColorType::Rgb8)
+        .context("encoding WebP")?;
+    if output.len() > nades_control::MAX_PNG_BYTES {
+        bail!("WebP exceeds the 16 MiB image limit");
+    }
+    Ok(output)
 }
 
 /// Packed 8-bit RGB as a PNG.

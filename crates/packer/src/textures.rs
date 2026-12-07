@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
 use memmap2::Mmap;
-use nades_pack::scene::{CHUNK_ALIGN, Chunk, Mip, ROW_ALIGN, Semantic, Texture, TextureFormat, TextureSource, align_up, mip_chain};
+use nades_pack::scene::{CHUNK_ALIGN, Chunk, Mip, ROW_ALIGN, Semantic, Texture, TextureFormat, TextureSource, TextureStorage, align_up, mip_chain};
 use nades_source2::vpk::Vpk;
 use nades_source2::{Format, Vtex};
 use rayon::prelude::*;
@@ -327,7 +327,7 @@ pub fn from_vtex(name: String, vtex: &Vtex, format: TextureFormat, srgb: bool, s
     let layers = vtex.slices(first);
     let levels = if vtex.is_volume() || semantic == Semantic::Shadows { 1 } else { vtex.mips - first };
     let (mips, _) = mip_chain(format, width, height, levels, layers);
-    Planned { texture: Texture { name, format, srgb, semantic, width, height, layers, volume: vtex.is_volume(), chunk: 0, mips, source }, fill }
+    Planned { texture: Texture { name, format, srgb, semantic, width, height, layers, volume: vtex.is_volume(), storage: TextureStorage::Local { chunk: 0 }, mips, source }, fill }
 }
 
 /// Plans an RGBA8 texture from the export's WebP: a full mip chain.
@@ -335,7 +335,7 @@ pub fn from_webp(name: String, image: u32, webp: Vec<u8>, srgb: bool, semantic: 
     let (width, height) = webp_size(&webp)?;
     let levels = 32 - width.max(height).leading_zeros();
     let (mips, _) = mip_chain(TextureFormat::Rgba8, width, height, levels, 1);
-    Ok(Planned { texture: Texture { name, format: TextureFormat::Rgba8, srgb, semantic, width, height, layers: 1, volume: false, chunk: 0, mips, source: TextureSource::ExportImage { image } }, fill: Fill::Webp { bytes: webp } })
+    Ok(Planned { texture: Texture { name, format: TextureFormat::Rgba8, srgb, semantic, width, height, layers: 1, volume: false, storage: TextureStorage::Local { chunk: 0 }, mips, source: TextureSource::ExportImage { image } }, fill: Fill::Webp { bytes: webp } })
 }
 
 pub fn webp_size(webp: &[u8]) -> Result<(u32, u32)> {
@@ -388,12 +388,20 @@ pub fn half(rgba: &[u8], width: u32, height: u32, srgb: bool) -> (u32, u32, Vec<
     (nw as u32, nh as u32, out)
 }
 
-/// Places textures in chunks, in their order: a chunk closes before a texture that would take it past `target`, so
-/// a texture larger than `target` has a chunk of its own. Sets each texture's chunk and its mips' offsets in it.
+/// Places local textures in chunks, in their order: a chunk closes before a texture that would take it past `target`, so
+/// a texture larger than `target` has a chunk of its own. Sets each local texture's chunk and its mips' offsets in it
+/// (rebasing mip offsets from 0 first so chunk assignment is idempotent). Shared textures are skipped.
 pub fn assign_chunks(textures: &mut [Texture], target: u64) -> Vec<Chunk> {
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut used = 0u64;
     for t in textures.iter_mut() {
+        if t.shared_key().is_some() {
+            continue;
+        }
+        let base = t.mips.first().map_or(0, |m| m.offset);
+        for m in &mut t.mips {
+            m.offset -= base;
+        }
         let size = t.mips.last().map_or(0, |m| m.offset + m.len());
         if chunks.is_empty() || (used > 0 && used + size > target) {
             if let Some(last) = chunks.last_mut() {
@@ -403,7 +411,7 @@ pub fn assign_chunks(textures: &mut [Texture], target: u64) -> Vec<Chunk> {
             chunks.push(Chunk { offset, len: 0 });
             used = 0;
         }
-        t.chunk = chunks.len() as u32 - 1;
+        t.storage = TextureStorage::Local { chunk: chunks.len() as u32 - 1 };
         for m in &mut t.mips {
             m.offset += used;
         }
@@ -475,13 +483,13 @@ fn fill_one(t: &Texture, fill: &Fill, game: &GameIndex, dst: &mut [u8]) -> Resul
     }
 }
 
-/// The Textures section: every texture's mips at their chunk and offset, filled in parallel.
+/// The Textures section: every local texture's mips at their chunk and offset, filled in parallel.
 pub fn fill(planned: &[Planned], chunks: &[Chunk], game: &GameIndex) -> Result<Vec<u8>> {
     let len = chunks.last().map_or(0, |c| c.offset + c.len) as usize;
     let mut section = vec![0u8; len];
-    // carve the section into one slice per texture: in chunk order, the textures' ranges never overlap
-    let mut order: Vec<usize> = (0..planned.len()).collect();
-    let start = |i: usize| chunks[planned[i].texture.chunk as usize].offset + planned[i].texture.mips[0].offset;
+    // carve the section into one slice per local texture: in chunk order, the textures' ranges never overlap
+    let mut order: Vec<usize> = (0..planned.len()).filter(|&i| planned[i].texture.local_chunk().is_some()).collect();
+    let start = |i: usize| chunks[planned[i].texture.local_chunk().expect("local") as usize].offset + planned[i].texture.mips[0].offset;
     order.sort_by_key(|&i| start(i));
     let mut rest: &mut [u8] = &mut section;
     let mut consumed = 0u64;
@@ -578,7 +586,7 @@ mod tests {
 
     fn texture(format: TextureFormat, size: u32, levels: u32) -> Texture {
         let (mips, _) = mip_chain(format, size, size, levels, 1);
-        Texture { name: String::new(), format, srgb: false, semantic: Semantic::Color, width: size, height: size, layers: 1, volume: false, chunk: 0, mips, source: TextureSource::ExportImage { image: 0 } }
+        Texture { name: String::new(), format, srgb: false, semantic: Semantic::Color, width: size, height: size, layers: 1, volume: false, storage: TextureStorage::Local { chunk: 0 }, mips, source: TextureSource::ExportImage { image: 0 } }
     }
 
     #[test]
@@ -591,7 +599,7 @@ mod tests {
         assert_eq!(chunks[0], Chunk { offset: 0, len: 64 << 20 });
         assert_eq!(chunks[1], Chunk { offset: 64 << 20, len: 32 << 20 });
         assert_eq!(chunks[2], Chunk { offset: 96 << 20, len: 8 << 20 });
-        assert_eq!((textures[1].chunk, textures[32].chunk, textures[33].chunk), (1, 1, 2));
+        assert_eq!((textures[1].local_chunk(), textures[32].local_chunk(), textures[33].local_chunk()), (Some(1), Some(1), Some(2)));
         assert_eq!((textures[2].mips[0].offset, textures[33].mips[0].offset), (1 << 20, 0));
     }
 

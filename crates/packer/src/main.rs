@@ -11,13 +11,13 @@ use anyhow::{Context as _, Result, bail};
 use nades_pack::scene::{AlphaMode, Semantic, TextureFormat, TextureSource};
 use nades_packer::{Flags, Inputs, Report, build};
 
-const USAGE: &str = "usage: nades-pack <map> | --effects | --viewmodel | setup <map>... | setup viewmodel [--grenades-only]   [--depotdownloader <path>] [--packs <dir>] [--game <dir>] [--s2v <Source2Viewer-CLI>] [--bunx <bunx>] [--export <glb>] [--unpacked <game/csgo>] [--work <dir>] [--out <pack>]";
+const USAGE: &str = "usage: nades-pack <map> | --effects | --viewmodel | --shared-textures | upgrade [--from <dir>] | setup <map>... | setup viewmodel [--grenades-only]   [--depotdownloader <path>] [--packs <dir>] [--game <dir>] [--s2v <Source2Viewer-CLI>] [--bunx <bunx>] [--export <glb>] [--unpacked <game/csgo>] [--work <dir>] [--out <pack>]";
 
 fn main() -> Result<()> {
     let started = Instant::now();
     let mut args = std::env::args().skip(1);
     let target = match args.next() {
-        Some(t) if t == "--effects" || t == "--viewmodel" || !t.starts_with('-') => t,
+        Some(t) if t == "--effects" || t == "--viewmodel" || t == "--shared-textures" || !t.starts_with('-') => t,
         _ => bail!("{USAGE}"),
     };
     let mut flags = Flags::default();
@@ -38,7 +38,7 @@ fn main() -> Result<()> {
             "--s2v" | "--cli" => flags.s2v = Some(value),
             "--bunx" => flags.bunx = Some(value),
             "--depotdownloader" => flags.depotdownloader = Some(value),
-            "--export" | "--unpacked" | "--work" | "--out" => moved.push((flag, value)),
+            "--export" | "--unpacked" | "--work" | "--out" | "--from" => moved.push((flag, value)),
             _ => bail!("unknown flag {flag}\n{USAGE}"),
         }
     }
@@ -47,6 +47,12 @@ fn main() -> Result<()> {
     }
     if target == "--viewmodel" {
         return viewmodel(&flags, moved, started);
+    }
+    if target == "--shared-textures" {
+        return shared_textures(&flags, started);
+    }
+    if target == "upgrade" {
+        return upgrade(&flags, moved, started);
     }
     if target == "setup" {
         return setup(&flags, moved, started);
@@ -173,6 +179,59 @@ fn ensure_pak(inputs: &Inputs) -> Result<()> {
     if !inputs.pak().is_file() {
         bail!("{} is not there: `nades-pack setup viewmodel` fetches what the view models need and builds their pack", inputs.pak().display());
     }
+    Ok(())
+}
+
+/// `upgrade [--from <v3-dir>]`: upgrades v3 packs into Pack Format v4 (compact vertices, spatial clustering,
+/// baked-shadow trimming, content-hash dedupe, and cross-map `shared/textures.pack`).
+fn upgrade(flags: &Flags, moved: Vec<(String, PathBuf)>, started: Instant) -> Result<()> {
+    let dst = nades_config::packs(flags.packs.as_deref())?.path;
+    let src = moved.into_iter().find(|(f, _)| f == "--from").map(|(_, p)| p).unwrap_or_else(|| dst.clone());
+    let report = nades_packer::upgrade::upgrade_dir(&src, &dst)?;
+    let saved = report.total_v3_bytes.saturating_sub(report.total_v4_bytes);
+    println!(
+        "upgrade: {} map pack(s) and {} shared pack(s) upgraded to format {} in {:.2} s",
+        report.maps_upgraded,
+        report.shared_packs_upgraded,
+        nades_pack::VERSION,
+        started.elapsed().as_secs_f64()
+    );
+    if let Some(sr) = &report.shared_report {
+        println!(
+            "  shared/textures.pack: {} shared texture(s) ({})",
+            sr.shared_textures,
+            mb(sr.shared_pack_bytes),
+        );
+    }
+    println!(
+        "  total map+shared textures disk: {} -> {} (saved {}, -{:.1}%)",
+        mb(report.total_v3_bytes),
+        mb(report.total_v4_bytes),
+        mb(saved),
+        if report.total_v3_bytes > 0 { saved as f64 / report.total_v3_bytes as f64 * 100.0 } else { 0.0 },
+    );
+    Ok(())
+}
+
+/// `--shared-textures`: deduplicates textures shared by 2+ packed maps into `<packs>/shared/textures.pack`.
+fn shared_textures(flags: &Flags, started: Instant) -> Result<()> {
+    let packs = nades_config::packs(flags.packs.as_deref())?.path;
+    let build = nades_config::asset(nades_config::Asset::Game, flags.game.as_deref())?
+        .map(|s| nades_packer::game_build(&s.path))
+        .unwrap_or_else(|| "unknown".into());
+    let report = nades_packer::shared_textures::build(&packs, &build)?;
+    let saved = report.total_before_bytes.saturating_sub(report.total_after_bytes);
+    println!(
+        "shared-textures: {} shared texture(s) ({}) across {} map(s) ({} rewritten) in {:.2} s; total {} -> {} (saved {})",
+        report.shared_textures,
+        mb(report.shared_pack_bytes),
+        report.maps_scanned,
+        report.maps_rewritten,
+        started.elapsed().as_secs_f64(),
+        mb(report.total_before_bytes),
+        mb(report.total_after_bytes),
+        mb(saved),
+    );
     Ok(())
 }
 

@@ -182,6 +182,11 @@ pub fn viewmodel_pack(packs: &Path) -> PathBuf {
     packs.join("shared").join("viewmodel.pack")
 }
 
+/// The shared textures pack in a packs folder: deduplicated textures referenced by multiple maps.
+pub fn shared_textures_pack(packs: &Path) -> PathBuf {
+    packs.join("shared").join("textures.pack")
+}
+
 fn dirs() -> Option<directories::ProjectDirs> {
     // the app bundle's identifier (crates/sandbox/macos/Info.plist): ~/Library/Application Support/io.github.nu-sync.nades-sandbox on macOS
     directories::ProjectDirs::from("io.github", "nu-sync", "nades-sandbox")

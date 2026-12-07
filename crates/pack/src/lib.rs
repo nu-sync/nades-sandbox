@@ -16,6 +16,7 @@
 
 pub mod effects;
 pub mod scene;
+pub mod shared_textures;
 pub mod viewmodel;
 
 use std::fs::File;
@@ -28,7 +29,7 @@ use thiserror::Error;
 
 pub const MAGIC: [u8; 8] = *b"NADESPK\0";
 /// Bumped whenever a section's layout changes: an old pack is then rebuilt, never misread.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Sections start on this boundary.
 pub const ALIGN: u64 = 16 * 1024;
 const HEADER: usize = 16;
@@ -54,6 +55,9 @@ pub enum SectionKind {
     GrenadeCollider,
     /// The shared view-model pack's one section: a [`viewmodel::ViewModels`] (postcard).
     ViewModels,
+    /// The cross-map shared textures index (`<packs>/shared/textures.pack`): a [`shared_textures::SharedTextures`]
+    /// table whose mip bytes live in the same pack's `Textures` section.
+    SharedTextures,
 }
 
 /// Where the pack came from, so a new export or a game update rebuilds it.
@@ -184,6 +188,14 @@ impl Pack {
         let effects = effects::Effects::from_bytes(bytes).map_err(|e| PackError::Scene(format!("unreadable effects: {e}")))?;
         effects.validate().map_err(PackError::Scene)?;
         Ok(effects)
+    }
+
+    /// The cross-map shared textures index (`<packs>/shared/textures.pack`), validated against its `Textures` section.
+    pub fn shared_textures(&self) -> Result<shared_textures::SharedTextures, PackError> {
+        let bytes = self.section(SectionKind::SharedTextures).ok_or_else(|| PackError::Scene("the pack has no SharedTextures section".into()))?;
+        let shared = shared_textures::SharedTextures::from_bytes(bytes).map_err(|e| PackError::Scene(format!("unreadable shared textures: {e}")))?;
+        shared.validate(self.textures().len() as u64).map_err(|e| PackError::Scene(e.0))?;
+        Ok(shared)
     }
 
     /// The Textures section (empty when the pack has none): the bytes [`scene::Texture`]'s chunks and mips point into.

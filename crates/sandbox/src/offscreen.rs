@@ -60,7 +60,11 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
         bail!("{width}×{height} is more than the GPU draws");
     }
     let _ = device.send((gpu.device.clone(), gpu.queue.clone()));
-    let mut map = Map::new(&gpu.device, &gpu.queue, pack, &data, crate::OFFSCREEN_FORMAT, &|_| {});
+    let shared_tex = crate::assets::shared_textures();
+    if data.has_shared_textures() && shared_tex.is_none() {
+        bail!("{} uses shared textures, but {} is missing (run `nades-pack --shared-textures`)", scene.map, nades_config::shared_textures_pack(crate::assets::packs()).display());
+    }
+    let mut map = Map::new(&gpu.device, &gpu.queue, pack, &data, shared_tex, crate::OFFSCREEN_FORMAT, &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
     let (noise, books) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?.context("the effects' thread had no device")?;
     map.composite.set_noise(&gpu.device, &noise);
@@ -511,7 +515,8 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
             };
             let still = still.to_string();
             writing_stills.push(std::thread::spawn(move || -> Result<()> {
-                std::fs::write(&still, crate::png_of(&rgb_of_rgba(&rgba, width), width, height)?).with_context(|| format!("writing {still}"))
+                let bytes = crate::image_of(&rgb_of_rgba(&rgba, width), width, height, Path::new(&still))?;
+                std::fs::write(&still, bytes).with_context(|| format!("writing {still}"))
             }));
         }
         stills_ms.push(ms(stilling));
