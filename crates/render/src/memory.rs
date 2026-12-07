@@ -105,7 +105,21 @@ pub fn footprint() -> Option<Footprint> {
     Some(Footprint { now: info.phys_footprint, peak, graphics })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn footprint() -> Option<Footprint> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib = |key: &str| -> Option<u64> {
+        status.lines().find_map(|line| {
+            let rest = line.strip_prefix(key)?;
+            rest.split_whitespace().next()?.parse::<u64>().ok().map(|v| v * 1024)
+        })
+    };
+    let now = kib("VmRSS:")?;
+    let peak = kib("VmHWM:").unwrap_or(now).max(now);
+    Some(Footprint { now, peak, graphics: 0 })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn footprint() -> Option<Footprint> {
     None
 }

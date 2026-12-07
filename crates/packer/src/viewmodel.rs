@@ -170,27 +170,41 @@ impl<'a> Builder<'a> {
         Self { cli, pak, dir: dir.join(format!("nades-viewmodel-{}", std::process::id())), wanted, arms: None, gloves: vec![None; GLOVES.len()], items: vec![None; wanted.len()] }
     }
 
-    /// Exports every piece not made yet; what could not be, each as a piece's name and why.
+    /// Exports every piece not made yet (in parallel across gloves and items); returns what could not be made.
     pub fn round(&mut self) -> Vec<(String, String)> {
+        use rayon::prelude::*;
         let mut failed = Vec::new();
-        let mut note = |name: &str, e: anyhow::Error| failed.push((name.to_string(), format!("{e:#}")));
+        let (cli, pak, dir) = (self.cli, self.pak, &self.dir);
         if self.arms.is_none() {
-            match export(self.cli, self.pak, &self.dir.join("arms"), ARMS) {
+            match export(cli, pak, &dir.join("arms"), ARMS) {
                 Ok(m) => self.arms = Some(m),
-                Err(e) => note("arms", e),
+                Err(e) => failed.push(("arms".to_string(), format!("{e:#}"))),
             }
         }
-        for (k, (name, model)) in GLOVES.iter().enumerate().filter(|(k, _)| self.gloves[*k].is_none()).collect::<Vec<_>>() {
-            match export(self.cli, self.pak, &self.dir.join(model), &format!("agents/models/shared/arms/{model}/{model}.vmdl_c")) {
+        let pending_gloves: Vec<(usize, &str, &str)> = GLOVES.iter().enumerate().filter(|(k, _)| self.gloves[*k].is_none()).map(|(k, &(n, m))| (k, n, m)).collect();
+        let glove_results: Vec<(usize, &str, Result<Skinned>)> = pending_gloves
+            .into_par_iter()
+            .map(|(k, name, model)| (k, name, export(cli, pak, &dir.join(model), &format!("agents/models/shared/arms/{model}/{model}.vmdl_c"))))
+            .collect();
+        for (k, name, res) in glove_results {
+            match res {
                 Ok(m) => self.gloves[k] = Some(m),
-                Err(e) => note(name, e),
+                Err(e) => failed.push((name.to_string(), format!("{e:#}"))),
             }
         }
-        for (k, (name, model, folder)) in self.wanted.iter().enumerate().filter(|(k, _)| self.items[*k].is_none()).collect::<Vec<_>>() {
-            let made = export(self.cli, self.pak, &self.dir.join(name), &format!("weapons/models/{model}.vmdl_c")).and_then(|model| Ok(Item { name: (*name).into(), model, clips: clips(self.cli, self.pak, &self.dir.join(format!("{name}-clips")), folder)? }));
-            match made {
+        let pending_items: Vec<(usize, &str, &str, &str)> = self.wanted.iter().enumerate().filter(|(k, _)| self.items[*k].is_none()).map(|(k, &(n, m, f))| (k, n, m, f)).collect();
+        let item_results: Vec<(usize, &str, Result<Item>)> = pending_items
+            .into_par_iter()
+            .map(|(k, name, model, folder)| {
+                let made = export(cli, pak, &dir.join(name), &format!("weapons/models/{model}.vmdl_c"))
+                    .and_then(|model| Ok(Item { name: name.into(), model, clips: clips(cli, pak, &dir.join(format!("{name}-clips")), folder)? }));
+                (k, name, made)
+            })
+            .collect();
+        for (k, name, res) in item_results {
+            match res {
                 Ok(item) => self.items[k] = Some(item),
-                Err(e) => note(name, e),
+                Err(e) => failed.push((name.to_string(), format!("{e:#}"))),
             }
         }
         failed
@@ -416,38 +430,50 @@ pub fn clip(name: &str, elements: &[dmx::Element]) -> Result<Clip> {
     let fps = animation.float("frameRate").filter(|f| *f > 1.0).unwrap_or(30.0);
     let duration = animation.element("timeFrame").and_then(|t| elements[t].float("duration")).unwrap_or(0.0);
     let frames = (duration * fps).round() as usize + 1;
-    // each joint's transform element, and the channels that write its position and orientation
+    // each joint's transform element, rest pose, and pre-converted position/orientation logs (hoisted out of the
+    // per-frame loop to avoid allocating ~10,000+ temporary Vecs per clip)
     let transforms: Vec<Option<usize>> = list.iter().map(|&j| elements[j].element("transform")).collect();
-    // by the transform written and whether its orientation: a log's key times and values
-    type Log<'a> = (Vec<f32>, &'a [dmx::Value]);
-    let mut logs: HashMap<(usize, bool), Log> = HashMap::new();
+    let mut pos_logs: HashMap<usize, (Vec<f32>, Vec<[f32; 3]>)> = HashMap::new();
+    let mut rot_logs: HashMap<usize, (Vec<f32>, Vec<[f32; 4]>)> = HashMap::new();
     for channel in animation.elements("channels") {
         let c = &elements[channel];
         let (Some(to), Some(log)) = (c.element("toElement"), c.element("log")) else { continue };
         let Some(&layer) = elements[log].elements("layers").first() else { continue };
-        let times = elements[layer].array("times").iter().filter_map(|v| if let dmx::Value::Time(t) = v { Some(*t) } else { None }).collect();
-        logs.insert((to, c.text("toAttribute") == Some("orientation")), (times, elements[layer].array("values")));
+        let times: Vec<f32> = elements[layer].array("times").iter().filter_map(|v| if let dmx::Value::Time(t) = v { Some(*t) } else { None }).collect();
+        let raw_values = elements[layer].array("values");
+        if c.text("toAttribute") == Some("orientation") {
+            let values: Vec<[f32; 4]> = raw_values.iter().filter_map(|v| if let dmx::Value::Quaternion(q) = v { Some(*q) } else { None }).collect();
+            rot_logs.insert(to, (times, values));
+        } else {
+            let values: Vec<[f32; 3]> = raw_values.iter().filter_map(|v| if let dmx::Value::Vector3(p) = v { Some(*p) } else { None }).collect();
+            pos_logs.insert(to, (times, values));
+        }
     }
-    let mut locals = Vec::with_capacity(frames * list.len());
-    for frame in 0..frames {
-        let t = frame as f32 / fps;
-        for transform in &transforms {
+    let rest_poses: Vec<([f32; 3], [f32; 4])> = transforms
+        .iter()
+        .map(|transform| {
             let rest = transform.map(|t| &elements[t]);
-            let mut position = match rest.and_then(|r| r.attributes.get("position")) {
+            let position = match rest.and_then(|r| r.attributes.get("position")) {
                 Some(dmx::Value::Vector3(p)) => *p,
                 _ => [0.0; 3],
             };
-            let mut rotation = match rest.and_then(|r| r.attributes.get("orientation")) {
+            let rotation = match rest.and_then(|r| r.attributes.get("orientation")) {
                 Some(dmx::Value::Quaternion(q)) => *q,
                 _ => [0.0, 0.0, 0.0, 1.0],
             };
-            if let Some((times, values)) = transform.and_then(|t| logs.get(&(t, false))) {
-                let values: Vec<[f32; 3]> = values.iter().filter_map(|v| if let dmx::Value::Vector3(p) = v { Some(*p) } else { None }).collect();
-                position = sample(times, &values, t).unwrap_or(position);
+            (position, rotation)
+        })
+        .collect();
+    let mut locals = Vec::with_capacity(frames * list.len());
+    for frame in 0..frames {
+        let t = frame as f32 / fps;
+        for (idx, transform) in transforms.iter().enumerate() {
+            let (mut position, mut rotation) = rest_poses[idx];
+            if let Some((times, values)) = transform.and_then(|id| pos_logs.get(&id)) {
+                position = sample(times, values, t).unwrap_or(position);
             }
-            if let Some((times, values)) = transform.and_then(|t| logs.get(&(t, true))) {
-                let values: Vec<[f32; 4]> = values.iter().filter_map(|v| if let dmx::Value::Quaternion(q) = v { Some(*q) } else { None }).collect();
-                rotation = sample(times, &values, t).unwrap_or(rotation);
+            if let Some((times, values)) = transform.and_then(|id| rot_logs.get(&id)) {
+                rotation = sample(times, values, t).unwrap_or(rotation);
             }
             locals.push([position[0], position[1], position[2], rotation[0], rotation[1], rotation[2], rotation[3]]);
         }

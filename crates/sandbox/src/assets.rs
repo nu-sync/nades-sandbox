@@ -274,17 +274,23 @@ pub(crate) fn drawn_triangles(scene: &nades_pack::scene::Scene, geometry: &[u8])
                 IndexFormat::U16 => bytes.chunks_exact(2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]]))).collect(),
                 IndexFormat::U32 => bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).collect(),
             };
-            d.world_transforms(geometry)
-                .into_iter()
-                .flat_map(move |m| {
-                    let m = glam::Mat4::from_cols_array(&m);
-                    let world: Vec<[f32; 3]> = positions.iter().map(|p| {
-                        let g = m.transform_point3(*p);
-                        [g.z * inch, g.x * inch, g.y * inch]
-                    }).collect();
-                    indices.chunks_exact(3).filter_map(|t| Some([*world.get(t[0])?, *world.get(t[1])?, *world.get(t[2])?])).collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
+            let transforms = d.world_transforms(geometry);
+            let mut world = Vec::with_capacity(positions.len());
+            let mut out = Vec::with_capacity(transforms.len() * (indices.len() / 3));
+            for m in transforms {
+                let m = glam::Mat4::from_cols_array(&m);
+                world.clear();
+                world.extend(positions.iter().map(|p| {
+                    let g = m.transform_point3(*p);
+                    [g.z * inch, g.x * inch, g.y * inch]
+                }));
+                for t in indices.chunks_exact(3) {
+                    if let (Some(&a), Some(&b), Some(&c)) = (world.get(t[0]), world.get(t[1]), world.get(t[2])) {
+                        out.push([a, b, c]);
+                    }
+                }
+            }
+            out
         })
         .collect()
 }

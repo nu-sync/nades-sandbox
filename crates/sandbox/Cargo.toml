@@ -22,7 +22,7 @@ anyhow.workspace = true
 glam.workspace = true
 serde_json.workspace = true
 png.workspace = true
-nades-control = { path = "../control" }
+nades-control.workspace = true
 nades-config.workspace = true
 nades-scene.workspace = true
 nades-physics.workspace = true
@@ -32,5 +32,5 @@ rayon.workspace = true
 base64 = "0.23"
 memmap2.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -69,15 +69,16 @@ const BINS: usize = 12;
 /// triangles, [`Collider::from_awmh`] reads other triangles from the same mesh, or the file's layout changes, so a tree
 /// kept on disk is built again, never misread. The guard test (`the_builder_still_makes_the_same_tree`) says when the
 /// builder has.
-pub const TREE_VERSION: u32 = 1;
+pub const TREE_VERSION: u32 = 2;
 
 /// What a tree was built from, in the caller's own eight words: a tree file written under another key is refused.
 pub type Key = [u64; 8];
 
 /// A tree file: this header, the nodes as they are in memory, then the items (the triangles in leaf order).
 const MAGIC: [u8; 8] = *b"NADESBVH";
-/// The magic, the version, the byte order, the node and item counts, an item's bytes, the key.
-const HEADER: usize = 8 + 4 + 4 + 4 + 4 + 4 + 8 * 8;
+/// The magic, the version, the byte order, the node and item counts, an item's bytes, the key, padded to 128 bytes
+/// so every sibling node pair `(2k, 2k + 1)` aligns cleanly to a single 64-byte CPU cache line.
+const HEADER: usize = 128;
 /// Written in the writer's byte order, as the nodes and triangles are: a file from a machine of the other is refused.
 const BYTE_ORDER: u32 = 0x0102_0304;
 /// An item that is a triangle: its nine floats.
@@ -111,17 +112,15 @@ impl Collider {
 
     /// The tree over `triangles` (Hammer units).
     pub fn new(mut triangles: Vec<[[f32; 3]; 3]>) -> Self {
-        let mut nodes = vec![Node { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 }];
         if triangles.is_empty() {
-            return Self::owned(triangles, nodes);
+            return Self::owned(triangles, vec![Node { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 }]);
         }
         let centroids: Vec<[f32; 3]> = triangles.iter().map(|t| std::array::from_fn(|a| (t[0][a] + t[1][a] + t[2][a]) / 3.0)).collect();
         // each triangle's own box: a node's bounds and its bins' are unions of these, read once a node in place of the
         // corners three times over (S56)
         let boxes: Vec<Box3> = triangles.iter().map(|t| (std::array::from_fn(|a| t[0][a].min(t[1][a]).min(t[2][a])), std::array::from_fn(|a| t[0][a].max(t[1][a]).max(t[2][a])))).collect();
         let mut order: Vec<u32> = (0..triangles.len() as u32).collect();
-        let tree = build(&boxes, &centroids, &mut order);
-        flatten(&tree, &mut nodes, 0);
+        let nodes = build_subtree(&boxes, &centroids, &mut order, 0);
         // the triangles in the leaves' order, so a leaf reads one run of them
         triangles = order.iter().map(|&k| triangles[k as usize]).collect();
         Self::owned(triangles, nodes)
@@ -188,10 +187,16 @@ impl Collider {
         let tree = bytemuck::try_cast_slice::<u8, Node>(&all[nodes.clone()]).ok()?;
         let items = bytemuck::try_cast_slice::<u8, Triangle>(&all[triangles.clone()]).ok()?.len();
         // every child after its parent and inside the tree, every leaf's run inside the triangles: a file changed since
-        // it was written is refused (and rebuilt) rather than making a query panic or loop
-        let whole = tree.iter().enumerate().all(|(i, n)| match n.count {
-            0 => (n.first as usize) > i && (n.first as usize) + 1 < tree.len(),
-            count => (n.first as usize).checked_add(count as usize).is_some_and(|end| end <= items),
+        // it was written is refused (and rebuilt) rather than making a query panic or loop. Slot 1 is the unused
+        // 64-byte alignment pad when the tree has interior nodes.
+        let whole = tree.iter().enumerate().all(|(i, n)| {
+            if i == 1 && tree.len() > 2 && n.count == 0 && n.first == 0 {
+                return true;
+            }
+            match n.count {
+                0 => (n.first as usize) > i && (n.first as usize) + 1 < tree.len(),
+                count => (n.first as usize).checked_add(count as usize).is_some_and(|end| end <= items),
+            }
         });
         // an empty tree's one node is never read (the queries look at the triangles first)
         if !whole && items > 0 {
@@ -207,48 +212,139 @@ impl Collider {
         words.fold(0xcbf2_9ce4_8422_2325, |h, &w| (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01b3))
     }
 
-    /// The nearest hit along a ray within `far` (`dir` a unit vector): its distance, and the triangle's corners.
+    /// The nearest hit along a ray within `far` (`dir` a unit vector): its distance, and the triangle's index.
     fn first_hit(&self, origin: DVec3, dir: DVec3, far: f64) -> Option<(f64, usize)> {
         let (nodes, triangles) = (&*self.nodes, &*self.triangles);
         if triangles.is_empty() {
             return None;
         }
-        let inverse = DVec3::ONE / dir;
+        let ray = PreparedRay::new(origin, dir);
+        if !ray.valid {
+            return None;
+        }
+        let root_near = slab_near(&nodes[0], origin, ray.inverse, far)?;
         let mut best: Option<(f64, usize)> = None;
-        let mut stack = [0u32; 64];
-        let mut depth = 1;
-        while depth > 0 {
-            depth -= 1;
-            let node = nodes[stack[depth] as usize];
+        let mut stack = [(0u32, 0.0f64); 96];
+        let mut overflow: Vec<(u32, f64)> = Vec::new();
+        stack[0] = (0, root_near);
+        let mut depth = 1usize;
+        while depth > 0 || !overflow.is_empty() {
+            let (idx, entry) = if let Some(top) = overflow.pop() {
+                top
+            } else {
+                depth -= 1;
+                stack[depth]
+            };
             let limit = best.map_or(far, |(d, _)| d.min(far));
-            if !slab(&node, origin, inverse, limit) {
+            if entry > limit + SLACK {
                 continue;
             }
+            let node = nodes[idx as usize];
             if node.count > 0 {
                 let first = node.first as usize;
+                let mut cur_limit = limit;
                 for (k, triangle) in (first..).zip(&triangles[first..first + node.count as usize]) {
-                    if let Some(d) = intersect(origin, dir, triangle)
+                    if let Some(d) = ray.intersect_within(triangle, cur_limit)
                         && d <= far
                         && best.is_none_or(|(b, _)| d < b)
                     {
                         best = Some((d, k));
+                        cur_limit = d.min(far);
                     }
                 }
             } else {
-                // the nearer child last, so it is visited first
                 let (a, b) = (node.first, node.first + 1);
-                let axis_near = |n: u32| {
-                    let n = &nodes[n as usize];
-                    let centre = DVec3::new(f64::from(n.min[0] + n.max[0]), f64::from(n.min[1] + n.max[1]), f64::from(n.min[2] + n.max[2])) * 0.5;
-                    (centre - origin).dot(dir)
+                let ha = slab_near(&nodes[a as usize], origin, ray.inverse, limit);
+                let hb = slab_near(&nodes[b as usize], origin, ray.inverse, limit);
+                let mut push = |item: (u32, f64)| {
+                    if depth < stack.len() {
+                        stack[depth] = item;
+                        depth += 1;
+                    } else {
+                        overflow.push(item);
+                    }
                 };
-                let (near, farther) = if axis_near(a) <= axis_near(b) { (a, b) } else { (b, a) };
-                stack[depth] = farther;
-                stack[depth + 1] = near;
-                depth += 2;
+                match (ha, hb) {
+                    (Some(ta), Some(tb)) => {
+                        // nearer child last, so it is popped first
+                        if ta <= tb {
+                            push((b, tb));
+                            push((a, ta));
+                        } else {
+                            push((a, ta));
+                            push((b, tb));
+                        }
+                    }
+                    (Some(ta), None) => push((a, ta)),
+                    (None, Some(tb)) => push((b, tb)),
+                    (None, None) => {}
+                }
             }
         }
         best
+    }
+
+    /// Whether any triangle lies along the ray within `far` (`strict`: strictly `< far`; else `<= far`), returning
+    /// immediately on the first hit found instead of scanning for the closest hit.
+    fn any_hit(&self, origin: DVec3, dir: DVec3, far: f64, strict: bool) -> bool {
+        let (nodes, triangles) = (&*self.nodes, &*self.triangles);
+        if triangles.is_empty() || far < 0.0 || (strict && far == 0.0) {
+            return false;
+        }
+        let ray = PreparedRay::new(origin, dir);
+        if !ray.valid || slab_near(&nodes[0], origin, ray.inverse, far).is_none() {
+            return false;
+        }
+        let mut stack = [0u32; 96];
+        let mut overflow: Vec<u32> = Vec::new();
+        stack[0] = 0;
+        let mut depth = 1usize;
+        while depth > 0 || !overflow.is_empty() {
+            let idx = if let Some(top) = overflow.pop() {
+                top
+            } else {
+                depth -= 1;
+                stack[depth]
+            };
+            let node = nodes[idx as usize];
+            if node.count > 0 {
+                let first = node.first as usize;
+                for triangle in &triangles[first..first + node.count as usize] {
+                    if let Some(d) = ray.intersect_within(triangle, far)
+                        && if strict { d < far } else { d <= far }
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                let (a, b) = (node.first, node.first + 1);
+                let ha = slab_near(&nodes[a as usize], origin, ray.inverse, far);
+                let hb = slab_near(&nodes[b as usize], origin, ray.inverse, far);
+                let mut push = |item: u32| {
+                    if depth < stack.len() {
+                        stack[depth] = item;
+                        depth += 1;
+                    } else {
+                        overflow.push(item);
+                    }
+                };
+                match (ha, hb) {
+                    (Some(ta), Some(tb)) => {
+                        if ta <= tb {
+                            push(b);
+                            push(a);
+                        } else {
+                            push(a);
+                            push(b);
+                        }
+                    }
+                    (Some(_), None) => push(a),
+                    (None, Some(_)) => push(b),
+                    (None, None) => {}
+                }
+            }
+        }
+        false
     }
 
     /// How far a ray (`dir` a unit vector) runs before it meets the map, when it does within `far`.
@@ -258,7 +354,7 @@ impl Collider {
 
     /// Whether the map blocks a ray within `far` units (`mapModel.ts` `blocked`: a hit nearer than `far`).
     pub fn blocked(&self, origin: DVec3, dir: DVec3, far: f64) -> bool {
-        self.first_hit(origin, dir, far).is_some_and(|(d, _)| d < far)
+        self.any_hit(origin, dir, far, true)
     }
 
     /// Whether nothing in the map lies between two points, the last 24 units ignored so a target on a surface counts
@@ -271,8 +367,8 @@ impl Collider {
             return true;
         }
         let dir = DVec3::new(dir.x / dist, dir.y / dist, dir.z / dist);
-        // blocked by the nearest hit at or before dist − 24; anything further is the target's own surface
-        self.first_hit(from, dir, dist - 24.0).is_none()
+        // blocked by any hit at or before dist − 24; anything further is the target's own surface
+        !self.any_hit(from, dir, dist - 24.0, false)
     }
 
     /// The height of the floor under a point, searching down `depth` units (`mapModel.ts` `floorBelow`).
@@ -292,20 +388,31 @@ impl Collider {
         let grow = DVec3::splat(SLACK + PAD + 0.01);
         let (min, max) = (min - grow, max + grow);
         let meets = |n: &Node| (0..3).all(|a| f64::from(n.min[a]) <= max[a] && f64::from(n.max[a]) >= min[a]);
-        let mut stack = [0u32; 64];
+        let mut stack = [0u32; 96];
+        let mut overflow: Vec<u32> = Vec::new();
         let mut depth = 1;
-        while depth > 0 {
-            depth -= 1;
-            let node = &self.nodes[stack[depth] as usize];
+        while depth > 0 || !overflow.is_empty() {
+            let idx = if let Some(top) = overflow.pop() {
+                top
+            } else {
+                depth -= 1;
+                stack[depth]
+            };
+            let node = &self.nodes[idx as usize];
             if !meets(node) {
                 continue;
             }
             if node.count > 0 {
                 return true;
             }
-            stack[depth] = node.first;
-            stack[depth + 1] = node.first + 1;
-            depth += 2;
+            if depth + 2 <= stack.len() {
+                stack[depth] = node.first;
+                stack[depth + 1] = node.first + 1;
+                depth += 2;
+            } else {
+                overflow.push(node.first);
+                overflow.push(node.first + 1);
+            }
         }
         false
     }
@@ -316,8 +423,10 @@ const PAD: f64 = 1e-3;
 /// How far past a query's `far` `slab` still lets a ray enter a box.
 const SLACK: f64 = 1.0;
 
-/// Whether a ray (origin, 1/direction) meets a node's box before `far` (and `SLACK` past it). The box is padded by `PAD`.
-fn slab(node: &Node, origin: DVec3, inverse: DVec3, far: f64) -> bool {
+/// Whether a ray (origin, 1/direction) meets a node's box before `far` (and `SLACK` past it), returning the clamped
+/// entry distance when it does. The box is padded by `PAD`.
+#[inline(always)]
+fn slab_near(node: &Node, origin: DVec3, inverse: DVec3, far: f64) -> Option<f64> {
     let lo = DVec3::new(f64::from(node.min[0]) - PAD, f64::from(node.min[1]) - PAD, f64::from(node.min[2]) - PAD);
     let hi = DVec3::new(f64::from(node.max[0]) + PAD, f64::from(node.max[1]) + PAD, f64::from(node.max[2]) + PAD);
     let a = (lo - origin) * inverse;
@@ -325,7 +434,89 @@ fn slab(node: &Node, origin: DVec3, inverse: DVec3, far: f64) -> bool {
     // NaN (a zero direction exactly on a face) counts as inside
     let near = a.x.min(b.x).max(a.y.min(b.y)).max(a.z.min(b.z));
     let farthest = a.x.max(b.x).min(a.y.max(b.y)).min(a.z.max(b.z));
-    !(farthest < near.max(0.0) || near > far + SLACK)
+    if farthest < near.max(0.0) || near > far + SLACK {
+        None
+    } else {
+        Some(if near > 0.0 { near } else { 0.0 })
+    }
+}
+
+/// Precomputed Woop-Benthin-Wald ray shear and axis permutation, computed once per ray instead of per triangle.
+#[derive(Clone, Copy)]
+struct PreparedRay {
+    origin: DVec3,
+    dir: DVec3,
+    inverse: DVec3,
+    kx: usize,
+    ky: usize,
+    kz: usize,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    valid: bool,
+}
+
+impl PreparedRay {
+    #[inline]
+    fn new(origin: DVec3, dir: DVec3) -> Self {
+        let (dx, dy, dz) = (dir.x, dir.y, dir.z);
+        let (adx, ady, adz) = (dx.abs(), dy.abs(), dz.abs());
+        let (kx, ky, kz, dkx, dky, dkz) = if adx >= ady && adx >= adz {
+            if dx >= 0.0 { (1, 2, 0, dy, dz, dx) } else { (2, 1, 0, dz, dy, dx) }
+        } else if ady >= adz {
+            if dy >= 0.0 { (2, 0, 1, dz, dx, dy) } else { (0, 2, 1, dx, dz, dy) }
+        } else if dz >= 0.0 {
+            (0, 1, 2, dx, dy, dz)
+        } else {
+            (1, 0, 2, dy, dx, dz)
+        };
+        let valid = dkz != 0.0;
+        let (sx, sy, sz) = if valid { (dkx / dkz, dky / dkz, 1.0 / dkz) } else { (0.0, 0.0, 0.0) };
+        Self { origin, dir, inverse: DVec3::ONE / dir, kx, ky, kz, sx, sy, sz, valid }
+    }
+
+    /// Exact watertight triangle intersection (bit-identical to [`intersect`]), deferring `sqrt` until the squared
+    /// distance is within `limit`.
+    #[inline(always)]
+    fn intersect_within(&self, t: &Triangle, limit: f64) -> Option<f64> {
+        let ox = self.origin[self.kx];
+        let oy = self.origin[self.ky];
+        let oz = self.origin[self.kz];
+        let az = f64::from(t[0][self.kz]) - oz;
+        let bz = f64::from(t[1][self.kz]) - oz;
+        let cz = f64::from(t[2][self.kz]) - oz;
+        let ax = (f64::from(t[0][self.kx]) - ox) - self.sx * az;
+        let ay = (f64::from(t[0][self.ky]) - oy) - self.sy * az;
+        let bx = (f64::from(t[1][self.kx]) - ox) - self.sx * bz;
+        let by = (f64::from(t[1][self.ky]) - oy) - self.sy * bz;
+        let cx = (f64::from(t[2][self.kx]) - ox) - self.sx * cz;
+        let cy = (f64::from(t[2][self.ky]) - oy) - self.sy * cz;
+        let u = cx * by - cy * bx;
+        let v = ax * cy - ay * cx;
+        let w = bx * ay - by * ax;
+        if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
+            return None;
+        }
+        let det = u + v + w;
+        if det == 0.0 {
+            return None;
+        }
+        let scaled = self.sz * (u * az + v * bz + w * cz);
+        if if det > 0.0 { scaled < 0.0 } else { scaled > 0.0 } {
+            return None;
+        }
+        let t_param = scaled / det;
+        let p = DVec3::new(self.dir.x * t_param + self.origin.x, self.dir.y * t_param + self.origin.y, self.dir.z * t_param + self.origin.z);
+        let (ex, ey, ez) = (self.origin.x - p.x, self.origin.y - p.y, self.origin.z - p.z);
+        let d2 = ex * ex + ey * ey + ez * ez;
+        if limit.is_finite() {
+            let bound = limit + 1e-9;
+            if d2 > bound * bound {
+                return None;
+            }
+        }
+        Some(d2.sqrt())
+    }
 }
 
 /// three.js's `Ray.intersectTriangle(a, b, c, false)`: Woop, Benthin and Wald's watertight test, then the distance
@@ -392,7 +583,7 @@ fn edges(origin: DVec3, dir: DVec3, t: &[[f32; 3]; 3]) -> Option<([f64; 3], f64,
     Some(([u, v, w], det, [ak.2, bk.2, ck.2], sz))
 }
 
-/// A tree file's header: `nodes` nodes, then `items` items of `item` bytes each.
+/// A tree file's header: `nodes` nodes, then `items` items of `item` bytes each, zero-padded to [`HEADER`] bytes.
 fn header(nodes: usize, items: usize, item: u32, key: &Key) -> Vec<u8> {
     let count = |n: usize| u32::try_from(n).expect("a tree's indices are u32s");
     let mut bytes = Vec::with_capacity(HEADER);
@@ -403,6 +594,7 @@ fn header(nodes: usize, items: usize, item: u32, key: &Key) -> Vec<u8> {
     for word in key {
         bytes.extend(word.to_ne_bytes());
     }
+    bytes.resize(HEADER, 0);
     bytes
 }
 
@@ -420,16 +612,12 @@ fn read_header(bytes: &[u8], item: u32, key: &Key) -> Option<(usize, usize)> {
     (nodes > 0 && bytes.len() == len).then_some((nodes, items))
 }
 
-enum Tree {
-    Leaf { start: usize, count: usize, min: [f32; 3], max: [f32; 3] },
-    Split { children: Box<(Tree, Tree)>, min: [f32; 3], max: [f32; 3] },
-}
-
 /// A box's least and greatest corners.
 type Box3 = ([f32; 3], [f32; 3]);
 
 const EMPTY: Box3 = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
 
+#[inline(always)]
 fn grow(acc: &mut Box3, b: &Box3) {
     for a in 0..3 {
         acc.0[a] = acc.0[a].min(b.0[a]);
@@ -437,41 +625,83 @@ fn grow(acc: &mut Box3, b: &Box3) {
     }
 }
 
+#[inline(always)]
 fn area(min: [f32; 3], max: [f32; 3]) -> f32 {
     let d = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-    if d.iter().any(|x| *x < 0.0) { 0.0 } else { d[0] * d[1] + d[1] * d[2] + d[2] * d[0] }
+    if d[0] < 0.0 || d[1] < 0.0 || d[2] < 0.0 { 0.0 } else { d[0] * d[1] + d[1] * d[2] + d[2] * d[0] }
 }
 
-/// A binned surface-area split of `order` (a slice of triangle indices, reordered in place); big halves in parallel.
-fn build(boxes: &[Box3], centroids: &[[f32; 3]], order: &mut [u32]) -> Tree {
-    build_at(boxes, centroids, order, 0)
+/// Builds a flat, cache-line-aligned BVH subtree directly into a `Vec<Node>` (zero per-node heap allocations).
+/// Slot 0 is the root; when split, slot 1 is a 32-byte pad so every sibling pair `(2k, 2k + 1)` shares a 64-byte cache line.
+fn build_subtree(boxes: &[Box3], centroids: &[[f32; 3]], order: &mut [u32], start: usize) -> Vec<Node> {
+    if order.len() <= LEAF {
+        let mut bounds = EMPTY;
+        for &k in order.iter() {
+            grow(&mut bounds, &boxes[k as usize]);
+        }
+        return vec![Node { min: bounds.0, max: bounds.1, first: start as u32, count: order.len() as u32 }];
+    }
+    let zero = Node { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 };
+    let cap = ((order.len() / LEAF) * 2).next_power_of_two().max(4);
+    let mut nodes = Vec::with_capacity(cap);
+    nodes.push(zero);
+    nodes.push(zero);
+    build_flat(boxes, centroids, order, start, &mut nodes, 0);
+    nodes
 }
 
-fn build_at(boxes: &[Box3], centroids: &[[f32; 3]], order: &mut [u32], start: usize) -> Tree {
+fn splice_subtree(nodes: &mut Vec<Node>, slot: usize, sub: Vec<Node>) {
+    if sub.len() == 1 {
+        nodes[slot] = sub[0];
+        return;
+    }
+    debug_assert!(nodes.len().is_multiple_of(2));
+    let shift = (nodes.len() - 2) as u32;
+    let root = sub[0];
+    nodes[slot] = Node { first: root.first + shift, ..root };
+    nodes.reserve(sub.len() - 2);
+    for mut n in sub.into_iter().skip(2) {
+        if n.count == 0 {
+            n.first += shift;
+        }
+        nodes.push(n);
+    }
+}
+
+/// A binned surface-area split of `order` directly into `nodes[slot]`; big halves in parallel.
+fn build_flat(boxes: &[Box3], centroids: &[[f32; 3]], order: &mut [u32], start: usize, nodes: &mut Vec<Node>, slot: usize) {
     // one pass for the node's bounds and its centroids', one for every axis's bins
     let mut bounds = EMPTY;
     let mut cmin = [f32::INFINITY; 3];
     let mut cmax = [f32::NEG_INFINITY; 3];
     for &k in order.iter() {
-        grow(&mut bounds, &boxes[k as usize]);
+        let idx = k as usize;
+        grow(&mut bounds, &boxes[idx]);
+        let c = centroids[idx];
         for a in 0..3 {
-            cmin[a] = cmin[a].min(centroids[k as usize][a]);
-            cmax[a] = cmax[a].max(centroids[k as usize][a]);
+            cmin[a] = cmin[a].min(c[a]);
+            cmax[a] = cmax[a].max(c[a]);
         }
     }
     let (min, max) = bounds;
     if order.len() <= LEAF {
-        return Tree::Leaf { start, count: order.len(), min, max };
+        nodes[slot] = Node { min, max, first: start as u32, count: order.len() as u32 };
+        return;
     }
     let extent: [f32; 3] = std::array::from_fn(|a| cmax[a] - cmin[a]);
+    let inv_extent: [f32; 3] = std::array::from_fn(|a| if extent[a] > 0.0 { BINS as f32 / extent[a] } else { 0.0 });
     let mut counts = [[0usize; BINS]; 3];
     let mut bins = [[EMPTY; BINS]; 3];
     for &k in order.iter() {
+        let idx = k as usize;
+        let c = centroids[idx];
+        let bx = &boxes[idx];
         for axis in 0..3 {
-            if extent[axis] > 0.0 {
-                let b = (((centroids[k as usize][axis] - cmin[axis]) / extent[axis] * BINS as f32) as usize).min(BINS - 1);
+            let inv = inv_extent[axis];
+            if inv > 0.0 {
+                let b = (((c[axis] - cmin[axis]) * inv) as usize).min(BINS - 1);
                 counts[axis][b] += 1;
-                grow(&mut bins[axis][b], &boxes[k as usize]);
+                grow(&mut bins[axis][b], bx);
             }
         }
     }
@@ -509,39 +739,36 @@ fn build_at(boxes: &[Box3], centroids: &[[f32; 3]], order: &mut [u32], start: us
     };
     let mid = if mid == 0 || mid == order.len() { order.len() / 2 } else { mid };
     let (left, right) = order.split_at_mut(mid);
-    let children = if left.len() + right.len() > 4096 {
-        rayon::join(|| build_at(boxes, centroids, left, start), || build_at(boxes, centroids, right, start + mid))
+    debug_assert!(nodes.len().is_multiple_of(2));
+    let first = nodes.len();
+    let zero = Node { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 };
+    nodes.push(zero);
+    nodes.push(zero);
+    nodes[slot] = Node { min, max, first: first as u32, count: 0 };
+    if left.len() + right.len() > 4096 {
+        let (l_nodes, r_nodes) = rayon::join(|| build_subtree(boxes, centroids, left, start), || build_subtree(boxes, centroids, right, start + mid));
+        splice_subtree(nodes, first, l_nodes);
+        splice_subtree(nodes, first + 1, r_nodes);
     } else {
-        (build_at(boxes, centroids, left, start), build_at(boxes, centroids, right, start + mid))
-    };
-    Tree::Split { children: Box::new(children), min, max }
+        build_flat(boxes, centroids, left, start, nodes, first);
+        build_flat(boxes, centroids, right, start + mid, nodes, first + 1);
+    }
 }
 
-/// Moves the indices `keep` accepts to the front; returns how many.
+/// Moves the indices `keep` accepts to the front in place; returns how many.
+#[inline]
 fn partition(order: &mut [u32], keep: impl Fn(u32) -> bool) -> usize {
-    let mut at = 0;
-    for i in 0..order.len() {
-        if keep(order[i]) {
-            order.swap(i, at);
-            at += 1;
+    let mut left = 0;
+    let mut right = order.len();
+    while left < right {
+        if keep(order[left]) {
+            left += 1;
+        } else {
+            right -= 1;
+            order.swap(left, right);
         }
     }
-    at
-}
-
-/// Writes `tree` into `nodes[slot]`, its children into a pair of slots after it.
-fn flatten(tree: &Tree, nodes: &mut Vec<Node>, slot: usize) {
-    match tree {
-        Tree::Leaf { start, count, min, max } => nodes[slot] = Node { min: *min, max: *max, first: *start as u32, count: *count as u32 },
-        Tree::Split { children, min, max } => {
-            let first = nodes.len();
-            nodes.push(Node { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 });
-            nodes.push(Node { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 });
-            nodes[slot] = Node { min: *min, max: *max, first: first as u32, count: 0 };
-            flatten(&children.0, nodes, first);
-            flatten(&children.1, nodes, first + 1);
-        }
-    }
+    left
 }
 
 /// Runs `f` over `items` on every core, keeping their order.
@@ -738,9 +965,10 @@ mod tests {
     #[test]
     fn the_builder_still_makes_the_same_tree() {
         let c = Collider::new(scattered());
-        assert_eq!((c.nodes.len(), c.triangles()), (19_883, 30_000));
-        assert_eq!(c.digest(), 0xe539_b2a0_181f_5d3e, "the builder makes another tree: bump TREE_VERSION (kept trees would be read as the old one), then update this digest");
-        assert_eq!(room().digest(), 0xa113_d565_e6f0_0797, "the builder makes another tree: bump TREE_VERSION, then update this digest");
+        assert_eq!((c.nodes.len(), c.triangles()), (19_884, 30_000));
+        assert!(c.nodes.iter().all(|n| n.count != 0 || n.first % 2 == 0), "every sibling pair must be 64-byte cache-line aligned");
+        assert_eq!(c.digest(), 0x04fb_64b2_79f1_0891, "the builder makes another tree: bump TREE_VERSION (kept trees would be read as the old one), then update this digest");
+        assert_eq!(room().digest(), 0x7578_a698_828e_c247, "the builder makes another tree: bump TREE_VERSION, then update this digest");
     }
 
     #[test]

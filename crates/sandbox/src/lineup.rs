@@ -157,51 +157,58 @@ impl Sequence {
         let fall = if b.throw.crouch { nades_physics::CROUCH_JUMPTHROW_VZ } else { nades_physics::JUMPTHROW_VZ };
         let takeoff = fall + nades_physics::PLAYER_GRAVITY * b.path.release.t;
 
-        // the chase, sampled from release to detonation and smoothed
+        // the chase, sampled from release to detonation and smoothed (in parallel over samples)
+        use rayon::prelude::*;
         let points = &b.path.points;
         let track = Track::new(points);
         let n = ((air * RATE).ceil() as usize + 1).max(2);
-        let (mut eyes, mut looks) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        for i in 0..n {
-            let t = b.path.release.t + i as f64 / (n - 1) as f64 * air;
-            let to_go = b.path.detonation.t - t;
-            let lag = lerp(LAG, SETTLED_LAG, smoothstep((SETTLE - to_go) / SETTLE));
-            let grenade = track.at(t);
-            let eye_at = |lag: f64| {
-                let behind = track.point_at((track.arc_at(t) - lag).max(0.0));
-                let up = collider.and_then(|c| c.hit_distance(behind, DVec3::Z, LIFT + CLEARANCE));
-                let lift = up.map_or(LIFT, |u| (u - CLEARANCE).clamp(0.0, LIFT));
-                behind + DVec3::Z * lift
-            };
-            // round a corner the eye closes in on the grenade until it sees it again
-            let eye = CLOSER.iter().map(|k| eye_at(lag * k)).find(|e| collider.is_none_or(|c| chase_fits(c, *e, grenade))).unwrap_or_else(|| collider.map_or(eye_at(lag), |c| nudge(c, eye_at(lag))));
-            eyes.push(eye);
-            looks.push(grenade);
-        }
+        let (eyes, looks): (Vec<DVec3>, Vec<DVec3>) = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let t = b.path.release.t + i as f64 / (n - 1) as f64 * air;
+                let to_go = b.path.detonation.t - t;
+                let lag = lerp(LAG, SETTLED_LAG, smoothstep((SETTLE - to_go) / SETTLE));
+                let grenade = track.at(t);
+                let eye_at = |lag: f64| {
+                    let behind = track.point_at((track.arc_at(t) - lag).max(0.0));
+                    let up = collider.and_then(|c| c.hit_distance(behind, DVec3::Z, LIFT + CLEARANCE));
+                    let lift = up.map_or(LIFT, |u| (u - CLEARANCE).clamp(0.0, LIFT));
+                    behind + DVec3::Z * lift
+                };
+                // round a corner the eye closes in on the grenade until it sees it again
+                let eye = CLOSER.iter().map(|k| eye_at(lag * k)).find(|e| collider.is_none_or(|c| chase_fits(c, *e, grenade))).unwrap_or_else(|| collider.map_or(eye_at(lag), |c| nudge(c, eye_at(lag))));
+                (eye, grenade)
+            })
+            .unzip();
         let mut chase_eyes = smooth(&eyes, SMOOTH_EYE * RATE);
         // where the smoothing cuts a corner into the map, the eye keeps to the grenade's own path
         if let Some(c) = collider {
-            for i in 0..n {
-                if !chase_fits(c, chase_eyes[i], looks[i]) {
-                    chase_eyes[i] = if chase_fits(c, eyes[i], looks[i]) { eyes[i] } else { nudge(c, chase_eyes[i]) };
-                }
-            }
+            chase_eyes = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    if !chase_fits(c, chase_eyes[i], looks[i]) {
+                        if chase_fits(c, eyes[i], looks[i]) { eyes[i] } else { nudge(c, chase_eyes[i]) }
+                    } else {
+                        chase_eyes[i]
+                    }
+                })
+                .collect();
         }
         let chase_looks = smooth(&looks, SMOOTH_LOOK * RATE);
         let raw_looks = looks;
 
         let focus = b.stage.focus;
         let body: Vec<DVec3> = b.stage.body.clone();
-        let circle = Circle::new(focus, f.radius, collider, &body, f.clear);
+        let marks = effect_marks(focus, &body);
+        let (circle, circle_shows) = Circle::new(focus, f.radius, collider, &marks, &body, f.clear);
         let end_eye = chase_eyes[chase_eyes.len() - 1];
         let away = end_eye - focus;
         let chased = if away.x.hypot(away.y) > 32.0 { away.y.atan2(away.x) } else { (thrower.eye.y - focus.y).atan2(thrower.eye.x - focus.x) };
         let chased = (chased / std::f64::consts::TAU * BEARINGS as f64).rem_euclid(BEARINGS as f64);
         let seen = |k: f64| collider.is_none_or(|c| pull_clear(c, end_eye, circle.at(k)));
         // once round, clockwise, from the bearing nearest the chase's end that it can reach in a straight line
-        // (and where the bloom shows from), so the bloom is watched from where it shows
-        let marks = effect_marks(focus, &body);
-        let shows = |k: f64| collider.is_none_or(|c| eye_fits(c, focus, &marks, &body, f.clear, circle.at(k)));
+        // (and where the bloom shows from), so the bloom is watched from where it shows; reuses Circle's visibility mask.
+        let shows = |k: f64| circle_shows[(k.rem_euclid(BEARINGS as f64).round() as usize) % BEARINGS];
         let near = || (0..=BEARINGS / 2).flat_map(|d| [chased.round() - d as f64, chased.round() + d as f64]);
         let from = near().find(|&k| seen(k) && shows(k)).or_else(|| near().find(|&k| shows(k))).or_else(|| near().find(|&k| seen(k))).unwrap_or(chased.round());
         let sweep = Some(Sweep { from, steps: -(BEARINGS as f64) });
@@ -211,6 +218,7 @@ impl Sequence {
         if let Some(c) = collider {
             let n = ((bloom - release) * RATE).ceil() as usize + 1;
             let shifts: Vec<DVec3> = (0..n)
+                .into_par_iter()
                 .map(|i| {
                     let (view, _) = sequence.pose(release + i as f64 / RATE);
                     clear_of_near(c, &view) - view.eye
@@ -345,21 +353,29 @@ impl Sequence {
     /// where the near plane cuts into a surface, and where a surface stands between the eye and the grenade or the
     /// effect. Before the release the eye is the player's own; the turn may pass through walls (S36).
     pub fn audit(&self, sight: &Collider, fps: f64) -> Audit {
+        use rayon::prelude::*;
         let first = (self.release * fps).ceil() as usize;
         let frames = (self.bloom * fps).ceil() as usize;
+        let checked: Vec<(f64, bool, bool)> = (first..frames)
+            .into_par_iter()
+            .map(|i| {
+                let v = i as f64 / fps;
+                let (view, target) = self.shot(v);
+                let clipped = near_plane_cut(sight, &view);
+                let seen = match target {
+                    Some(at) if at == self.focus => sees_effect(sight, &self.marks, view.eye),
+                    Some(at) => sight.clear_between(view.eye, at),
+                    None => true,
+                };
+                (v, clipped, !seen)
+            })
+            .collect();
         let mut audit = Audit { frames: frames - first.min(frames), ..Audit::default() };
-        for i in first..frames {
-            let v = i as f64 / fps;
-            let (view, target) = self.shot(v);
-            if near_plane_cut(sight, &view) {
+        for (v, clipped, hidden) in checked {
+            if clipped {
                 audit.clipped.push(v);
             }
-            let seen = match target {
-                Some(at) if at == self.focus => sees_effect(sight, &self.marks, view.eye),
-                Some(at) => sight.clear_between(view.eye, at),
-                None => true,
-            };
-            if !seen {
+            if hidden {
                 audit.hidden.push(v);
             }
         }
@@ -466,12 +482,17 @@ const NEAR_ROOM: f64 = 10.0;
 
 /// Whether the chase's eye at `eye` is clear of the map by NEAR_ROOM and sees the grenade at `grenade`.
 fn chase_fits(c: &Collider, eye: DVec3, grenade: DVec3) -> bool {
-    AROUND.iter().all(|d| !c.blocked(eye, DVec3::from_array(*d), NEAR_ROOM)) && c.clear_between(eye, grenade)
+    let clear = !c.may_hit_in(eye - DVec3::splat(NEAR_ROOM), eye + DVec3::splat(NEAR_ROOM))
+        || AROUND.iter().all(|d| !c.blocked(eye, DVec3::from_array(*d), NEAR_ROOM));
+    clear && c.clear_between(eye, grenade)
 }
 
 /// `eye` moved away from the surfaces within NEAR_ROOM of it, where the grenade's path runs that close to a wall.
 fn nudge(c: &Collider, mut eye: DVec3) -> DVec3 {
     for _ in 0..6 {
+        if !c.may_hit_in(eye - DVec3::splat(NEAR_ROOM), eye + DVec3::splat(NEAR_ROOM)) {
+            break;
+        }
         let push: DVec3 = AROUND
             .iter()
             .map(|d| DVec3::from_array(*d))
@@ -489,12 +510,16 @@ fn nudge(c: &Collider, mut eye: DVec3) -> DVec3 {
 /// is that near.
 fn clear_of_near(c: &Collider, view: &CsView) -> DVec3 {
     let mut eye = view.eye;
+    let corners = near_corners(view);
+    let reach = NEAR_ROOM.max(corners.iter().map(|corner| corner.length() * 1.5).fold(0.0, f64::max));
     for _ in 0..8 {
-        let corners = near_corners(&CsView { eye, ..*view });
+        if !c.may_hit_in(eye - DVec3::splat(reach), eye + DVec3::splat(reach)) {
+            break;
+        }
         let push: DVec3 = AROUND
             .iter()
             .map(|d| DVec3::from_array(*d) * NEAR_ROOM)
-            .chain(corners.iter().map(|c| *c * 1.5))
+            .chain(corners.iter().map(|corner| *corner * 1.5))
             .filter_map(|ray| {
                 let len = ray.length();
                 c.hit_distance(eye, ray / len, len).map(|h| -ray / len * (len - h + 0.5))
@@ -601,17 +626,23 @@ struct Circle {
 const HEIGHTS: [f64; 6] = [10.0, 16.0, 22.0, 28.0, 35.0, 42.0];
 
 impl Circle {
-    fn new(focus: DVec3, radius: f64, map: Option<&Collider>, body: &[DVec3], clear: f64) -> Self {
+    fn new(focus: DVec3, radius: f64, map: Option<&Collider>, marks: &[DVec3], body: &[DVec3], clear: f64) -> (Self, [bool; BEARINGS]) {
         use rayon::prelude::*;
         let heights: Vec<f64> = HEIGHTS.iter().map(|e| radius * e.to_radians().tan()).collect();
-        let Some(c) = map else { return Self { focus, radius, height: heights[2] } };
-        let marks = effect_marks(focus, body);
-        let seen = |h: f64| (0..BEARINGS).into_par_iter().filter(|&k| eye_fits(c, focus, &marks, body, clear, Self { focus, radius, height: h }.at(k as f64))).count();
-        let counts: Vec<usize> = heights.iter().map(|&h| seen(h)).collect();
+        let Some(c) = map else { return (Self { focus, radius, height: heights[2] }, [true; BEARINGS]) };
+        let masks: Vec<[bool; BEARINGS]> = heights
+            .iter()
+            .map(|&h| {
+                let circle = Self { focus, radius, height: h };
+                let fit: Vec<bool> = (0..BEARINGS).into_par_iter().map(|k| eye_fits(c, focus, marks, body, clear, circle.at(k as f64))).collect();
+                std::array::from_fn(|k| fit[k])
+            })
+            .collect();
+        let counts: Vec<usize> = masks.iter().map(|m| m.iter().filter(|&&ok| ok).count()).collect();
         let most = counts.iter().copied().max().unwrap_or(0);
         // the lowest within a few bearings of the best
         let pick = counts.iter().position(|&n| n + 4 >= most).unwrap_or(2);
-        Self { focus, radius, height: heights[pick] }
+        (Self { focus, radius, height: heights[pick] }, masks[pick])
     }
 
     /// The eye at a bearing counted in steps (0 to BEARINGS round the circle).

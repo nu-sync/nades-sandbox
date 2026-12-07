@@ -18,9 +18,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use memmap2::Mmap;
 use thiserror::Error;
@@ -126,7 +126,7 @@ pub fn parse(bytes: &[u8]) -> Result<Directory, VpkError> {
     let tree_end = HEADER_LEN.checked_add(tree_len).filter(|&end| end <= bytes.len()).ok_or(VpkError::Tree("the tree runs past the file"))?;
     let tree = &bytes[..tree_end];
     let mut at = HEADER_LEN;
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(if tree_len > 1_000_000 { 65_536 } else { 256 });
     loop {
         let ext = string(tree, &mut at)?;
         if ext.is_empty() {
@@ -162,7 +162,10 @@ pub fn parse(bytes: &[u8]) -> Result<Directory, VpkError> {
             }
         }
     }
-    let by_path = entries.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
+    let mut by_path = HashMap::with_capacity(entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        by_path.insert(e.path.clone(), i);
+    }
     Ok(Directory { entries, data_start: tree_end as u64, by_path })
 }
 
@@ -177,11 +180,12 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes)
 }
 
-/// An open VPK: its directory file, mapped, and the directory parsed from it.
+/// An open VPK: its directory file, mapped, the directory parsed from it, and cached numbered archive handles.
 pub struct Vpk {
     path: PathBuf,
     map: Mmap,
     directory: Directory,
+    archives: Mutex<HashMap<u16, (Arc<File>, u64)>>,
 }
 
 impl Vpk {
@@ -193,7 +197,7 @@ impl Vpk {
         // changed underneath would at worst give wrong bytes, which the CRC check catches
         let map = unsafe { Mmap::map(&file) }.map_err(io)?;
         let directory = parse(&map)?;
-        Ok(Self { path: path.to_path_buf(), map, directory })
+        Ok(Self { path: path.to_path_buf(), map, directory, archives: Mutex::new(HashMap::new()) })
     }
 
     pub fn directory(&self) -> &Directory {
@@ -242,20 +246,52 @@ impl Vpk {
             }
             return Ok(Cow::Owned([preload, rest].concat()));
         }
-        let archive = self.archive_path(entry.archive);
-        let io = |source| VpkError::Io { path: archive.clone(), source };
-        let mut file = File::open(&archive).map_err(io)?;
-        let size = file.metadata().map_err(io)?.len();
+        let (file, size) = self.open_archive(entry.archive)?;
         if u64::from(entry.offset) + u64::from(entry.length) > size {
-            return Err(VpkError::OutOfArchive { entry: entry.path.clone(), archive });
+            return Err(VpkError::OutOfArchive { entry: entry.path.clone(), archive: self.archive_path(entry.archive) });
         }
         let mut bytes = Vec::with_capacity(preload.len() + length);
         bytes.extend_from_slice(preload);
         bytes.resize(preload.len() + length, 0);
-        file.seek(SeekFrom::Start(u64::from(entry.offset))).map_err(io)?;
-        file.read_exact(&mut bytes[preload.len()..]).map_err(io)?;
+        if length > 0 {
+            let dst = &mut bytes[preload.len()..];
+            read_exact_at(&file, u64::from(entry.offset), dst).map_err(|source| VpkError::Io { path: self.archive_path(entry.archive), source })?;
+        }
         Ok(Cow::Owned(bytes))
     }
+
+    fn open_archive(&self, index: u16) -> Result<(Arc<File>, u64), VpkError> {
+        if let Some(cached) = self.archives.lock().expect("vpk archives").get(&index) {
+            return Ok(cached.clone());
+        }
+        let archive = self.archive_path(index);
+        let io = |source| VpkError::Io { path: archive.clone(), source };
+        let file = Arc::new(File::open(&archive).map_err(io)?);
+        let size = file.metadata().map_err(io)?.len();
+        self.archives.lock().expect("vpk archives").entry(index).or_insert_with(|| (file.clone(), size));
+        Ok((file, size))
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    let mut pos = offset;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, pos)?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
+        }
+        pos += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
 }
 
 /// The numbered archive `index` beside the directory file `dir`: `<name>_NNN.vpk`, `<name>` being the directory

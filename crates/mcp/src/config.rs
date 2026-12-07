@@ -17,8 +17,7 @@ impl Config {
         Ok(Self {
             sandbox_binary,
             packs_dir,
-            runs_dir: PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".cache/nades/sandbox/mcp"),
+            runs_dir: nades_config::cache_dir().join("mcp"),
         })
     }
 

@@ -420,14 +420,16 @@ fn bench_offscreen(args: &Args, frames: usize) -> Result<()> {
 
 /// Writes a copied frame (rows padded to 256 bytes, four bytes a texel) as an 8-bit RGB PNG; `order` picks red, green
 /// and blue from each texel.
-/// `targets`' frame through the present pass into a texture of `size`, written as a PNG.
-#[cfg(test)]
-fn write_frame(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, size: (u32, u32), out: &Path) -> Result<()> {
-    write_frame_with(gpu, map, targets, size, out, &mut |_, _| {})
-}
-
-/// [`write_frame`], `over` painting on the frame once the scene is presented into it.
-fn write_frame_with(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, (width, height): (u32, u32), out: &Path, over: &mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView)) -> Result<()> {
+/// [`write_frame`], with optional prepared HUD painted inside the present pass, appended to `encoder`.
+fn write_frame_into(
+    gpu: &Gpu,
+    map: &Map,
+    targets: &nades_render::map::Targets,
+    mut encoder: wgpu::CommandEncoder,
+    (width, height): (u32, u32),
+    out: &Path,
+    hud: Option<(&nades_render::hud::Hud, u32)>,
+) -> Result<()> {
     let output = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("render"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -438,7 +440,6 @@ fn write_frame_with(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, 
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
-    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("render") });
     {
         let target = output.create_view(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -447,8 +448,10 @@ fn write_frame_with(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, 
             ..Default::default()
         });
         map.present(&mut pass, targets);
+        if let Some((hud, verts)) = hud {
+            hud.draw_in_pass(&mut pass, verts);
+        }
     }
-    over(&mut encoder, &output.create_view(&Default::default()));
     let row = row_bytes(width);
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("render"), size: u64::from(row * height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     encoder.copy_texture_to_buffer(
@@ -459,6 +462,13 @@ fn write_frame_with(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, 
     gpu.queue.submit([encoder.finish()]);
     gpu.wait_idle();
     write_png(gpu, &buffer, width, height, out, [0, 1, 2])
+}
+
+/// [`write_frame`], with no HUD overlay.
+#[cfg(test)]
+fn write_frame(gpu: &Gpu, map: &Map, targets: &nades_render::map::Targets, size: (u32, u32), out: &Path) -> Result<()> {
+    let encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("render") });
+    write_frame_into(gpu, map, targets, encoder, size, out, None)
 }
 
 fn write_png(gpu: &Gpu, buffer: &wgpu::Buffer, width: u32, height: u32, path: &Path, order: [usize; 3]) -> Result<()> {

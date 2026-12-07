@@ -166,6 +166,7 @@ impl Exporter<'_> {
         let clock = std::time::Instant::now();
         done.glb = self.compress(label)?;
         done.seconds[2] = clock.elapsed().as_secs_f64();
+        let _ = std::fs::remove_dir_all(self.work.join(label));
         Ok(done)
     }
 

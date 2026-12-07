@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
 use memmap2::Mmap;
@@ -40,7 +41,9 @@ pub struct GameIndex {
     root: PathBuf,
     /// Each texture's stem: the unpacked folder's files, then `pak01`'s entries the depot holds that are not unpacked.
     by_stem: HashMap<String, Vec<GameFile>>,
-    pak: Option<Vpk>,
+    pak: Option<Arc<Vpk>>,
+    /// Cached `pak.archive_path(archive).is_file()` per archive number so scanning 200k entries doesn't stat 100k times.
+    archive_exists: HashMap<u16, bool>,
 }
 
 /// What an image's name finds under the game folder.
@@ -67,6 +70,15 @@ impl GameIndex {
     /// Indexes `root` (an unpacked `game/csgo`, when there is one) and `pak` (`pak01_dir.vpk`, when it exists): the
     /// textures of both by name, an unpacked file standing for the `pak01` entry at its path.
     pub fn scan(root: Option<&Path>, pak: Option<&Path>) -> Result<Self> {
+        let pak = match pak {
+            Some(p) if p.is_file() => Some(Arc::new(Vpk::open(p).with_context(|| format!("the game's archive {}", p.display()))?)),
+            _ => None,
+        };
+        Self::scan_with_pak(root, pak)
+    }
+
+    /// As [`GameIndex::scan`], reusing an already-opened `pak01_dir.vpk`.
+    pub fn scan_with_pak(root: Option<&Path>, pak: Option<Arc<Vpk>>) -> Result<Self> {
         let mut by_stem: HashMap<String, Vec<GameFile>> = HashMap::new();
         let mut unpacked: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut stack: Vec<PathBuf> = root.filter(|r| r.is_dir()).map(Path::to_path_buf).into_iter().collect();
@@ -85,20 +97,17 @@ impl GameIndex {
                 }
             }
         }
-        let pak = match pak {
-            Some(p) if p.is_file() => Some(Vpk::open(p).with_context(|| format!("the game's archive {}", p.display()))?),
-            _ => None,
-        };
+        let mut archive_exists: HashMap<u16, bool> = HashMap::new();
         if let Some(pak) = &pak {
             for entry in pak.entries() {
                 let Some(stem) = entry.path.rsplit('/').next().and_then(|n| n.strip_suffix(".vtex_c")) else { continue };
-                if unpacked.contains(&entry.path) || !held(pak, entry) {
+                if unpacked.contains(&entry.path) || !held_cached(pak, entry, &mut archive_exists) {
                     continue;
                 }
                 by_stem.entry(stem.to_string()).or_default().push(GameFile::Pak(entry.path.clone()));
             }
         }
-        Ok(Self { root: root.map(Path::to_path_buf).unwrap_or_default(), by_stem, pak })
+        Ok(Self { root: root.map(Path::to_path_buf).unwrap_or_default(), by_stem, pak, archive_exists })
     }
 
     /// An index over the given files (relative to `root`), for tests.
@@ -109,7 +118,7 @@ impl GameIndex {
             let stem = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".vtex_c")).expect("a .vtex_c").to_string();
             by_stem.entry(stem).or_default().push(GameFile::Disk(path));
         }
-        Self { root: root.to_path_buf(), by_stem, pak: None }
+        Self { root: root.to_path_buf(), by_stem, pak: None, archive_exists: HashMap::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -161,7 +170,10 @@ impl GameIndex {
         }
         let pak = self.pak.as_ref()?;
         let entry = pak.entry(&compiled)?;
-        held(pak, entry).then_some(GameFile::Pak(compiled))
+        let present = entry.length == 0
+            || entry.archive == nades_source2::vpk::IN_DIRECTORY
+            || self.archive_exists.get(&entry.archive).copied().unwrap_or_else(|| pak.archive_path(entry.archive).is_file());
+        present.then_some(GameFile::Pak(compiled))
     }
 
     /// A game file's path relative to the game folder: what the scene records.
@@ -187,8 +199,10 @@ impl GameIndex {
 }
 
 /// Whether the depot holds an entry's bytes: in the directory file, or in a numbered archive that is there.
-fn held(pak: &Vpk, entry: &nades_source2::vpk::Entry) -> bool {
-    entry.length == 0 || entry.archive == nades_source2::vpk::IN_DIRECTORY || pak.archive_path(entry.archive).is_file()
+fn held_cached(pak: &Vpk, entry: &nades_source2::vpk::Entry, cache: &mut HashMap<u16, bool>) -> bool {
+    entry.length == 0
+        || entry.archive == nades_source2::vpk::IN_DIRECTORY
+        || *cache.entry(entry.archive).or_insert_with(|| pak.archive_path(entry.archive).is_file())
 }
 
 /// The pack's format for a game texture, or none.
@@ -305,12 +319,13 @@ pub struct Planned {
     pub fill: Fill,
 }
 
-/// Plans a texture from a game VTEX: every level from the fill's first, every face (a volume: its first level alone).
+/// Plans a texture from a game VTEX: every level from the fill's first, every face (a volume or baked shadow map:
+/// its first level alone — the renderer samples baked shadows only at mip 0).
 pub fn from_vtex(name: String, vtex: &Vtex, format: TextureFormat, srgb: bool, semantic: Semantic, source: TextureSource, fill: Fill) -> Planned {
     let first = fill.first();
     let (width, height) = vtex.mip_dimensions(first);
     let layers = vtex.slices(first);
-    let levels = if vtex.is_volume() { 1 } else { vtex.mips - first };
+    let levels = if vtex.is_volume() || semantic == Semantic::Shadows { 1 } else { vtex.mips - first };
     let (mips, _) = mip_chain(format, width, height, levels, layers);
     Planned { texture: Texture { name, format, srgb, semantic, width, height, layers, volume: vtex.is_volume(), chunk: 0, mips, source }, fill }
 }
@@ -420,10 +435,17 @@ fn fill_one(t: &Texture, fill: &Fill, game: &GameIndex, dst: &mut [u8]) -> Resul
         ensure!(vtex.slices(first) == t.layers, "{} slices, the record says {}", vtex.slices(first), t.layers);
         for (j, m) in t.mips.iter().enumerate() {
             let level = first + j as u32;
-            let mut tight = vec![0u8; vtex.mip_bytes(level)];
-            vtex.read_mip(file, level, &mut tight)?;
             let row_bytes = (m.width.div_ceil(t.format.block_dim()) * t.format.block_bytes()) as usize;
-            put_rows(&mut dst[place(m)], m, &tight, row_bytes).with_context(|| format!("mip {level}"))?;
+            let mip_len = vtex.mip_bytes(level);
+            let target = &mut dst[place(m)];
+            if row_bytes == m.bytes_per_row as usize && target.len() == mip_len {
+                // unpadded mip: decompress directly into the Textures section slice with zero extra allocation/copy
+                vtex.read_mip(file, level, target).with_context(|| format!("mip {level}"))?;
+            } else {
+                let mut tight = vec![0u8; mip_len];
+                vtex.read_mip(file, level, &mut tight)?;
+                put_rows(target, m, &tight, row_bytes).with_context(|| format!("mip {level}"))?;
+            }
         }
         Ok(())
     };

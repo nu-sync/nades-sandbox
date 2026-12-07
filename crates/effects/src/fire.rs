@@ -113,6 +113,10 @@ pub fn flames_with(spread: &Spread, detonation: DVec3, collider: &Collider) -> V
         }
         let Some(z) = collider.floor_below(DVec3::new(target.x, target.y, from.z + CLIMB + WAIST), CLIMB + WAIST + FALL) else { continue };
         let child = DVec3::new(target.x, target.y, z);
+        // check spacing against existing flames (O(16)) before casting wall, stair and edge-drop rays
+        if at.iter().any(|p| p.distance(child) < spread.spacing) {
+            continue;
+        }
         // a wall between the parent and the child stops it: the way is open at the parent's waist, or, up stairs, at
         // the child's
         let open_at = |height: f64| !collider.blocked(DVec3::new(from.x, from.y, height + WAIST), dir, length);
@@ -126,9 +130,6 @@ pub fn flames_with(spread: &Spread, detonation: DVec3, collider: &Collider) -> V
             if collider.blocked(eye, to.normalize(), to.length()) {
                 continue;
             }
-        }
-        if at.iter().any(|p| p.distance(child) < spread.spacing) {
-            continue;
         }
         at.push(child);
     }

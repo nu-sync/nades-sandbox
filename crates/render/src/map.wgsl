@@ -49,7 +49,7 @@ struct Frame {
     screen: vec4<f32>,
     // which channel of the baked shadow mask is the sun's (one-hot; zero for none)
     shadow_mask: vec4<f32>,
-    // x the light probe volumes this pass samples (0 for none)
+    // x the light probe volumes this pass samples (0 for none), y cos(sky.yaw), z sin(sky.yaw)
     probe_info: vec4<f32>,
     // an effect's point light (a fire, a flash, an HE: three.js's PointLight in the web view): xyz where, in this
     // pass's space; w its intensity in candela (0: none)
@@ -84,6 +84,10 @@ struct Slot {
     colors: u32,
     paint: u32,
     material: u32,
+    probe_offset: u32,
+    probe_count: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 struct Material {
@@ -146,6 +150,7 @@ const DOUBLE_SIDED: u32 = 16384u;
 @group(1) @binding(8) var probe_irradiance: texture_3d<f32>;
 @group(1) @binding(9) var probe_shadows: texture_3d<f32>;
 @group(1) @binding(10) var<storage, read> probe_volumes: array<ProbeVolume>;
+@group(1) @binding(11) var<storage, read> slot_probes: array<u32>;
 // effects only: the depth of what was drawn before, for feathering
 @group(2) @binding(0) var scene_depth: texture_depth_2d;
 
@@ -160,6 +165,7 @@ struct Varyings {
     @location(6) paint: vec4<f32>,
     @location(7) @interpolate(flat) material: u32,
     @location(8) @interpolate(flat) lit: u32,
+    @location(9) @interpolate(flat) probe_range: vec2<u32>,
 }
 
 fn pair(word: u32) -> vec2<f32> {
@@ -202,6 +208,7 @@ fn vertex(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Var
         out.paint = vec4<f32>(bitcast<f32>(geometry[at]), bitcast<f32>(geometry[at + 1u]), bitcast<f32>(geometry[at + 2u]), bitcast<f32>(geometry[at + 3u]));
     }
     out.material = slot.material;
+    out.probe_range = vec2<u32>(slot.probe_offset, slot.probe_count);
     return out;
 }
 
@@ -221,13 +228,13 @@ fn sample(t: u32, at: Uv, default_value: vec4<f32>) -> vec4<f32> {
 }
 
 // a layer's coordinates: its UV set through its affine transform, the gradients through its linear part
-fn layer_uv(m: Material, layer: u32, set2: bool, uv0: Uv, uv1: Uv) -> Uv {
+fn layer_uv(mi: u32, layer: u32, set2: bool, uv0: Uv, uv1: Uv) -> Uv {
     var base = uv0;
     if set2 {
         base = uv1;
     }
-    let r0 = m.uv[layer * 2u];
-    let r1 = m.uv[layer * 2u + 1u];
+    let r0 = materials[mi].uv[layer * 2u];
+    let r1 = materials[mi].uv[layer * 2u + 1u];
     let linear = mat2x2<f32>(vec2<f32>(r0.x, r1.x), vec2<f32>(r0.y, r1.y));
     return Uv(linear * base.uv + vec2<f32>(r0.z, r1.z), linear * base.dx, linear * base.dy);
 }
@@ -240,9 +247,22 @@ fn contrast_brightness(value: f32, contrast: f32, brightness: f32) -> f32 {
     return clamp(((value - 0.5) * contrast + 0.5) * brightness, 0.0, 1.0);
 }
 
-fn color_matrix(rows: array<vec4<f32>, 9>, layer: u32, c: vec3<f32>) -> vec3<f32> {
+fn color_matrix_adjust(mi: u32, layer: u32, c: vec3<f32>) -> vec3<f32> {
     let x = vec4<f32>(c, 1.0);
-    return vec3<f32>(dot(rows[layer * 3u], x), dot(rows[layer * 3u + 1u], x), dot(rows[layer * 3u + 2u], x));
+    return vec3<f32>(
+        dot(materials[mi].adjust[layer * 3u], x),
+        dot(materials[mi].adjust[layer * 3u + 1u], x),
+        dot(materials[mi].adjust[layer * 3u + 2u], x),
+    );
+}
+
+fn color_matrix_tint(mi: u32, layer: u32, c: vec3<f32>) -> vec3<f32> {
+    let x = vec4<f32>(c, 1.0);
+    return vec3<f32>(
+        dot(materials[mi].tint_adjust[layer * 3u], x),
+        dot(materials[mi].tint_adjust[layer * 3u + 1u], x),
+        dot(materials[mi].tint_adjust[layer * 3u + 2u], x),
+    );
 }
 
 // the object's tint as a colour of the same luminance (ColorizeTint)
@@ -254,10 +274,11 @@ fn colorize(albedo: vec3<f32>, tint: vec3<f32>, amount: f32) -> vec3<f32> {
 }
 
 // a layer's colour: corrected (or not) and tinted by its own matrices through its tint mask, then colourized
-fn layer_color(m: Material, layer: u32, color: vec3<f32>, tint_mask: f32, model_tint: bool) -> vec3<f32> {
-    let corrected = color_matrix(m.adjust, layer, color);
-    let tinted = mix(corrected, color_matrix(m.tint_adjust, layer, color), tint_mask);
-    return colorize(tinted, m.tint.rgb, m.tint.a * tint_mask * select(0.0, 1.0, model_tint));
+fn layer_color(mi: u32, layer: u32, color: vec3<f32>, tint_mask: f32, model_tint: bool) -> vec3<f32> {
+    let corrected = color_matrix_adjust(mi, layer, color);
+    let tinted = mix(corrected, color_matrix_tint(mi, layer, color), tint_mask);
+    let tint = materials[mi].tint;
+    return colorize(tinted, tint.rgb, tint.a * tint_mask * select(0.0, 1.0, model_tint));
 }
 
 // --- the layers' blend (csgo_environment_blend) ---
@@ -349,85 +370,106 @@ struct Surface {
 const FLAT: vec4<f32> = vec4<f32>(0.5, 0.5, 1.0, 1.0);
 const NO_HEIGHT: vec4<f32> = vec4<f32>(0.5, 1.0, 1.0, 0.0);
 
-fn environment(m: Material, in: Varyings, uv0: Uv, uv1: Uv) -> Surface {
-    let flags = m.info.z;
-    let layers = m.info.y;
+fn environment(mi: u32, in: Varyings, uv0: Uv, uv1: Uv, alpha_cutoff: f32) -> Surface {
+    let info = materials[mi].info;
+    let flags = info.z;
+    let layers = info.y;
+    let tex0 = materials[mi].tex0;
     var s: Surface;
-    let at1 = layer_uv(m, 0u, (flags & UV2_1) != 0u, uv0, uv1);
-    let c1 = sample(m.tex0.x, at1, vec4<f32>(1.0));
-    let h1 = sample(m.tex0.w, at1, NO_HEIGHT);
-    let n1 = sample(m.tex0.y, at1, FLAT);
-    let tint_mask1 = contrast_brightness(h1.g, m.layer_a[0].x, m.layer_a[0].y);
-    var albedo = layer_color(m, 0u, c1.rgb, tint_mask1, (flags & MODEL_TINT_1) != 0u);
-    var normal = decode_normal(n1, (flags & RGB_NORMAL_1) != 0u, m.layer_b[0].w);
-    var roughness = contrast_brightness(select(1.0, n1.b, m.tex0.y != NONE && (flags & RGB_NORMAL_1) == 0u), m.layer_c[0].x, m.layer_c[0].y);
-    var metalness = h1.a * m.layer_c[0].z;
+    let at1 = layer_uv(mi, 0u, (flags & UV2_1) != 0u, uv0, uv1);
+    let c1 = sample(tex0.x, at1, vec4<f32>(1.0));
+    if alpha_cutoff >= 0.0 && c1.a < alpha_cutoff {
+        discard;
+    }
+    let h1 = sample(tex0.w, at1, NO_HEIGHT);
+    let n1 = sample(tex0.y, at1, FLAT);
+    let la0 = materials[mi].layer_a[0];
+    let lb0 = materials[mi].layer_b[0];
+    let lc0 = materials[mi].layer_c[0];
+    let tint_mask1 = contrast_brightness(h1.g, la0.x, la0.y);
+    var albedo = layer_color(mi, 0u, c1.rgb, tint_mask1, (flags & MODEL_TINT_1) != 0u);
+    var normal = decode_normal(n1, (flags & RGB_NORMAL_1) != 0u, lb0.w);
+    var roughness = contrast_brightness(select(1.0, n1.b, tex0.y != NONE && (flags & RGB_NORMAL_1) == 0u), lc0.x, lc0.y);
+    var metalness = h1.a * lc0.z;
     var occlusion = c1.a;
     var w2 = 0.0;
     var w3 = 0.0;
     var tint_mask2 = 0.0;
     var tint_mask3 = 0.0;
     if layers >= 2u {
-        let at2 = layer_uv(m, 1u, (flags & (UV2_1 << 1u)) != 0u, uv0, uv1);
-        let c2 = sample(m.tex1.x, at2, vec4<f32>(1.0));
-        let h2 = sample(m.tex1.z, at2, NO_HEIGHT);
-        let n2 = sample(m.tex1.y, at2, FLAT);
-        tint_mask2 = contrast_brightness(h2.g, m.layer_a[1].x, m.layer_a[1].y);
-        let albedo2 = layer_color(m, 1u, c2.rgb, tint_mask2, (flags & (MODEL_TINT_1 << 1u)) != 0u);
-        // the paint, kept to the surfaces each layer faces; layer 3's softness reads its paint before that, as the
-        // game's vertex shader does
         let surface_normal = normalize(in.normal);
-        let paint2 = in.paint.x * facing_mask(m.facing[0], m.facing_range.xy, surface_normal);
-        let paint3 = in.paint.y * facing_mask(m.facing[1], m.facing_range.zw, surface_normal);
+        let facing_range = materials[mi].facing_range;
+        let paint2 = in.paint.x * facing_mask(materials[mi].facing[0], facing_range.xy, surface_normal);
+        let paint3 = in.paint.y * facing_mask(materials[mi].facing[1], facing_range.zw, surface_normal);
         let bf2 = clamp(paint2 * 1.1 - 0.05, 0.0, 1.0);
         let bf3 = clamp(paint3 * 1.1 - 0.05, 0.0, 1.0);
-        // the blend softness: the paint's own plus the material's (VertexPaintBlendParams)
-        var base_softness = m.layer_b[1].x;
+        let lb1 = materials[mi].layer_b[1];
+        var base_softness = lb1.x;
         if layers == 3u {
+            let lb2x = materials[mi].layer_b[2].x;
             if paint2 < 0.001 {
-                base_softness = m.layer_b[2].x;
+                base_softness = lb2x;
             }
-            base_softness = mix(base_softness, m.layer_b[2].x, in.paint.y);
+            base_softness = mix(base_softness, lb2x, in.paint.y);
         }
         let softness = clamp(in.paint.w + base_softness, 0.001, 1.0);
-        var carry2 = vec4<f32>(0.0);
-        if (flags & NEW_BLENDING) != 0u {
-            let carry1 = vec4<f32>(0.0, 0.0, 0.0, (h1.r - m.layer_a[0].w) * m.layer_a[0].z);
-            carry2 = blend_layer(carry1, bf2, h2.r, m.layer_a[1].w, m.layer_a[1].z, softness, m.layer_b[1].y, m.layer_b[1].z);
-            w2 = carry2.x;
-        } else {
-            w2 = blend_weights(vec2<f32>(h1.r - m.layer_a[0].w, h2.r - m.layer_a[1].w), vec2<f32>(m.layer_a[0].z, m.layer_a[1].z), vec2<f32>(m.layer_a[0].w, m.layer_a[1].w), paint2, softness).y;
-        }
-        albedo = mix(albedo, albedo2, w2);
-        normal = mix(normal, decode_normal(n2, false, m.layer_b[1].w), w2);
-        roughness = mix(roughness, contrast_brightness(select(1.0, n2.b, m.tex1.y != NONE), m.layer_c[1].x, m.layer_c[1].y), w2);
-        metalness = mix(metalness, h2.a * m.layer_c[1].z, w2);
-        occlusion = mix(occlusion, c2.a, w2);
-        if layers == 3u {
-            let at3 = layer_uv(m, 2u, (flags & (UV2_1 << 2u)) != 0u, uv0, uv1);
-            let c3 = sample(m.tex1.w, at3, vec4<f32>(1.0));
-            let h3 = sample(m.tex2.y, at3, NO_HEIGHT);
-            let n3 = sample(m.tex2.x, at3, FLAT);
-            tint_mask3 = contrast_brightness(h3.g, m.layer_a[2].x, m.layer_a[2].y);
-            let albedo3 = layer_color(m, 2u, c3.rgb, tint_mask3, (flags & (MODEL_TINT_1 << 2u)) != 0u);
-            if (flags & NEW_BLENDING) != 0u {
-                w3 = blend_layer(carry2, bf3, h3.r, m.layer_a[2].w, m.layer_a[2].z, softness, m.layer_b[2].y, m.layer_b[2].z).x;
+        let new_blend = (flags & NEW_BLENDING) != 0u;
+        let la1 = materials[mi].layer_a[1];
+        var carry2 = vec4<f32>(0.0, 0.0, 0.0, (h1.r - la0.w) * la0.z);
+        var h2r = NO_HEIGHT.r;
+        // under NEW_BLENDING, bf2 <= 0 gives w2 == 0 and leaves carry2.w untouched: skip 3 anisotropic fetches
+        if !new_blend || bf2 > 0.0 {
+            let tex1 = materials[mi].tex1;
+            let at2 = layer_uv(mi, 1u, (flags & (UV2_1 << 1u)) != 0u, uv0, uv1);
+            let c2 = sample(tex1.x, at2, vec4<f32>(1.0));
+            let h2 = sample(tex1.z, at2, NO_HEIGHT);
+            let n2 = sample(tex1.y, at2, FLAT);
+            h2r = h2.r;
+            tint_mask2 = contrast_brightness(h2.g, la1.x, la1.y);
+            let albedo2 = layer_color(mi, 1u, c2.rgb, tint_mask2, (flags & (MODEL_TINT_1 << 1u)) != 0u);
+            if new_blend {
+                carry2 = blend_layer(carry2, bf2, h2.r, la1.w, la1.z, softness, lb1.y, lb1.z);
+                w2 = carry2.x;
             } else {
-                let zero = vec2<f32>(max(m.layer_a[0].w, m.layer_a[1].w), m.layer_a[2].w);
-                let scale = vec2<f32>(max(m.layer_a[0].z, m.layer_a[1].z), m.layer_a[2].z);
-                w3 = blend_weights(vec2<f32>(max(h1.r - m.layer_a[0].w, h2.r - m.layer_a[1].w), h3.r - m.layer_a[2].w), scale, zero, bf3, softness).y;
+                w2 = blend_weights(vec2<f32>(h1.r - la0.w, h2.r - la1.w), vec2<f32>(la0.z, la1.z), vec2<f32>(la0.w, la1.w), paint2, softness).y;
+            }
+            let lc1 = materials[mi].layer_c[1];
+            albedo = mix(albedo, albedo2, w2);
+            normal = mix(normal, decode_normal(n2, false, lb1.w), w2);
+            roughness = mix(roughness, contrast_brightness(select(1.0, n2.b, tex1.y != NONE), lc1.x, lc1.y), w2);
+            metalness = mix(metalness, h2.a * lc1.z, w2);
+            occlusion = mix(occlusion, c2.a, w2);
+        }
+        if layers == 3u && (!new_blend || bf3 > 0.0) {
+            let tex1w = materials[mi].tex1.w;
+            let tex2 = materials[mi].tex2;
+            let la2 = materials[mi].layer_a[2];
+            let lb2 = materials[mi].layer_b[2];
+            let lc2 = materials[mi].layer_c[2];
+            let at3 = layer_uv(mi, 2u, (flags & (UV2_1 << 2u)) != 0u, uv0, uv1);
+            let c3 = sample(tex1w, at3, vec4<f32>(1.0));
+            let h3 = sample(tex2.y, at3, NO_HEIGHT);
+            let n3 = sample(tex2.x, at3, FLAT);
+            tint_mask3 = contrast_brightness(h3.g, la2.x, la2.y);
+            let albedo3 = layer_color(mi, 2u, c3.rgb, tint_mask3, (flags & (MODEL_TINT_1 << 2u)) != 0u);
+            if new_blend {
+                w3 = blend_layer(carry2, bf3, h3.r, la2.w, la2.z, softness, lb2.y, lb2.z).x;
+            } else {
+                let zero = vec2<f32>(max(la0.w, la1.w), la2.w);
+                let scale = vec2<f32>(max(la0.z, la1.z), la2.z);
+                w3 = blend_weights(vec2<f32>(max(h1.r - la0.w, h2r - la1.w), h3.r - la2.w), scale, zero, bf3, softness).y;
             }
             albedo = mix(albedo, albedo3, w3);
-            normal = mix(normal, decode_normal(n3, false, m.layer_b[2].w), w3);
-            roughness = mix(roughness, contrast_brightness(select(1.0, n3.b, m.tex2.x != NONE), m.layer_c[2].x, m.layer_c[2].y), w3);
-            metalness = mix(metalness, h3.a * m.layer_c[2].z, w3);
+            normal = mix(normal, decode_normal(n3, false, lb2.w), w3);
+            roughness = mix(roughness, contrast_brightness(select(1.0, n3.b, tex2.x != NONE), lc2.x, lc2.y), w3);
+            metalness = mix(metalness, h3.a * lc2.z, w3);
             occlusion = mix(occlusion, c3.a, w3);
         }
     }
     // the vertex colour, by each layer's mode: masked by its tint mask, unmasked, or none
     let share2 = w2 * (1.0 - w3);
     let share1 = clamp(1.0 - share2 - w3, 0.0, 1.0);
-    let mode = vec3<f32>(m.layer_c[0].w, m.layer_c[1].w, m.layer_c[2].w);
+    let mode = vec3<f32>(lc0.w, materials[mi].layer_c[1].w, materials[mi].layer_c[2].w);
     var masked = tint_mask1 * share1 + tint_mask2 * share2 + tint_mask3 * w3;
     var unmasked = select(0.0, share1, mode.x != 0.0) + select(0.0, share2, mode.y != 0.0) + select(0.0, w3, mode.z != 0.0);
     let enabled = select(0.0, share1, mode.x != 2.0) + select(0.0, share2, mode.y != 2.0);
@@ -452,42 +494,63 @@ fn blend_modulation(blend_factor: f32, mask: f32, softness: f32) -> f32 {
     return smoothstep(max(0.0, mask - softness), min(1.0, mask + softness), blend_factor);
 }
 
-fn two_layer(m: Material, in: Varyings, uv0: Uv) -> Surface {
+fn two_layer(mi: u32, in: Varyings, uv0: Uv, alpha_cutoff: f32) -> Surface {
     var s: Surface;
-    let c1 = sample(m.tex0.x, uv0, vec4<f32>(1.0));
-    let at2 = Uv(uv0.uv * m.uv[2].xy, uv0.dx * m.uv[2].xy, uv0.dy * m.uv[2].xy);
-    let modulation = sample(m.tex2.w, at2, vec4<f32>(0.5, 0.5, 0.0, 0.5));
-    let c2 = sample(m.tex2.z, at2, vec4<f32>(1.0));
-    // the vertex paint (VertexPaintBlendParams' x), sharpened by the modulation texture as F_FANCY_BLENDING says
-    var blend = in.paint.x;
-    let fancy = m.tint2.w;
-    if fancy > 2.5 {
-        blend = blend_modulation(blend, modulation.a, m.tint.w);
-    } else if fancy > 1.5 {
-        blend = blend_modulation(blend, modulation.g, m.tint.w);
-    } else if fancy > 0.5 {
-        blend = blend_modulation(blend, modulation.g, modulation.r);
+    let tex0 = materials[mi].tex0;
+    let factor = materials[mi].factor;
+    let c1 = sample(tex0.x, uv0, vec4<f32>(1.0));
+    let alpha = c1.a * factor.a;
+    if alpha_cutoff >= 0.0 && alpha < alpha_cutoff {
+        discard;
     }
-    s.albedo = mix(c1.rgb * m.tint.rgb, c2.rgb * m.tint2.rgb, blend) * m.factor.rgb;
-    s.alpha = c1.a * m.factor.a;
-    let n = sample(m.tex0.y, uv0, FLAT);
-    s.normal = decode_normal(n, (m.info.z & RGB_NORMAL_1) != 0u, 1.0);
-    s.roughness = select(1.0, n.b, m.tex0.y != NONE && (m.info.z & RGB_NORMAL_1) == 0u);
+    let uv2_scale = materials[mi].uv[2].xy;
+    let at2 = Uv(uv0.uv * uv2_scale, uv0.dx * uv2_scale, uv0.dy * uv2_scale);
+    let tint = materials[mi].tint;
+    let tint2 = materials[mi].tint2;
+    let tex2 = materials[mi].tex2;
+    var blend = in.paint.x;
+    let fancy = tint2.w;
+    if fancy > 0.5 {
+        let modulation = sample(tex2.w, at2, vec4<f32>(0.5, 0.5, 0.0, 0.5));
+        if fancy > 2.5 {
+            blend = blend_modulation(blend, modulation.a, tint.w);
+        } else if fancy > 1.5 {
+            blend = blend_modulation(blend, modulation.g, tint.w);
+        } else {
+            blend = blend_modulation(blend, modulation.g, modulation.r);
+        }
+    }
+    var albedo = c1.rgb * tint.rgb;
+    if blend > 0.0 {
+        let c2 = sample(tex2.z, at2, vec4<f32>(1.0));
+        albedo = mix(albedo, c2.rgb * tint2.rgb, blend);
+    }
+    s.albedo = albedo * factor.rgb;
+    s.alpha = alpha;
+    let flags = materials[mi].info.z;
+    let n = sample(tex0.y, uv0, FLAT);
+    s.normal = decode_normal(n, (flags & RGB_NORMAL_1) != 0u, 1.0);
+    s.roughness = select(1.0, n.b, tex0.y != NONE && (flags & RGB_NORMAL_1) == 0u);
     s.metalness = 0.0;
     s.occlusion = 1.0;
     return s;
 }
 
-fn generic(m: Material, in: Varyings, uv0: Uv) -> Surface {
+fn generic(mi: u32, in: Varyings, uv0: Uv, alpha_cutoff: f32) -> Surface {
     var s: Surface;
-    let c = sample(m.tex0.x, uv0, vec4<f32>(1.0)) * m.factor;
+    let tex0 = materials[mi].tex0;
+    let c = sample(tex0.x, uv0, vec4<f32>(1.0)) * materials[mi].factor;
+    if alpha_cutoff >= 0.0 && c.a < alpha_cutoff {
+        discard;
+    }
     s.albedo = c.rgb * in.color.rgb;
     s.alpha = c.a;
-    let n = sample(m.tex0.y, uv0, FLAT);
-    s.normal = decode_normal(n, (m.info.z & RGB_NORMAL_1) != 0u, 1.0);
-    s.roughness = select(1.0, n.b, m.tex0.y != NONE && (m.info.z & RGB_NORMAL_1) == 0u);
+    let flags = materials[mi].info.z;
+    let n = sample(tex0.y, uv0, FLAT);
+    s.normal = decode_normal(n, (flags & RGB_NORMAL_1) != 0u, 1.0);
+    s.roughness = select(1.0, n.b, tex0.y != NONE && (flags & RGB_NORMAL_1) == 0u);
     s.metalness = 0.0;
-    s.occlusion = sample(m.tex0.z, uv0, vec4<f32>(1.0)).r;
+    s.occlusion = sample(tex0.z, uv0, vec4<f32>(1.0)).r;
     return s;
 }
 
@@ -496,8 +559,8 @@ fn generic(m: Material, in: Varyings, uv0: Uv) -> Surface {
 // a scene direction as the sky's cube map reads it: into Source's frame (z up), turned back by the sky's yaw
 fn sky_direction(d: vec3<f32>) -> vec3<f32> {
     let source = vec3<f32>(d.z, d.x, d.y);
-    let c = cos(frame.sky.w);
-    let s = sin(frame.sky.w);
+    let c = frame.probe_info.y;
+    let s = frame.probe_info.z;
     return vec3<f32>(c * source.x + s * source.y, -s * source.x + c * source.y, source.z);
 }
 
@@ -549,16 +612,16 @@ fn min3(v: vec3<f32>) -> f32 {
     return min(v.x, min(v.y, v.z));
 }
 
-// every volume that reaches `world`, by priority, each taking what the ones before left uncovered
-fn sample_probes(world: vec3<f32>, normal: vec3<f32>) -> ProbeSample {
+// every volume overlapping this draw that reaches `world`, by priority, each taking what the ones before left uncovered
+fn sample_probes(world: vec3<f32>, normal: vec3<f32>, range: vec2<u32>) -> ProbeSample {
     var p = ProbeSample(vec3<f32>(0.0), vec4<f32>(0.0), 0.0);
     let n = vec3<f32>(normal.z, normal.x, normal.y);
-    let count = u32(frame.probe_info.x);
-    for (var i = 0u; i < count; i++) {
+    let end = range.x + range.y;
+    for (var k = range.x; k < end; k++) {
         if p.coverage > 0.99 {
             break;
         }
-        let v = probe_volumes[i];
+        let v = probe_volumes[slot_probes[k]];
         let local = (v.to_local * vec4<f32>(world, 1.0)).xyz;
         let from_min = clamp((local + v.bounds_extend.xyz) * v.inverse_edge.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
         let from_max = clamp((1.0 - local + v.bounds_extend.xyz) * v.inverse_edge.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -625,6 +688,8 @@ fn light(s: Surface, in: Varyings, lightmap: Uv, front: bool, double_sided: bool
 
     var indirect = vec3<f32>(0.0);
     var visibility = 1.0;
+    var has_sky_ambient = false;
+    var sky_ambient = vec3<f32>(0.0);
     let lm = frame.lightmaps;
     if in.lit != 0u && lm.x != NONE {
         let irradiance = textureSampleGrad(textures[lm.x], clamp_sampler, lightmap.uv, lightmap.dx, lightmap.dy).rgb;
@@ -655,8 +720,8 @@ fn light(s: Surface, in: Varyings, lightmap: Uv, front: bool, double_sided: bool
     } else {
         // no lightmap: the light probes, and the sky's light around the normal for what no volume covers
         var coverage = 0.0;
-        if frame.probe_info.x > 0.0 {
-            let probe = sample_probes(in.world, n);
+        if frame.probe_info.x > 0.0 && in.probe_range.y > 0u {
+            let probe = sample_probes(in.world, n, in.probe_range);
             indirect = probe.irradiance;
             coverage = probe.coverage;
             if coverage > 0.0 {
@@ -664,7 +729,12 @@ fn light(s: Surface, in: Varyings, lightmap: Uv, front: bool, double_sided: bool
             }
         }
         if coverage < 0.99 {
-            let fill = select(vec3<f32>(0.3), sky_at(n, frame.sky_info.z) * 0.5, frame.sky_info.x > 0.5);
+            var fill = vec3<f32>(0.3);
+            if frame.sky_info.x > 0.5 {
+                sky_ambient = sky_at(n, frame.sky_info.z);
+                has_sky_ambient = true;
+                fill = sky_ambient * 0.5;
+            }
             indirect += fill * (1.0 - coverage);
         }
     }
@@ -700,7 +770,10 @@ fn light(s: Surface, in: Varyings, lightmap: Uv, front: bool, double_sided: bool
     if frame.sky_info.x > 0.5 {
         let r = reflect(-v, n);
         let environment = sky_at(r, roughness * frame.sky_info.y);
-        let sky_light = dot(sky_at(n, frame.sky_info.z), LUMA) + 0.0001;
+        if !has_sky_ambient {
+            sky_ambient = sky_at(n, frame.sky_info.z);
+        }
+        let sky_light = dot(sky_ambient, LUMA) + 0.0001;
         let scale = min(dot(indirect, LUMA) / sky_light, 1.0);
         specular += environment * scale * env_brdf(f0, roughness, n_dot_v);
     }
@@ -773,17 +846,21 @@ fn uvs(in: Varyings) -> array<Uv, 3> {
     );
 }
 
-fn shade(in: Varyings, front: bool) -> Shaded {
+fn shade(in: Varyings, front: bool, alpha_cutoff: f32) -> Shaded {
     let all = uvs(in);
-    let m = materials[in.material];
-    let kind = m.info.x;
+    let mi = in.material;
+    let info = materials[mi].info;
+    let kind = info.x;
     var out: Shaded;
     if kind == 4u {
         // unlit
-        let c = sample(m.tex0.x, all[0], vec4<f32>(1.0)) * m.factor;
+        let c = sample(materials[mi].tex0.x, all[0], vec4<f32>(1.0)) * materials[mi].factor;
+        if alpha_cutoff >= 0.0 && c.a < alpha_cutoff {
+            discard;
+        }
         out.color = c.rgb;
         out.alpha = c.a;
-        if (m.info.z & ADDITIVE) != 0u {
+        if (info.z & ADDITIVE) != 0u {
             out.color *= 1.0 - fog(in.world).a;
         } else {
             out.color = fogged(out.color, in.world);
@@ -797,34 +874,31 @@ fn shade(in: Varyings, front: bool) -> Shaded {
     }
     var s: Surface;
     if kind == 1u {
-        s = environment(m, in, all[0], all[1]);
+        s = environment(mi, in, all[0], all[1], alpha_cutoff);
     } else if kind == 2u {
-        s = two_layer(m, in, all[0]);
+        s = two_layer(mi, in, all[0], alpha_cutoff);
     } else {
-        s = generic(m, in, all[0]);
+        s = generic(mi, in, all[0], alpha_cutoff);
     }
-    out.color = fogged(light(s, in, all[2], front, (m.info.z & DOUBLE_SIDED) != 0u), in.world);
+    out.color = fogged(light(s, in, all[2], front, (info.z & DOUBLE_SIDED) != 0u), in.world);
     out.alpha = s.alpha;
     return out;
 }
 
 @fragment
 fn opaque(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return vec4<f32>(shade(in, front).color, 1.0);
+    return vec4<f32>(shade(in, front, -1.0).color, 1.0);
 }
 
 @fragment
 fn mask(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let shaded = shade(in, front);
-    if shaded.alpha < bitcast<f32>(materials[in.material].info.w) {
-        discard;
-    }
-    return vec4<f32>(shaded.color, 1.0);
+    let cutoff = bitcast<f32>(materials[in.material].info.w);
+    return vec4<f32>(shade(in, front, cutoff).color, 1.0);
 }
 
 @fragment
 fn blend(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let shaded = shade(in, front);
+    let shaded = shade(in, front, -1.0);
     return vec4<f32>(shaded.color, clamp(shaded.alpha, 0.0, 1.0));
 }
 
@@ -832,14 +906,16 @@ fn blend(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<
 @fragment
 fn effects(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let all = uvs(in);
-    let m = materials[in.material];
-    let c = sample(m.tex0.x, all[0], vec4<f32>(1.0));
-    let tint = in.color * m.factor;
-    var opacity = c.a * tint.a * m.effects.w;
+    let mi = in.material;
+    let info_z = materials[mi].info.z;
+    let fx = materials[mi].effects;
+    let c = sample(materials[mi].tex0.x, all[0], vec4<f32>(1.0));
+    let tint = in.color * materials[mi].factor;
+    var opacity = c.a * tint.a * fx.w;
     let time = frame.eye.w;
     for (var k = 0u; k < 3u; k++) {
-        if (m.info.z & (MASK_1 << k)) != 0u {
-            let pan = m.masks[k];
+        if (info_z & (MASK_1 << k)) != 0u {
+            let pan = materials[mi].masks[k];
             let offset = vec2<f32>(0.37, 0.61) * f32(k) + pan.zw * time;
             opacity *= textureSampleGrad(noise, material_sampler, all[0].uv * pan.xy + offset, all[0].dx * pan.xy, all[0].dy * pan.xy).r;
         }
@@ -850,14 +926,16 @@ fn effects(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec
     if !front {
         n = -n;
     }
+    let fr = materials[mi].fresnel;
     var fresnel = clamp(dot(-ray / max(along, 0.0001), n), 0.0001, 1.0);
-    fresnel = clamp(pow(fresnel, m.fresnel.x) * m.fresnel.y, 0.0, 1.0);
-    fresnel = mix(m.fresnel.z, m.fresnel.w, fresnel);
-    var fade = clamp(along / m.fade.x, 0.0, 1.0);
-    fade = mix(m.fade.z, m.fade.w, fade);
-    fade = pow(max(fade, 0.000001), m.fade.y);
+    fresnel = clamp(pow(fresnel, fr.x) * fr.y, 0.0, 1.0);
+    fresnel = mix(fr.z, fr.w, fresnel);
+    let fd = materials[mi].fade;
+    var fade = clamp(along / fd.x, 0.0, 1.0);
+    fade = mix(fd.z, fd.w, fade);
+    fade = pow(max(fade, 0.000001), fd.y);
     var feather = 1.0;
-    if m.effects.x > 0.0 {
+    if fx.x > 0.0 {
         let size = vec2<i32>(textureDimensions(scene_depth));
         let pixel = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), size - 1);
         let depth = textureLoad(scene_depth, pixel, 0);
@@ -868,13 +946,13 @@ fn effects(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec
             let scene_distance = near * far / (near + depth * (far - near));
             let here = near * far / (near + in.clip.z * (far - near));
             let behind = (scene_distance - here) * along / max(here, 0.0001);
-            feather = pow(clamp(behind / m.effects.x, 0.0001, 1.0), m.effects.y);
+            feather = pow(clamp(behind / fx.x, 0.0001, 1.0), fx.y);
         }
     }
     opacity *= fresnel * fade * feather;
-    var rgb = c.rgb * tint.rgb * m.effects.z;
+    var rgb = c.rgb * tint.rgb * fx.z;
     let f = fog(in.world);
-    if (m.info.z & ADDITIVE) != 0u {
+    if (info_z & ADDITIVE) != 0u {
         rgb *= 1.0 - f.a;
     } else {
         rgb = mix(rgb, f.rgb, f.a);

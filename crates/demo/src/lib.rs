@@ -121,18 +121,33 @@ impl Demo {
         let classes: HashSet<&str> = ["CCSPlayerPawn", "CCSPlayerController"].into_iter().chain(HELD).chain(WEAPONS).collect();
         let (mut gloves, mut view) = (None, None);
         let mut pawn_keys: Option<PawnKeys> = None;
+        let mut weapon_def_keys: std::collections::HashMap<String, Option<u64>> = std::collections::HashMap::new();
+        let mut cached_pawn: Option<i32> = None;
         self.parser.run_to_end_filtered(&classes, |ctx| {
             let tick = ctx.tick();
             if tick < from || tick > to {
                 return;
             }
             let keys = pawn_keys.get_or_insert_with(|| PawnKeys::resolve(ctx));
-            let Some((_, pawn)) = ctx.entities().iter().find(|(_, e)| {
-                e.class_name.as_ref() == "CCSPlayerPawn" && e.get_handle(keys.controller).and_then(|h| ctx.entities().get_by_handle(h)).is_some_and(|c| c.get_u64(keys.steamid) == Some(steamid))
-            }) else {
+            let is_thrower = |e: &awpy::Entity| {
+                e.class_name.as_ref() == "CCSPlayerPawn"
+                    && e.get_handle(keys.controller)
+                        .and_then(|h| ctx.entities().get_by_handle(h))
+                        .is_some_and(|c| c.get_u64(keys.steamid) == Some(steamid))
+            };
+            let pawn = cached_pawn
+                .and_then(|idx| ctx.entities().get(idx))
+                .filter(|e| is_thrower(e))
+                .or_else(|| {
+                    let (idx, e) = ctx.entities().iter().find(|(_, e)| is_thrower(e))?;
+                    cached_pawn = Some(idx);
+                    Some(e)
+                });
+            let Some(pawn) = pawn else {
                 return;
             };
-            let held = pawn.get_handle(keys.weapon).and_then(|h| ctx.entities().get_by_handle(h)).filter(|w| HELD.contains(&w.class_name.as_ref())).and_then(|w| {
+            let active_weapon = pawn.get_handle(keys.weapon).and_then(|h| ctx.entities().get_by_handle(h));
+            let held = active_weapon.filter(|w| HELD.contains(&w.class_name.as_ref())).and_then(|w| {
                 let s = ctx.serializers().get(w.class_name.as_ref())?;
                 let flag = |name: &str| matches!(w.get_by_name(name, s), Some(awpy::FieldValue::Bool(true)));
                 let strength = match w.get_by_name("m_flThrowStrength", s) {
@@ -141,9 +156,17 @@ impl Demo {
                 };
                 Some(Held { pin: flag("m_bPinPulled"), strength, jump_throw: flag("m_bJumpThrow") })
             });
-            let item = pawn.get_handle(keys.weapon).and_then(|h| ctx.entities().get_by_handle(h)).and_then(|w| {
-                let key = ctx.serializers().get(w.class_name.as_ref())?.resolve_field_key("m_AttributeManager.m_Item.m_iItemDefinitionIndex");
-                item_name(w.get_i64(key))
+            let item = active_weapon.and_then(|w| {
+                let class = w.class_name.as_ref();
+                let key = match weapon_def_keys.get(class) {
+                    Some(&k) => k,
+                    None => {
+                        let k = ctx.serializers().get(class).and_then(|s| s.resolve_field_key("m_AttributeManager.m_Item.m_iItemDefinitionIndex"));
+                        weapon_def_keys.insert(class.to_string(), k);
+                        k
+                    }
+                }?;
+                item_name(w.get_i64(Some(key)))
             });
             if view.is_none() {
                 gloves = glove_name(pawn.get_i64(keys.gloves));
@@ -473,5 +496,34 @@ pub fn glove_name(index: i64) -> Option<&'static str> {
 
 /// A scene file's text with a sample a line: a track is a thousand samples, which pretty-printed is a line a number.
 pub fn scene_text(scene: &Scene) -> String {
-    serde_json::to_string(scene).expect("a scene serializes").replace("{\"t\":", "\n  {\"t\":").replace("\"throws\":[{", "\n \"throws\":[{").replace("\"player\":{", "\n \"player\":{").replace("\"flight\":[", "\n \"flight\":[").replace("\"samples\":[", "\n \"samples\":[") + "\n"
+    let raw = serde_json::to_string(scene).expect("a scene serializes");
+    let mut out = String::with_capacity(raw.len() + raw.len() / 16 + 1);
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &raw[i..];
+        let matched = if rest.starts_with("{\"t\":") {
+            Some(("\n  {\"t\":", 5))
+        } else if rest.starts_with("\"throws\":[{") {
+            Some(("\n \"throws\":[{", 11))
+        } else if rest.starts_with("\"player\":{") {
+            Some(("\n \"player\":{", 10))
+        } else if rest.starts_with("\"flight\":[") {
+            Some(("\n \"flight\":[", 10))
+        } else if rest.starts_with("\"samples\":[") {
+            Some(("\n \"samples\":[", 11))
+        } else {
+            None
+        };
+        if let Some((rep, len)) = matched {
+            out.push_str(rep);
+            i += len;
+        } else {
+            let ch = rest.chars().next().expect("valid utf8");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out.push('\n');
+    out
 }

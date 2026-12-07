@@ -146,6 +146,7 @@ impl Sandbox {
     pub fn after_first_frame(&mut self, map: &Map, wake: Arc<dyn Fn() + Send + Sync>) {
         self.wake = Some(wake.clone());
         self.shown_bytes = map.gpu_bytes;
+        self.resident.shared = Some(map.shared());
         self.build_collider();
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -278,7 +279,8 @@ impl Sandbox {
         // room for it first, so the maps on the GPU stay within the budget while it loads
         let path = crate::pack_path(Some(&name));
         self.resident.make_room(resident::expected_bytes(&path), map.gpu_bytes);
-        let receive = resident::load(&gpu.device, &gpu.queue, path, self.cameras.get(&name).copied(), self.wake.clone());
+        let shared = self.resident.shared.get_or_insert_with(|| map.shared()).clone();
+        let receive = resident::load(&gpu.device, &gpu.queue, path, self.cameras.get(&name).copied(), Some(shared), self.wake.clone());
         self.loading = Some((name, receive));
     }
 

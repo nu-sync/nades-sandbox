@@ -2239,3 +2239,73 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
   the floor on both open sides), and the fall at Nuke's hut, Inferno and Dust II's B boxes.
 - **Checks:** `fire.rs`'s tests (a ledge the fire sees over, a floor too wide to see past, a 240-unit drop, stairs);
   `tests/fixture.rs` unchanged and passing.
+
+## S71 · Architecture and computation-cost refactor (GPU pipeline, BVH v2, video/MCP, Linux/Vulkan)
+
+- **Why:** an end-to-end architecture and cost audit found the main running costs in six places: (1) 1080p60 video
+  encoding and NV12 readback (`libx264` CPU saturation, padded readback row-stride copies, redundant render passes, and
+  re-rendering identical static-hold frames), (2) shader and render-graph overhead (unshared WGSL pipelines across
+  resident maps, CPU viewmodel skinning and per-frame flash icosphere allocation, full-screen smoke passes and
+  redundant post-processing targets), (3) BVH v1 heap-allocated build and pointer-chasing ray traversal plus
+  unspecialized voxel/smoke/fire/camera loops, (4) MCP metadata re-reads and extra IPC roundtrips, (5) Pack v3
+  re-packing / demo parsing overhead, and (6) macOS-only assumptions blocking cloud Linux GPU deployment.
+- **Kept as invariants:** 60 fps default on `lineup_render`, `libx264` default encoder, Pack Format v3 compatibility
+  (existing local packs read unchanged), and start-up budget (simulation stays off the first frame).
+- **Changed:**
+  - **Linux/Vulkan readiness & regressions:** enabled `wgpu` `"vulkan"` feature; added Linux `/proc/self/status`
+    footprint reader and `#[cfg(unix)]` `getrusage` CPU accounting; routed MCP cache through `nades_config::cache_dir()`;
+    raised control stdin line cap from 64 KiB to 16 MiB; guarded `SceneState::simulate` on `collider.built()` +
+    non-blocking `get()` to remove a cold-collider rayon deadlock; cleaned packer temp export dirs after compression;
+    switched `just video` / `just demo-video` to `NADES_RAW_FRAMES=nv12`.
+  - **GPU renderer & shaders (`crates/render`, `crates/sandbox`):** compute NV12 encoder (`yuv.wgsl`, 8×8 shared memory,
+    packed 4-byte-aligned 1D storage buffer eliminating 1080p readback padding copies and workgroup-gating crosshair
+    overlay — 0 bytes differing across all 24 `nv12_vs_ffmpeg` cases); compute luminance + single-workgroup tree
+    reduction, fixed-exposure skip, bloom target aliasing onto dead downsample levels (−33% bloom VRAM), zero-copy
+    0-smoke composite bypass; dynamic-offset multi-sample smoke with conservative screen-space scissor; zero-copy
+    material indexing, early alpha discard, precomputed sky trig/ambient, and per-slot probe ranges (`slot_probes`);
+    merged HUD into the present pass; fused still renders into 1 submission; dropped `Staged::sight` before the video
+    frame loop (~200 MB); moved viewmodel skinning to a vertex shader (`SkinnedVertex` + `vm_joints`) and `flash_star`
+    to static lazily built instanced meshes; extracted `SharedPipelines` (`SharedPost`, `SharedSmoke`, `SharedThrow`)
+    so resident background maps reuse compiled pipelines without recompiling WGSL modules.
+  - **BVH v2, effects, smoke/fire & camera (`crates/scene`, `crates/effects`, `crates/sandbox`):** bumped `<packs>/trees/`
+    cache to `TREE_VERSION = 2` (128 B header, 64 B cache-line-aligned sibling pairs `(2k, 2k+1)`, flat-array builder
+    with zero tree-node heap allocs, `PreparedRay` with pre-push slab culling, deferred `sqrt`, early-out `any_hit`);
+    specialized axis-aligned 2D watertight voxelization (`pad == 0.0` direct cell writes, bit-identical); early-stopping
+    smoke Dijkstra with 4 KiB visited bitset and 6-bit corner solidity mask; fire spacing check hoisted ahead of wall/drop
+    raycasts; direct bucket-order smoke fill, brick-range shell bitsets, bounded `voxel_light` & ping-pong `blur3_into`;
+    upper-bound early termination in `standing_view`; parallelized lineup chase sampling, smoothing, clearance shifts,
+    and sequence audit; zero-alloc 128-bit `sim::key`.
+  - **Video memoization, hardware encoder tier & MCP (`crates/control`, `crates/mcp`, `crates/sandbox`):** static-hold
+    frame memoization in `offscreen.rs` (reusing packed stream bytes when camera, time, overlays, and effects are static);
+    opt-in `encoder: "hardware"` tier (`hevc_videotoolbox` on macOS, `h264_nvenc` on Linux/Windows) alongside default
+    `x264`; `(path, len, mtime)`-keyed pack metadata cache in MCP `preflight`/`list_maps`; removed redundant `GetState`
+    in `status_with_state`; same-mount `rename` before `copy + remove`.
+  - **Packer & `nades-demo` (`crates/source2`, `crates/packer`, `crates/demo`):** cached VPK archive handles with
+    `read_exact_at` / `seek_read`, single shared `Arc<Vpk>` per pack run, Pack v3-compatible canonical texture dedupe,
+    dropped unused shadow mips `1..`, direct unpadded VTEX mip decode, parallelized viewmodel rounds & hoisted DMX
+    channel conversion; cached thrower pawn index and weapon-field key in `Demo::scene`, `skip_serializing_if` on
+    standing `PlayerSample::eye`.
+- **Measured** (alternated against `main` `7d356cb` on macOS, `n = 5` pairs except resident `n = 3`, medians):
+  - `bench/video.py` 1080p60 `libx264` (`de_mirage` smoke, 1239 frames, load 7.8–13.6): `record` 1.12 s → 0.87 s (−22.3%),
+    `wait` 0.26 s → 0.19 s (−26.9%), `convert` 0.08 s → 0.00 s (−100%), renderer CPU 3.4 s → 2.7 s (−20.6%), renderer
+    peak footprint 1,288 MB → 1,160 MB (−128 MB / −9.9%), MP4 22.8 MB → 22.8 MB, call wall 3.75 s → 3.87 s (median
+    pairwise diff −0.02 s; `libx264` backpressure dominates wall time at ~45 CPU-s).
+  - Renderer-only 1080p60 NV12 → `/dev/null` (load 36–39): 2.474 s → 1.790 s (**−27.6%**, ~692 fps render rate).
+  - Opt-in hardware HEVC (`encoder: "hardware"`, `hevc_videotoolbox`) vs baseline `libx264` (1080p60 MCP `lineup_render`,
+    load 21.5–26.6): encoder CPU 38.4 s → 0.7 s (**−98.2%**), renderer CPU 3.18 s → 1.86 s (−41.6%), total CPU 41.6 s →
+    2.56 s (**−93.8%**), peak footprint 1,293 MB → 1,070 MB (−223 MB / −17.2%), MP4 22.8 MB → 15.5 MB (−32.0%), wall
+    3.53 s → 4.10 s (+16.2%).
+  - Offscreen stills & `--report` (load 33.8–36.3): `--report` (4 grenades, Mirage) 14 ms → 13 ms (−6.4%); 1080p 16×
+    smoke still 100 ms → 94 ms (−5.5%); 4K 16× smoke still 187 ms → 166 ms (−11.3%).
+  - `--bench-offscreen` 2880×1800 GPU frame time (load 17.9–19.0): map-only 3.003 ms → 2.814 ms (−6.3%), smoke in view
+    4.367 ms → 4.262 ms (−2.4%).
+  - Resident 7-map loading (`--bench-maps all:2`, `n = 3`, load 13.5 → 12.6): settled 523.0 ms → 488.3 ms (−6.6%),
+    background open sum 409.3 ms → 376.3 ms (−8.1%), peak footprint 5,640.6 MB → 5,524.7 MB (−115.9 MB).
+  - Startup guard (`--exit-after-first-frame`, `de_cache`, load 32.7): `frame:presented` 124.9 ms → 130.0 ms (+5.0 ms,
+    within load noise and SPEC.md §9 budget).
+  - Visual parity (1280×720 across smoke, molotov, flash, HE on Mirage/Anubis + GPU-skinned POV): mean RGB diff
+    0.0026–0.0062/255 (≥99.96% pixels within ±2).
+- **Checks:** `cargo clippy --release --workspace --all-targets -- -D warnings`, `just check-windows`, `just format-check`,
+  `nv12_vs_ffmpeg`, workspace unit/integration tests + ignored local pack/BVH/GPU tests, and `nades-mcp --example verify`
+  (all 60+ live-window checks) passing.
+

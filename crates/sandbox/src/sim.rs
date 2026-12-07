@@ -68,13 +68,53 @@ pub fn physics_throw(t: &SceneThrow) -> nades_physics::Throw {
     }
 }
 
-/// What a throw's simulation depends on: everything but its start and label.
-pub fn key(t: &SceneThrow) -> String {
-    // a track's flight is the throw's when it has one (its ends say which); the rest says whose track the built throw
-    // carries
-    let ends = |f: &[[f64; 4]]| (f.len(), f.first().map(|r| r.map(f64::to_bits)), f.last().map(|r| r.map(f64::to_bits)));
-    let track = t.player.as_ref().map(|p| (ends(&p.flight), p.samples.len(), p.span().map(|(a, b)| (a.to_bits(), b.to_bits())), &p.name, p.side));
-    format!("{:?}", (t.grenade, t.feet.map(f64::to_bits), t.pitch.to_bits(), t.yaw.to_bits(), t.crouch, t.movement, t.click, t.speed.map(f64::to_bits), track))
+/// What a throw's simulation depends on: everything but its start and label, hashed into 128 bits with zero heap
+/// allocations per frame.
+pub fn key(t: &SceneThrow) -> [u64; 2] {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
+    let mut feed = |v: u64| {
+        h1 = (h1 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = (h2 ^ v.rotate_left(29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    };
+    feed(t.grenade as u64);
+    for c in t.feet {
+        feed(c.to_bits());
+    }
+    feed(t.pitch.to_bits());
+    feed(t.yaw.to_bits());
+    feed(u64::from(t.crouch));
+    feed(t.movement as u64);
+    feed(t.click as u64);
+    feed(t.speed.map_or(u64::MAX, f64::to_bits));
+    if let Some(p) = &t.player {
+        feed(1);
+        feed(p.flight.len() as u64);
+        if let Some(first) = p.flight.first() {
+            for c in first {
+                feed(c.to_bits());
+            }
+        }
+        if let Some(last) = p.flight.last() {
+            for c in last {
+                feed(c.to_bits());
+            }
+        }
+        feed(p.samples.len() as u64);
+        if let Some((a, b)) = p.span() {
+            feed(a.to_bits());
+            feed(b.to_bits());
+        }
+        if let Some(name) = &p.name {
+            for b in name.as_bytes() {
+                feed(u64::from(*b));
+            }
+        }
+        feed(p.side.map_or(u64::MAX, |s| s as u64));
+    } else {
+        feed(0);
+    }
+    [h1, h2]
 }
 
 /// The thrower's eye as they set up the throw: their feet, 64 up standing, 46 crouched.

@@ -23,8 +23,6 @@ pub struct Staged {
     pub targets: Targets,
     pub placed: Vec<Placed>,
     pub collider: Option<nades_scene::collider::Collider>,
-    /// What the map draws, as a collider, for a scripted shot's camera (S36); built only for one.
-    pub sight: Option<nades_scene::collider::Collider>,
     /// The throw whose tracked player the next frames look through: what they hold is drawn in their hands.
     pub pov: Option<usize>,
 }
@@ -77,7 +75,7 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
         let arcs: Vec<_> = placed.iter().enumerate().map(|(k, (b, _))| b.arc(strong == Some(k))).collect();
         map.throw.set_arcs(&gpu.device, &arcs);
     }
-    Ok(Staged { gpu, map, targets, placed, collider, sight: None, pov: None })
+    Ok(Staged { gpu, map, targets, placed, collider, pov: None })
 }
 
 /// What a throw did, as one JSON line.
@@ -106,14 +104,13 @@ fn view_camera(s: &Staged, view: ViewName, k: usize, t: f64) -> Result<Eye> {
     Ok(views::of(&camera))
 }
 
-/// Draws `t` of the staged scene from `eye`, its smokes averaged over the jittered frames a still view takes. A
-/// device's first draws bloom unlike its later ones (S41), and a smoke's samples no longer run the bloom sixteen times
-/// over (S46): the picture is drawn [`WARM_UP`] times before the one kept, as a video's first frame is.
+#[cfg(test)]
 fn draw(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32) {
+    let mut encoder = draw_into(s, eye, t, material_seconds, nades_render::smoke::ACCUMULATE, None);
     for _ in 0..WARM_UP {
-        draw_with(s, eye, t, material_seconds, 1, None);
+        s.map.render_post(&mut encoder, &s.targets);
     }
-    draw_with(s, eye, t, material_seconds, nades_render::smoke::ACCUMULATE, None);
+    s.gpu.queue.submit([encoder.finish()]);
 }
 
 /// Draws `t` from `eye`, a smoke averaged over `samples` jittered frames.
@@ -122,11 +119,9 @@ fn draw_with(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: 
     s.gpu.queue.submit([encoder.finish()]);
 }
 
-/// Records `t` from `eye`, a smoke averaged over `samples` jittered frames, and returns the frame's last commands
-/// unsubmitted, for the caller's own passes to follow in the same submission. Only the smoke's pass differs from one
-/// sample to the next, so the scene is drawn once, and the exposure and bloom once after the last sample (S46). A
-/// sample's values go through the queue, which every command buffer of a submission reads alike: each sample but the
-/// last is submitted here.
+/// Records `t` from `eye`, a smoke averaged over `samples` jittered frames, and returns the commands unsubmitted, for
+/// the caller's own passes to follow in the same submission. All smoke samples use dynamic uniform offsets so the
+/// entire frame (scene + all samples + exposure/bloom) goes in one command encoder and one submission.
 fn draw_into(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: u32, lineup_flash: Option<usize>) -> wgpu::CommandEncoder {
     let size = s.targets.size();
     let samples = if sim::smoking(&s.placed, t) { samples.max(1) } else { 1 };
@@ -134,14 +129,7 @@ fn draw_into(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: 
     s.map.ready_clouds(&s.gpu.device, &mut s.targets);
     let mut encoder = s.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
     s.map.render_scene(&s.gpu.queue, &mut encoder, &s.targets, eye, material_seconds, &effects);
-    for k in 0..samples {
-        if k > 0 {
-            s.gpu.queue.submit([encoder.finish()]);
-            encoder = s.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("smoke sample") });
-            s.map.composite.set_sample(k);
-        }
-        s.map.render_composite(&s.gpu.queue, &mut encoder, &s.targets, eye, k);
-    }
+    s.map.render_composite_samples(&s.gpu.queue, &mut encoder, &s.targets, eye, 0, samples);
     s.map.render_post(&mut encoder, &s.targets);
     encoder
 }
@@ -179,15 +167,17 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     // through a tracked player's eye: what they hold in their hands, and the frame carries what they hold down
     let through = (shot.setpos.is_none() && shot.view == Some(ViewName::Player)).then_some(k).filter(|k| s.placed[*k].0.throw.player.is_some());
     s.pov = through;
-    draw(&mut s, &eye, shot.time, 0.0);
+    // warm up post-processing on a fresh device (S41), then render final scene + all smoke samples + present + HUD in one submission
+    let mut encoder = draw_into(&mut s, &eye, shot.time, 0.0, nades_render::smoke::ACCUMULATE, None);
+    for _ in 0..WARM_UP {
+        s.map.render_post(&mut encoder, &s.targets);
+    }
     let active = sim::active(&s.placed, shot.time);
     let rects = through.map(|k| sim::hud(&s.placed, k, shot.time, shot.size, true)).unwrap_or_default();
     let mut hud = (!rects.is_empty()).then(|| nades_render::hud::Hud::new(&s.gpu.device, crate::OFFSCREEN_FORMAT));
-    crate::write_frame_with(&s.gpu, &s.map, &s.targets, shot.size, shot.out, &mut |encoder, target| {
-        if let Some(hud) = &mut hud {
-            hud.draw(&s.gpu.device, &s.gpu.queue, encoder, target, shot.size, &rects);
-        }
-    })?;
+    let hud_verts = hud.as_mut().and_then(|h| h.prepare(&s.gpu.device, &s.gpu.queue, shot.size, &rects));
+    let hud_draw = hud.as_ref().zip(hud_verts);
+    crate::write_frame_into(&s.gpu, &s.map, &s.targets, encoder, shot.size, shot.out, hud_draw)?;
     eprintln!("{}: {} at {:.2} s, {} throws, showing {}", shot.out.display(), scene.map, shot.time, s.placed.len(), if active.is_empty() { "no effect".into() } else { active.join(", ") });
     // the file is written and the process ends when this returns (main): tearing the device, the map and the
     // colliders down took 10 ms more of every still
@@ -281,7 +271,7 @@ pub fn crosshair(pixels: &mut [u8], width: u32, height: u32, channels: usize) {
 }
 
 /// The process's CPU time so far, user and system, every thread.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn cpu_seconds() -> Option<f64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage fills the rusage it is given and reports failure with -1
@@ -290,7 +280,7 @@ fn cpu_seconds() -> Option<f64> {
     Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(unix))]
 fn cpu_seconds() -> Option<f64> {
     None
 }
@@ -381,7 +371,7 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
             let sight = sight.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)).map_err(|e| eprintln!("sight: {e:#} (the shot keeps clear of the map's physics only)")).ok();
             let planned = sight.as_ref().map(|sight| crate::shot::Shot::new(&moves, &placed, start, Some(sight)));
             let audit = planned.as_ref().zip(sight.as_ref()).map(|(shot, sight)| shot.audit(sight, fps));
-            (sight, planned, audit)
+            (planned, audit)
         })
     });
     let sight_free_until = shot.as_ref().map_or(0.0, crate::shot::Shot::sight_free_until);
@@ -441,142 +431,237 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     // the frames drawn and waiting to be read, oldest first: number, readback, submission, whether it shows the crosshair
     let mut pending: std::collections::VecDeque<(u32, usize, wgpu::SubmissionIndex, bool)> = Default::default();
     let mut writing_stills = Vec::new();
-    for frame in 0..frames + AHEAD as u32 - 1 {
-        let drawn = (frame < frames).then(|| -> Result<_> {
-            let elapsed = f64::from(frame) / f64::from(request.fps);
-            if sighting.as_ref().is_some_and(|thread| thread.is_finished() || elapsed >= sight_free_until) {
-                let waiting = Instant::now();
-                sighted(sighting.take().expect("the sight's thread"), &mut s, &mut shot, &request)?;
-                setup.push(StageTime { stage: "sight: the wait for the shot planned against what the map draws, and audited (on its own thread from the stage on)".into(), ms: ms(waiting) });
-            }
-            let began = Instant::now();
-            let t = shot.as_ref().map_or(request.start_seconds + elapsed, |shot| shot.scene_time(elapsed));
-            let aiming = shot.as_ref().is_some_and(|shot| shot.crosshair(elapsed));
-            let lineup_flash = shot.as_ref().and_then(|shot| shot.lineup_throw(elapsed));
-            let eye = match (&mut shot, request.camera_at(elapsed)) {
-                (Some(shot), _) => views::of(&shot.camera(elapsed, &s.placed, s.collider.as_ref())),
-                (None, Some(camera)) => {
-                    let mut live = crate::camera::Camera::bench();
-                    live.set_pose(&camera);
-                    live.view()
-                }
-                (None, None) => view_camera(&s, view, request.throw.unwrap_or(0), t)?,
-            };
-            // through a tracked player's eye: what they hold is in their hands, and the frame carries the crosshair and
-            // what they hold down
-            s.pov = match &shot {
-                Some(shot) => shot.player(elapsed),
-                None => (request.camera_keyframes.is_empty() && view == ViewName::Player).then(|| request.throw.unwrap_or(0)),
-            };
-            let rects = s.pov.map(|k| sim::hud(&s.placed, k, t, (width, height), true)).unwrap_or_default();
-            camera_ms.push(ms(began));
-            let recording = Instant::now();
-            // a device's first two draws bloom a little unlike every later one (up to 28 levels in 0.5% of the pixels, S41):
-            // the first frame is drawn a few times over before the one kept
-            for _ in 0..if frame == 0 { WARM_UP } else { 0 } {
-                draw_with(&mut s, &eye, t, elapsed as f32, samples, lineup_flash);
-            }
-            let mut encoder = draw_into(&mut s, &eye, t, elapsed as f32, samples, lineup_flash);
-            let slot = frame as usize % AHEAD;
-            let (buffer, _, _) = &readbacks[slot];
-            {
-                let target = output.create_view(&Default::default());
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("video present"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(crate::CLEAR), store: wgpu::StoreOp::Store } })],
-                    ..Default::default()
-                });
-                s.map.present(&mut pass, &s.targets);
-            }
-            if let Some(hud) = &mut hud {
-                hud.draw(&s.gpu.device, &s.gpu.queue, &mut encoder, &output.create_view(&Default::default()), (width, height), &rects);
-            }
-            let rgba_into = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer| {
-                encoder.copy_texture_to_buffer(output.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(height) } }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
-            };
-            let still = still_readbacks.get(slot).filter(|_| still_at(frame));
-            match &nv12 {
-                Some(nv12) => {
-                    nv12.encode(&mut encoder, buffer, aiming);
-                    if let Some((buffer, _, _)) = still {
-                        rgba_into(&mut encoder, buffer);
-                    }
-                }
-                None => rgba_into(&mut encoder, buffer),
-            }
-            let submitted = s.gpu.queue.submit([encoder.finish()]);
-            for (buffer, mapped, _) in std::iter::once(&readbacks[slot]).chain(still) {
-                let mapped = mapped.clone();
-                buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| { let _ = mapped.send(result); });
-            }
-            record_ms.push(ms(recording));
-            Ok((frame, slot, submitted, aiming))
-        }).transpose()?;
-        pending.extend(drawn);
-        if pending.len() < AHEAD && frame < frames {
-            continue;
+    // Static-hold frame memoization: consecutive identical non-smoke frames (Spot, Aim, AimPoint, Throw holds) reuse
+    // the already-encoded bytes of the previous frame with zero GPU render, NV12 compute or readback.
+    #[derive(PartialEq, Eq)]
+    struct FrameKey {
+        eye: [u32; 3],
+        rot: [u32; 4],
+        fov: u32,
+        t: u64,
+        aiming: bool,
+        lineup_flash: Option<usize>,
+        pov: Option<usize>,
+        rects_hash: u64,
+    }
+    let mut last_key: Option<FrameKey> = None;
+    let mut cached_bytes: Vec<u8> = Vec::new();
+    let mut next_slot: usize = 0;
+    let drain_one = |device: &wgpu::Device,
+                     item: (u32, usize, wgpu::SubmissionIndex, bool),
+                     save_cache: bool,
+                     cached_bytes: &mut Vec<u8>,
+                     stream: &mut std::fs::File,
+                     writing_stills: &mut Vec<std::thread::JoinHandle<Result<()>>>,
+                     wait_ms: &mut Vec<f64>,
+                     convert_ms: &mut Vec<f64>,
+                     stills_ms: &mut Vec<f64>,
+                     write_ms: &mut Vec<f64>|
+     -> Result<()> {
+        let (done, slot, submitted, aiming) = item;
+        let (buffer, _, mapped) = &readbacks[slot];
+        let waiting = Instant::now();
+        device.poll(wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(std::time::Duration::from_secs(10)) })?;
+        mapped.recv_timeout(std::time::Duration::from_secs(1)).context("frame mapping timed out")??;
+        let here: Vec<&str> = stills.iter().filter(|(at, _)| (*at).min(frames - 1) == done).map(|(_, path)| *path).collect();
+        let still = still_readbacks.get(slot).filter(|_| !here.is_empty());
+        if let Some((_, _, mapped)) = still {
+            mapped.recv_timeout(std::time::Duration::from_secs(1)).context("still mapping timed out")??;
         }
-        if let Some((done, slot, submitted, aiming)) = pending.pop_front() {
-            let (buffer, _, mapped) = &readbacks[slot];
-            let waiting = Instant::now();
-            s.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(std::time::Duration::from_secs(10)) })?;
-            mapped.recv_timeout(std::time::Duration::from_secs(1)).context("frame mapping timed out")??;
-            let here: Vec<&str> = stills.iter().filter(|(at, _)| (*at).min(frames - 1) == done).map(|(_, path)| *path).collect();
-            let still = still_readbacks.get(slot).filter(|_| !here.is_empty());
-            if let Some((_, _, mapped)) = still {
-                mapped.recv_timeout(std::time::Duration::from_secs(1)).context("still mapping timed out")??;
+        wait_ms.push(ms(waiting));
+        let converting = Instant::now();
+        let rows = buffer.slice(..).get_mapped_range()?;
+        // the frame as RGBA with its crosshair: what a still shows, and the stream when it is not NV12
+        let rgba_of = |rows: &[u8]| {
+            let mut rgba = unpadded(rows, row, packed);
+            if aiming {
+                crosshair(&mut rgba, width, height, 4);
             }
-            wait_ms.push(ms(waiting));
-            let converting = Instant::now();
-            let rows = buffer.slice(..).get_mapped_range()?;
-            // the frame as RGBA with its crosshair: what a still shows, and the stream when it is not NV12
-            let rgba_of = |rows: &[u8]| {
-                let mut rgba = unpadded(rows, row, packed);
-                if aiming {
-                    crosshair(&mut rgba, width, height, 4);
-                }
-                rgba
-            };
-            // the rows go to the encoder as they are; a copy only for the crosshair, a still or padded rows
-            let (copy, still_rgba) = match (&nv12, still) {
-                (Some(_), still) => {
-                    let still_rgba = still.map(|(buffer, _, _)| -> Result<_> {
+            rgba
+        };
+        // the rows go to the encoder as they are; a copy only for the crosshair, a still or padded rows
+        let (copy, still_rgba) = match (&nv12, still) {
+            (Some(_), still) => {
+                let still_rgba = still
+                    .map(|(buffer, _, _)| -> Result<_> {
                         let rgba = rgba_of(&buffer.slice(..).get_mapped_range()?);
                         buffer.unmap();
                         Ok(rgba)
-                    }).transpose()?;
-                    ((stream_row != stream_packed).then(|| unpadded(&rows, stream_row, stream_packed)), still_rgba)
+                    })
+                    .transpose()?;
+                ((stream_row != stream_packed).then(|| unpadded(&rows, stream_row, stream_packed)), still_rgba)
+            }
+            (None, _) => ((aiming || !here.is_empty() || format == Frames::Png || row != packed).then(|| rgba_of(&rows)), None),
+        };
+        let bytes: &[u8] = copy.as_deref().unwrap_or(&rows);
+        convert_ms.push(ms(converting));
+        let stilling = Instant::now();
+        // PNG encoding is a third of a second a still: off this thread, so the frames keep flowing
+        let mut still_rgba = still_rgba;
+        let n_here = here.len();
+        for (idx, still) in here.into_iter().enumerate() {
+            let rgba = if nv12.is_some() {
+                if idx + 1 == n_here {
+                    still_rgba.take().context("a still's frame was not read")?
+                } else {
+                    still_rgba.clone().context("a still's frame was not read")?
                 }
-                (None, _) => ((aiming || !here.is_empty() || format == Frames::Png || row != packed).then(|| rgba_of(&rows)), None),
-            };
-            let bytes: &[u8] = copy.as_deref().unwrap_or(&rows);
-            convert_ms.push(ms(converting));
-            let stilling = Instant::now();
-            // PNG encoding is a third of a second a still: off this thread, so the frames keep flowing
-            for still in here {
-                let rgba = if nv12.is_some() { still_rgba.clone().context("a still's frame was not read")? } else { bytes.to_vec() };
-                let still = still.to_string();
-                writing_stills.push(std::thread::spawn(move || -> Result<()> {
-                    std::fs::write(&still, crate::png_of(&rgb_of_rgba(&rgba, width), width, height)?).with_context(|| format!("writing {still}"))
-                }));
-            }
-            stills_ms.push(ms(stilling));
-            let writing = Instant::now();
-            if format == Frames::Png {
-                stream.write_all(&crate::png_of(&rgb_of_rgba(bytes, width), width, height)?)?;
             } else {
-                stream.write_all(bytes)?;
-            }
-            write_ms.push(ms(writing));
-            drop(rows);
-            buffer.unmap();
-            eprintln!("{}", serde_json::json!({"event":"video_progress", "frames":done + 1, "total":frames}));
+                bytes.to_vec()
+            };
+            let still = still.to_string();
+            writing_stills.push(std::thread::spawn(move || -> Result<()> {
+                std::fs::write(&still, crate::png_of(&rgb_of_rgba(&rgba, width), width, height)?).with_context(|| format!("writing {still}"))
+            }));
         }
+        stills_ms.push(ms(stilling));
+        let writing = Instant::now();
+        if format == Frames::Png {
+            let png = crate::png_of(&rgb_of_rgba(bytes, width), width, height)?;
+            stream.write_all(&png)?;
+            if save_cache {
+                *cached_bytes = png;
+            }
+        } else {
+            stream.write_all(bytes)?;
+            if save_cache {
+                cached_bytes.clear();
+                cached_bytes.extend_from_slice(bytes);
+            }
+        }
+        write_ms.push(ms(writing));
+        drop(rows);
+        buffer.unmap();
+        eprintln!("{}", serde_json::json!({"event":"video_progress", "frames":done + 1, "total":frames}));
+        Ok(())
+    };
+    for frame in 0..frames {
+        let elapsed = f64::from(frame) / f64::from(request.fps);
+        if sighting.as_ref().is_some_and(|thread| thread.is_finished() || elapsed >= sight_free_until) {
+            let waiting = Instant::now();
+            sighted(sighting.take().expect("the sight's thread"), &s, &mut shot, &request)?;
+            setup.push(StageTime { stage: "sight: the wait for the shot planned against what the map draws, and audited (on its own thread from the stage on)".into(), ms: ms(waiting) });
+        }
+        let began = Instant::now();
+        let t = shot.as_ref().map_or(request.start_seconds + elapsed, |shot| shot.scene_time(elapsed));
+        let aiming = shot.as_ref().is_some_and(|shot| shot.crosshair(elapsed));
+        let lineup_flash = shot.as_ref().and_then(|shot| shot.lineup_throw(elapsed));
+        let eye = match (&mut shot, request.camera_at(elapsed)) {
+            (Some(shot), _) => views::of(&shot.camera(elapsed, &s.placed, s.collider.as_ref())),
+            (None, Some(camera)) => {
+                let mut eye = Eye::from_setpos(camera.position, camera.pitch_degrees, camera.yaw_degrees, camera.eye_height_units);
+                eye.fov_y = camera.vertical_fov_degrees.to_radians();
+                eye
+            }
+            (None, None) => view_camera(&s, view, request.throw.unwrap_or(0), t)?,
+        };
+        // through a tracked player's eye: what they hold is in their hands, and the frame carries the crosshair and
+        // what they hold down
+        s.pov = match &shot {
+            Some(shot) => shot.player(elapsed),
+            None => (request.camera_keyframes.is_empty() && view == ViewName::Player).then(|| request.throw.unwrap_or(0)),
+        };
+        let rects = s.pov.map(|k| sim::hud(&s.placed, k, t, (width, height), true)).unwrap_or_default();
+        camera_ms.push(ms(began));
+        let rects_hash = rects.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, r| {
+            [
+                u64::from(r.at[0].to_bits()),
+                u64::from(r.at[1].to_bits()),
+                u64::from(r.at[2].to_bits()),
+                u64::from(r.at[3].to_bits()),
+                u64::from(r.color[0]),
+                u64::from(r.color[1]),
+                u64::from(r.color[2]),
+                u64::from(r.alpha.to_bits()),
+            ]
+            .into_iter()
+            .fold(h, |acc, v| (acc ^ v).wrapping_mul(0x0000_0100_0000_01b3))
+        });
+        let smoke_active = s.placed.iter().any(|(b, start)| b.stage.cloud.is_some() && t >= b.detonates_at(*start));
+        let key = FrameKey {
+            eye: eye.eye.to_array().map(f32::to_bits),
+            rot: eye.rotation.to_array().map(f32::to_bits),
+            fov: eye.fov_y.to_bits(),
+            t: t.to_bits(),
+            aiming,
+            lineup_flash,
+            pov: s.pov,
+            rects_hash,
+        };
+        if !smoke_active && !still_at(frame) && last_key.as_ref() == Some(&key) {
+            while let Some(item) = pending.pop_front() {
+                let save = pending.is_empty();
+                drain_one(&s.gpu.device, item, save, &mut cached_bytes, &mut stream, &mut writing_stills, wait_ms, convert_ms, stills_ms, write_ms)?;
+            }
+            record_ms.push(0.0);
+            wait_ms.push(0.0);
+            convert_ms.push(0.0);
+            stills_ms.push(0.0);
+            let writing = Instant::now();
+            stream.write_all(&cached_bytes)?;
+            write_ms.push(ms(writing));
+            eprintln!("{}", serde_json::json!({"event":"video_progress", "frames":frame + 1, "total":frames}));
+            continue;
+        }
+        cached_bytes.clear();
+        last_key = Some(key);
+        let recording = Instant::now();
+        // a device's first two draws bloom a little unlike every later one (up to 28 levels in 0.5% of the pixels, S41):
+        // warm up with 1 sample before the first kept frame
+        let mat_seconds = t as f32;
+        for _ in 0..if frame == 0 { WARM_UP } else { 0 } {
+            draw_with(&mut s, &eye, t, mat_seconds, 1, lineup_flash);
+        }
+        let mut encoder = draw_into(&mut s, &eye, t, mat_seconds, samples, lineup_flash);
+        let slot = next_slot % AHEAD;
+        next_slot += 1;
+        let (buffer, _, _) = &readbacks[slot];
+        let hud_verts = hud.as_mut().and_then(|h| h.prepare(&s.gpu.device, &s.gpu.queue, (width, height), &rects));
+        {
+            let target = output.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("video present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(crate::CLEAR), store: wgpu::StoreOp::Store } })],
+                ..Default::default()
+            });
+            s.map.present(&mut pass, &s.targets);
+            if let (Some(hud), Some(verts)) = (&hud, hud_verts) {
+                hud.draw_in_pass(&mut pass, verts);
+            }
+        }
+        let rgba_into = |encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer| {
+            encoder.copy_texture_to_buffer(output.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(height) } }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+        };
+        let still = still_readbacks.get(slot).filter(|_| still_at(frame));
+        match &nv12 {
+            Some(nv12) => {
+                nv12.encode(&mut encoder, buffer, aiming);
+                if let Some((buffer, _, _)) = still {
+                    rgba_into(&mut encoder, buffer);
+                }
+            }
+            None => rgba_into(&mut encoder, buffer),
+        }
+        let submitted = s.gpu.queue.submit([encoder.finish()]);
+        for (buffer, mapped, _) in std::iter::once(&readbacks[slot]).chain(still) {
+            let mapped = mapped.clone();
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| { let _ = mapped.send(result); });
+        }
+        record_ms.push(ms(recording));
+        pending.push_back((frame, slot, submitted, aiming));
+        if pending.len() >= AHEAD
+            && let Some(item) = pending.pop_front()
+        {
+            drain_one(&s.gpu.device, item, false, &mut cached_bytes, &mut stream, &mut writing_stills, wait_ms, convert_ms, stills_ms, write_ms)?;
+        }
+    }
+    while let Some(item) = pending.pop_front() {
+        drain_one(&s.gpu.device, item, false, &mut cached_bytes, &mut stream, &mut writing_stills, wait_ms, convert_ms, stills_ms, write_ms)?;
     }
     stream.flush()?;
     // a clip that ends before the release still reports its camera's audit
     if let Some(thread) = sighting.take() {
-        sighted(thread, &mut s, &mut shot, &request)?;
+        sighted(thread, &s, &mut shot, &request)?;
     }
     for still in writing_stills {
         still.join().map_err(|_| anyhow!("a still's writer panicked"))??;
@@ -600,14 +685,14 @@ pub fn render_video(path: &Path, format: Frames) -> Result<()> {
     Ok(())
 }
 
-/// What a clip's sight thread makes: what the map draws as a collider, the shot planned against it, and its audit.
-type Sighted = (Option<nades_scene::collider::Collider>, Option<crate::shot::Shot>, Option<crate::lineup::Audit>);
+/// What a clip's sight thread makes: the shot planned against what the map draws, and its audit (the sight collider
+/// itself is dropped as soon as planning and audit finish, freeing ~200+ MB before the frame loop).
+type Sighted = (Option<crate::shot::Shot>, Option<crate::lineup::Audit>);
 
-/// Takes the sight's thread's work into the clip: the sight, the shot planned against it (or without a sight against the
+/// Takes the sight's thread's work into the clip: the shot planned against it (or without a sight against the
 /// map's physics, as before), and the audit, a JSON line on stderr for the MCP.
-fn sighted(thread: std::thread::JoinHandle<Sighted>, s: &mut Staged, shot: &mut Option<crate::shot::Shot>, request: &nades_control::video::VideoRequest) -> Result<()> {
-    let (sight, planned, audit) = thread.join().map_err(|_| anyhow!("the sight collider's thread panicked"))?;
-    s.sight = sight;
+fn sighted(thread: std::thread::JoinHandle<Sighted>, s: &Staged, shot: &mut Option<crate::shot::Shot>, request: &nades_control::video::VideoRequest) -> Result<()> {
+    let (planned, audit) = thread.join().map_err(|_| anyhow!("the sight collider's thread panicked"))?;
     *shot = Some(planned.unwrap_or_else(|| crate::shot::Shot::new(&request.shot, &s.placed, request.start_seconds, s.collider.as_ref())));
     if let Some(audit) = audit {
         print_audit(&audit);

@@ -35,28 +35,6 @@ fn coords(c: usize) -> (usize, usize, usize) {
     (c % GRID, (c / GRID) % GRID, c / (GRID * GRID))
 }
 
-/// The 26 voxels around one, for the cloud's shell.
-const TWENTY_SIX: [(i32, i32, i32); 26] = {
-    let mut out = [(0, 0, 0); 26];
-    let mut k = 0;
-    let mut n = 0;
-    while n < 27 {
-        let d = (n % 3 - 1, n / 3 % 3 - 1, n / 9 - 1);
-        if n != 13 {
-            out[k] = d;
-            k += 1;
-        }
-        n += 1;
-    }
-    out
-};
-
-/// The 4×4×4 brick a voxel lies in.
-fn brick(c: usize) -> usize {
-    let (x, y, z) = (c % GRID, (c / GRID) % GRID, c / (GRID * GRID));
-    x / 4 + GRID / 4 * (y / 4 + GRID / 4 * (z / 4))
-}
-
 const SIX: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)];
 
 /// The neighbour of `c` one step along `d`, when it is in the grid.
@@ -167,6 +145,7 @@ pub fn fill_cloud(grid: &Grid, detonation: DVec3) -> Option<Cloud> {
             offer(cell(x, y, z), 0, &mut reached, &mut buckets);
         }
     }
+    let mut order: Vec<usize> = Vec::with_capacity(4096);
     for frame in 0..NEVER {
         let bucket = std::mem::take(&mut buckets[frame as usize]);
         for &c in &bucket {
@@ -174,6 +153,7 @@ pub fn fill_cloud(grid: &Grid, detonation: DVec3) -> Option<Cloud> {
             if reached[c] != frame {
                 continue;
             }
+            order.push(c);
             for d in SIX {
                 if let Some(n) = step(c, d)
                     && open(n)
@@ -184,30 +164,52 @@ pub fn fill_cloud(grid: &Grid, detonation: DVec3) -> Option<Cloud> {
             }
         }
     }
-    // the cloud in the order it filled, cut after the last frame at which the bricks its shell reaches best match the
-    // bricks sent
-    let mut order: Vec<usize> = (0..CELLS).filter(|&c| reached[c] != NEVER).collect();
-    order.sort_by_key(|&c| reached[c]);
-    let bricks = (GRID / 4).pow(3);
-    let mut sent_bricks = vec![false; bricks];
-    for c in (0..CELLS).filter(|&c| grid.sent[c] == 1) {
-        sent_bricks[brick(c)] = true;
+    // `order` is already sorted by arrival frame from the bucket BFS; cut after the last frame whose shell bricks
+    // best match the sent bricks.
+    let mut sent_bricks = [0u64; 8];
+    let mut sent_total = 0usize;
+    for bz in 0..8 {
+        for by in 0..8 {
+            for bx in 0..8 {
+                let mut any = false;
+                'brick: for vz in 0..4 {
+                    for vy in 0..4 {
+                        let row = cell(bx * 4, by * 4 + vy, bz * 4 + vz);
+                        for vx in 0..4 {
+                            if grid.sent[row + vx] == 1 {
+                                any = true;
+                                break 'brick;
+                            }
+                        }
+                    }
+                }
+                if any {
+                    let k = bx + 8 * (by + 8 * bz);
+                    sent_bricks[k >> 6] |= 1u64 << (k & 63);
+                    sent_total += 1;
+                }
+            }
+        }
     }
-    let sent_total = sent_bricks.iter().filter(|b| **b).count();
-    let mut touched = vec![false; bricks];
+    let mut touched = [0u64; 8];
     let (mut hit, mut over) = (0usize, 0usize);
     let mut best = (0.0, 0usize);
     for (n, &c) in order.iter().enumerate() {
-        let (x, y, z) = ((c % GRID) as i32, ((c / GRID) % GRID) as i32, (c / (GRID * GRID)) as i32);
-        for (dx, dy, dz) in TWENTY_SIX {
-            let (a, b, d) = (x + dx, y + dy, z + dz);
-            if ![a, b, d].iter().all(|v| (0..GRID as i32).contains(v)) {
-                continue;
-            }
-            let k = brick(cell(a as usize, b as usize, d as usize));
-            if !touched[k] {
-                touched[k] = true;
-                if sent_bricks[k] { hit += 1 } else { over += 1 }
+        let (x, y, z) = (c % GRID, (c / GRID) % GRID, c / (GRID * GRID));
+        let (bx0, bx1) = (x.saturating_sub(1) >> 2, (x + 1).min(GRID - 1) >> 2);
+        let (by0, by1) = (y.saturating_sub(1) >> 2, (y + 1).min(GRID - 1) >> 2);
+        let (bz0, bz1) = (z.saturating_sub(1) >> 2, (z + 1).min(GRID - 1) >> 2);
+        for bz in bz0..=bz1 {
+            for by in by0..=by1 {
+                for bx in bx0..=bx1 {
+                    let k = bx + 8 * (by + 8 * bz);
+                    let word = k >> 6;
+                    let bit = 1u64 << (k & 63);
+                    if (touched[word] & bit) == 0 {
+                        touched[word] |= bit;
+                        if (sent_bricks[word] & bit) != 0 { hit += 1 } else { over += 1 }
+                    }
+                }
             }
         }
         // cut only between frames, so the cloud grows evenly
@@ -361,21 +363,38 @@ fn sky_rays() -> [DVec3; 7] {
 /// sun and into the sky, against the collider, on every core.
 pub fn voxel_light(cloud: &Cloud, toward_sun: DVec3, collider: &Collider) -> VoxelLight {
     let rays = sky_rays();
-    let lit: Vec<(f32, f32)> = (0..CELLS)
-        .into_par_iter()
-        .map(|c| {
-            let (x, y, z) = coords(c);
-            if cloud.arrival[c] == NEVER && !cloud.near_cloud(x, y, z) {
-                return (1.0, 1.0);
+    let (lo, hi) = cloud.bounds;
+    let (x0, x1) = (lo[0].saturating_sub(1), (hi[0] + 1).min(GRID - 1));
+    let (y0, y1) = (lo[1].saturating_sub(1), (hi[1] + 1).min(GRID - 1));
+    let (z0, z1) = (lo[2].saturating_sub(1), (hi[2] + 1).min(GRID - 1));
+    let mut active = Vec::with_capacity(cloud.count * 2);
+    for z in z0..=z1 {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let c = cell(x, y, z);
+                if cloud.arrival[c] != NEVER || cloud.near_cloud(x, y, z) {
+                    active.push((c, x, y, z));
+                }
             }
+        }
+    }
+    let lit: Vec<(usize, f32, f32)> = active
+        .par_iter()
+        .map(|&(c, x, y, z)| {
             let p = cloud.voxel_center(x, y, z);
             let sun = if collider.blocked(p, toward_sun, 6000.0) { 0.0 } else { 1.0 };
             let open = rays.iter().filter(|d| !collider.blocked(p, **d, 3000.0)).count();
             // f32, as the Float32Array the web view keeps it in
-            ((open as f64 / rays.len() as f64) as f32, sun)
+            (c, (open as f64 / rays.len() as f64) as f32, sun)
         })
         .collect();
-    VoxelLight { sky: lit.iter().map(|l| l.0).collect(), sun: lit.iter().map(|l| l.1).collect() }
+    let mut sky = vec![1.0f32; CELLS];
+    let mut sun = vec![1.0f32; CELLS];
+    for (c, sk, su) in lit {
+        sky[c] = sk;
+        sun[c] = su;
+    }
+    VoxelLight { sky, sun }
 }
 
 /// How many voxels from open air the cloud reaches full density.
@@ -385,18 +404,24 @@ const AIR_RAMP: f64 = 2.5;
 /// open voxel (or the grid's edge), full AIR_RAMP voxels in. Walls and floors are not open air.
 fn toward_air(cloud: &Cloud, occ: &[f32]) -> Vec<f32> {
     let mut steps = vec![f32::INFINITY; CELLS];
-    let mut queue = Vec::new();
-    for c in 0..CELLS {
-        if occ[c] == 0.0 {
-            continue;
-        }
-        let open = SIX.iter().any(|&d| match step(c, d) {
-            None => true,
-            Some(n) => occ[n] == 0.0 && cloud.solid[n] == 0,
-        });
-        if open {
-            steps[c] = 1.0;
-            queue.push(c);
+    let mut queue = Vec::with_capacity(cloud.count);
+    let (lo, hi) = cloud.bounds;
+    for z in lo[2]..=hi[2] {
+        for y in lo[1]..=hi[1] {
+            for x in lo[0]..=hi[0] {
+                let c = cell(x, y, z);
+                if occ[c] == 0.0 {
+                    continue;
+                }
+                let open = SIX.iter().any(|&d| match step(c, d) {
+                    None => true,
+                    Some(n) => occ[n] == 0.0 && cloud.solid[n] == 0,
+                });
+                if open {
+                    steps[c] = 1.0;
+                    queue.push(c);
+                }
+            }
         }
     }
     let mut head = 0;
@@ -412,24 +437,59 @@ fn toward_air(cloud: &Cloud, occ: &[f32]) -> Vec<f32> {
             queue.push(n);
         }
     }
-    (0..CELLS).map(|c| if occ[c] != 0.0 { (f64::from(steps[c]) / AIR_RAMP).min(1.0) as f32 } else { 0.0 }).collect()
+    let mut out = vec![0.0f32; CELLS];
+    for z in lo[2]..=hi[2] {
+        for y in lo[1]..=hi[1] {
+            for x in lo[0]..=hi[0] {
+                let c = cell(x, y, z);
+                if occ[c] != 0.0 {
+                    out[c] = (f64::from(steps[c]) / AIR_RAMP).min(1.0) as f32;
+                }
+            }
+        }
+    }
+    out
 }
 
-/// Separable [1,2,1]/4 blur along x, y and z, each pass kept in f32 as the web view's Float32Arrays are.
-fn blur3(src: &[f32]) -> Vec<f32> {
-    let mut a = src.to_vec();
-    for stride in [1, GRID, GRID * GRID] {
-        let b: Vec<f32> = (0..CELLS)
-            .map(|c| {
-                let i = (c / stride) % GRID;
-                let prev = if i > 0 { f64::from(a[c - stride]) } else { 0.0 };
-                let next = if i < GRID - 1 { f64::from(a[c + stride]) } else { 0.0 };
-                ((f64::from(a[c]) * 2.0 + prev + next) / 4.0) as f32
-            })
-            .collect();
-        a = b;
+/// Separable [1,2,1]/4 blur along x, y and z into `dst`, using `tmp` as ping-pong scratch (zero per-pass allocs).
+fn blur3_into(src: &[f32], tmp: &mut [f32], dst: &mut [f32]) {
+    // pass 1: x (stride 1), src -> dst
+    for z in 0..GRID {
+        for y in 0..GRID {
+            let row = cell(0, y, z);
+            for x in 0..GRID {
+                let c = row + x;
+                let prev = if x > 0 { f64::from(src[c - 1]) } else { 0.0 };
+                let next = if x + 1 < GRID { f64::from(src[c + 1]) } else { 0.0 };
+                dst[c] = ((f64::from(src[c]) * 2.0 + prev + next) / 4.0) as f32;
+            }
+        }
     }
-    a
+    // pass 2: y (stride GRID), dst -> tmp
+    for z in 0..GRID {
+        for y in 0..GRID {
+            let row = cell(0, y, z);
+            for x in 0..GRID {
+                let c = row + x;
+                let prev = if y > 0 { f64::from(dst[c - GRID]) } else { 0.0 };
+                let next = if y + 1 < GRID { f64::from(dst[c + GRID]) } else { 0.0 };
+                tmp[c] = ((f64::from(dst[c]) * 2.0 + prev + next) / 4.0) as f32;
+            }
+        }
+    }
+    // pass 3: z (stride GRID * GRID), tmp -> dst
+    let plane = GRID * GRID;
+    for z in 0..GRID {
+        for y in 0..GRID {
+            let row = cell(0, y, z);
+            for x in 0..GRID {
+                let c = row + x;
+                let prev = if z > 0 { f64::from(tmp[c - plane]) } else { 0.0 };
+                let next = if z + 1 < GRID { f64::from(tmp[c + plane]) } else { 0.0 };
+                dst[c] = ((f64::from(tmp[c]) * 2.0 + prev + next) / 4.0) as f32;
+            }
+        }
+    }
 }
 
 /// JavaScript's Math.round for the non-negative numbers the volume holds.
@@ -476,22 +536,41 @@ pub fn smoke_volume(cloud: &Cloud, light: Option<&VoxelLight>) -> Vec<u8> {
     }
     let mut density = toward_air(cloud, &occ);
     // carried into the solid voxels the cloud touches, with the arrival of the cloud voxel it came from
-    for c in 0..CELLS {
-        if cloud.solid[c] == 0 {
-            continue;
-        }
-        for d in SIX {
-            let Some(n) = step(c, d) else { continue };
-            if occ[n] == 0.0 || density[n] <= density[c] {
-                continue;
+    let (lo, hi) = cloud.bounds;
+    let (x0, x1) = (lo[0].saturating_sub(1), (hi[0] + 1).min(GRID - 1));
+    let (y0, y1) = (lo[1].saturating_sub(1), (hi[1] + 1).min(GRID - 1));
+    let (z0, z1) = (lo[2].saturating_sub(1), (hi[2] + 1).min(GRID - 1));
+    for z in z0..=z1 {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let c = cell(x, y, z);
+                if cloud.solid[c] == 0 {
+                    continue;
+                }
+                for d in SIX {
+                    let Some(n) = step(c, d) else { continue };
+                    if occ[n] == 0.0 || density[n] <= density[c] {
+                        continue;
+                    }
+                    density[c] = density[n];
+                    arrive[c] = arrive[n];
+                }
             }
-            density[c] = density[n];
-            arrive[c] = arrive[n];
         }
     }
-    let blurred = blur3(&density);
-    let weighted = blur3(&arrive.iter().zip(&density).map(|(a, d)| (f64::from(*a) * f64::from(*d)) as f32).collect::<Vec<_>>());
-    let sun = light.map(|l| blur3(&l.sun));
+    let mut tmp = vec![0f32; CELLS];
+    let mut blurred = vec![0f32; CELLS];
+    blur3_into(&density, &mut tmp, &mut blurred);
+    for c in 0..CELLS {
+        arrive[c] = (f64::from(arrive[c]) * f64::from(density[c])) as f32;
+    }
+    let mut weighted = vec![0f32; CELLS];
+    blur3_into(&arrive, &mut tmp, &mut weighted);
+    let sun = light.map(|l| {
+        let mut s = vec![0f32; CELLS];
+        blur3_into(&l.sun, &mut tmp, &mut s);
+        s
+    });
     let mut out = vec![0u8; CELLS * 4];
     for c in 0..CELLS {
         let d = f64::from(blurred[c]);

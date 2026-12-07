@@ -2,7 +2,7 @@
 //! built once per map on a thread of its own after the first frame. The simulator's flights and effects wait for them.
 
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use nades_scene::collider::Collider;
 
@@ -66,17 +66,5 @@ impl SharedCollider {
     /// The colliders now, if they are built.
     pub fn get(&self) -> Option<Arc<Colliders>> {
         self.0.0.lock().expect("collider slot").clone().flatten()
-    }
-
-    /// The colliders, waiting for their build at most `timeout`; None when they are not built by then or the map has
-    /// none.
-    pub fn wait_for(&self, timeout: Duration) -> Option<Arc<Colliders>> {
-        let (slot, ready) = &*self.0;
-        let mut built = slot.lock().expect("collider slot");
-        let started = Instant::now();
-        while built.is_none() && started.elapsed() < timeout {
-            (built, _) = ready.wait_timeout(built, Duration::from_millis(100)).expect("collider slot");
-        }
-        built.clone().flatten()
     }
 }

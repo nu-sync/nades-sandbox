@@ -346,11 +346,11 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     };
 
     // the entity lumps, the skies' materials and the post-processing, decompiled by the CLI
-    let pak = if inputs.pak().is_file() { Some(Vpk::open(&inputs.pak()).with_context(|| format!("the game's archive {}", inputs.pak().display()))?) } else { None };
+    let pak = if inputs.pak().is_file() { Some(std::sync::Arc::new(Vpk::open(&inputs.pak()).with_context(|| format!("the game's archive {}", inputs.pak().display()))?)) } else { None };
     let lump = match inputs.cli() {
         Some(cli) => {
             let mut decompiler = lump::Decompiler::new(cli, &std::env::temp_dir(), &format!("lump-{}", inputs.map))?;
-            lump::read(&mut decompiler, &lump::Game { maps: inputs.csgo().join("maps"), pak: pak.as_ref(), pak_path: inputs.pak() }, &inputs.map)?
+            lump::read(&mut decompiler, &lump::Game { maps: inputs.csgo().join("maps"), pak: pak.as_deref(), pak_path: inputs.pak() }, &inputs.map)?
         }
         None => lump::Lump::default(),
     };
@@ -360,7 +360,7 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     // the geometry: the export given, else the packer's own from the game's files
     let exported = match &inputs.export {
         Some(_) => None,
-        None => Some(make_exports(inputs, pak.as_ref(), skybox_file.as_ref().map(|f| f.prefab.as_str()))?),
+        None => Some(make_exports(inputs, pak.as_deref(), skybox_file.as_ref().map(|f| f.prefab.as_str()))?),
     };
     stage("the geometry export");
     let (map, export_hash) = Export::open(&inputs.glb())?;
@@ -447,7 +447,7 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     }
     stage("draws and the Geometry section");
 
-    let game = GameIndex::scan(inputs.unpacked.as_deref(), Some(&inputs.pak()))?;
+    let game = GameIndex::scan_with_pak(inputs.unpacked.as_deref(), pak.clone())?;
     stage("index the game's files");
 
     // base colours: one per image some material uses as its base colour, as M1 found them
@@ -589,14 +589,55 @@ pub fn build(inputs: &Inputs) -> Result<Report> {
     let sun = map.sun()?;
     stage("sky, sun and post-processing");
 
-    // the upload order: largest first
-    let mut order: Vec<usize> = (0..plan.planned.len()).collect();
-    order.sort_by(|&a, &b| plan.planned[b].texture.bytes().cmp(&plan.planned[a].texture.bytes()).then_with(|| plan.planned[a].texture.name.cmp(&plan.planned[b].texture.name)));
-    let mut new_index = vec![0u32; order.len()];
-    for (to, &from) in order.iter().enumerate() {
-        new_index[from] = to as u32;
+    // Canonical pack-time dedupe: unify identical game textures referenced by both base_color and TextureParams
+    // (or across exports) before chunk assignment, keeping Pack Format v3 intact.
+    #[derive(Hash, PartialEq, Eq)]
+    enum CanonicalKey {
+        Disk(PathBuf, u32),
+        Pak(String, u32),
+        Unique(usize),
     }
-    let mut slots: Vec<Option<Planned>> = plan.planned.into_iter().map(Some).collect();
+    #[derive(Hash, PartialEq, Eq)]
+    struct DedupeKey {
+        src: CanonicalKey,
+        format: nades_pack::scene::TextureFormat,
+        srgb: bool,
+        semantic: Semantic,
+        width: u32,
+        height: u32,
+        layers: u32,
+        volume: bool,
+    }
+    let mut seen_canonical: HashMap<DedupeKey, usize> = HashMap::new();
+    let mut kept_indices: Vec<usize> = Vec::with_capacity(plan.planned.len());
+    let mut canonical_of: Vec<usize> = Vec::with_capacity(plan.planned.len());
+    for (i, p) in plan.planned.iter().enumerate() {
+        let src = match &p.fill {
+            Fill::GameFile { path, first } => CanonicalKey::Disk(path.clone(), *first),
+            Fill::Pak { entry, first } => CanonicalKey::Pak(entry.clone(), *first),
+            Fill::Vtex { .. } | Fill::Webp { .. } => CanonicalKey::Unique(i),
+        };
+        let t = &p.texture;
+        let k = DedupeKey { src, format: t.format, srgb: t.srgb, semantic: t.semantic, width: t.width, height: t.height, layers: t.layers, volume: t.volume };
+        let idx = *seen_canonical.entry(k).or_insert_with(|| {
+            let pos = kept_indices.len();
+            kept_indices.push(i);
+            pos
+        });
+        canonical_of.push(idx);
+    }
+    let mut all_slots: Vec<Option<Planned>> = plan.planned.into_iter().map(Some).collect();
+    let deduped: Vec<Planned> = kept_indices.into_iter().map(|i| all_slots[i].take().expect("kept once")).collect();
+
+    // the upload order: largest first
+    let mut order: Vec<usize> = (0..deduped.len()).collect();
+    order.sort_by(|&a, &b| deduped[b].texture.bytes().cmp(&deduped[a].texture.bytes()).then_with(|| deduped[a].texture.name.cmp(&deduped[b].texture.name)));
+    let mut sorted_index = vec![0u32; order.len()];
+    for (to, &from) in order.iter().enumerate() {
+        sorted_index[from] = to as u32;
+    }
+    let new_index: Vec<u32> = canonical_of.into_iter().map(|c| sorted_index[c]).collect();
+    let mut slots: Vec<Option<Planned>> = deduped.into_iter().map(Some).collect();
     let mut planned: Vec<Planned> = order.iter().map(|&i| slots[i].take().expect("each texture once")).collect();
     let remap = |t: &mut Option<u32>| {
         if let Some(i) = t {

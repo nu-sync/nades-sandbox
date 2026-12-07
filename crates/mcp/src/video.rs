@@ -243,6 +243,15 @@ impl VideoJobs {
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                     match v.get("event").and_then(|x| x.as_str()) {
+                        Some("video_progress") => {
+                            if let Some(job) = jobs.lock().await.get_mut(&id_for_progress) {
+                                job.status.frames_completed = v["frames"].as_u64().unwrap_or(0) as u32;
+                                // a shot's length is known once the renderer has simulated its throws
+                                job.status.frames_total = v["total"].as_u64().unwrap_or(0) as u32;
+                                job.status.duration_seconds = f64::from(job.status.frames_total) / f64::from(job.status.fps);
+                            }
+                            continue;
+                        }
                         Some("video_plan") => {
                             if let Some(planned) = planned.take() {
                                 let _ = planned.send(v["total"].as_u64().unwrap_or(0));
@@ -263,17 +272,6 @@ impl VideoJobs {
                         }
                         _ => {}
                     }
-                }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
-                    && v.get("event").and_then(|x| x.as_str()) == Some("video_progress")
-                {
-                    if let Some(job) = jobs.lock().await.get_mut(&id_for_progress) {
-                        job.status.frames_completed = v["frames"].as_u64().unwrap_or(0) as u32;
-                        // a shot's length is known once the renderer has simulated its throws
-                        job.status.frames_total = v["total"].as_u64().unwrap_or(0) as u32;
-                        job.status.duration_seconds = f64::from(job.status.frames_total) / f64::from(job.status.fps);
-                    }
-                    continue;
                 }
                 if let Ok(report) = serde_json::from_str::<nades_control::scene::ThrowReport>(&line) {
                     if let Some(job) = jobs.lock().await.get_mut(&id_for_progress) {
@@ -309,48 +307,73 @@ impl VideoJobs {
         let frames_in: Stdio = output.try_into().map_err(|e| format!("Renderer stdout unavailable: {e}"))?;
         let seconds = frames as f64 / f64::from(request.fps);
         let kbits = bitrate_cap(request.max_megabytes.unwrap_or(nades_control::video::DEFAULT_MAX_MEGABYTES), seconds);
+        let out_pix_fmt = if frames_as == "nv12" { "nv12" } else { "yuv420p" };
+        let maxrate = format!("{kbits}k");
+        let bufsize = format!("{}k", kbits * 2);
+        let mut ffmpeg_args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-y".into(),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pix_fmt".into(),
+            frames_as.into(),
+            "-s".into(),
+            format!("{}x{}", request.width, request.height),
+            "-framerate".into(),
+            request.fps.to_string(),
+            "-i".into(),
+            "pipe:0".into(),
+            "-an".into(),
+        ];
+        match request.encoder {
+            nades_control::video::VideoEncoder::X264 => {
+                // x264 `faster` at CRF 19 with refs=1, subq=3, bf=2 (S41, S52)
+                ffmpeg_args.extend([
+                    "-c:v".into(), "libx264".into(),
+                    "-preset".into(), "faster".into(),
+                    "-crf".into(), "19".into(),
+                    "-refs".into(), "1".into(),
+                    "-subq".into(), "3".into(),
+                    "-bf".into(), "2".into(),
+                    "-maxrate".into(), maxrate,
+                    "-bufsize".into(), bufsize,
+                    "-pix_fmt".into(), out_pix_fmt.into(),
+                    "-movflags".into(), "+faststart".into(),
+                ]);
+            }
+            nades_control::video::VideoEncoder::Hardware => {
+                #[cfg(target_os = "macos")]
+                {
+                    let target = format!("{}k", kbits.min(6000));
+                    ffmpeg_args.extend([
+                        "-c:v".into(), "hevc_videotoolbox".into(),
+                        "-tag:v".into(), "hvc1".into(),
+                        "-b:v".into(), target,
+                        "-maxrate".into(), maxrate,
+                        "-bufsize".into(), bufsize,
+                        "-pix_fmt".into(), out_pix_fmt.into(),
+                        "-movflags".into(), "+faststart".into(),
+                    ]);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    ffmpeg_args.extend([
+                        "-c:v".into(), "h264_nvenc".into(),
+                        "-preset".into(), "p4".into(),
+                        "-rc".into(), "vbr".into(),
+                        "-cq".into(), "22".into(),
+                        "-maxrate".into(), maxrate,
+                        "-bufsize".into(), bufsize,
+                        "-pix_fmt".into(), out_pix_fmt.into(),
+                        "-movflags".into(), "+faststart".into(),
+                    ]);
+                }
+            }
+        }
         let encoder = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                frames_as,
-                "-s",
-                &format!("{}x{}", request.width, request.height),
-                "-framerate",
-                &request.fps.to_string(),
-                "-i",
-                "pipe:0",
-                "-an",
-                "-c:v",
-                "libx264",
-                // x264 `faster` at CRF 19: two thirds of `medium`'s CPU for the same look under the size's cap (S41)
-                "-preset",
-                "faster",
-                "-crf",
-                "19",
-                // of `faster`'s own settings, one reference frame, sub-pixel refinement 3 and two B-frames: a fifth less
-                // CPU for the same picture on every kind of clip (within 0.06 dB, 0.001 SSIM and 0.7 VMAF; S52)
-                "-refs",
-                "1",
-                "-subq",
-                "3",
-                "-bf",
-                "2",
-                "-maxrate",
-                &format!("{kbits}k"),
-                "-bufsize",
-                &format!("{}k", kbits * 2),
-                // x264 takes NV12 as it comes; the stream is H.264 High 4:2:0 either way
-                "-pix_fmt",
-                if frames_as == "nv12" { "nv12" } else { "yuv420p" },
-                "-movflags",
-                "+faststart",
-            ])
+            .args(&ffmpeg_args)
             .arg(&partial)
             .stdin(frames_in)
             .stdout(Stdio::null())
@@ -421,15 +444,20 @@ impl VideoJobs {
         if !worker_status.success() {
             return Err(format!("Renderer exited {worker_status}: {worker_log}"));
         }
-        std::fs::rename(&partial, &final_path)
-            .map_err(|e| format!("Publishing video failed: {e}"))?;
         match destination {
             Some(destination) => {
-                std::fs::copy(&final_path, &destination).map_err(|e| format!("Copying the video to {} failed: {e}", destination.display()))?;
-                let _ = std::fs::remove_file(&final_path);
+                // Same-mount atomic rename first (zero-copy); fall back to copy + remove across filesystems (EXDEV).
+                if std::fs::rename(&partial, &destination).is_err() {
+                    std::fs::copy(&partial, &destination).map_err(|e| format!("Copying the video to {} failed: {e}", destination.display()))?;
+                    let _ = std::fs::remove_file(&partial);
+                }
                 Ok(destination)
             }
-            None => Ok(final_path),
+            None => {
+                std::fs::rename(&partial, &final_path)
+                    .map_err(|e| format!("Publishing video failed: {e}"))?;
+                Ok(final_path)
+            }
         }
     }
 }
