@@ -208,7 +208,7 @@ pub struct Resident {
 
 impl Resident {
     pub fn new(budget: u64) -> Self {
-        Self { budget, kept: Vec::new(), tick: 0, queue: VecDeque::new(), loading: None, opened: Vec::new(), cameras: Default::default(), shared: None, quality: Quality::High.config() }
+        Self { budget, kept: Vec::new(), tick: 0, queue: VecDeque::new(), loading: None, opened: Vec::new(), cameras: Default::default(), shared: None, quality: Quality::default().config() }
     }
 
     /// Switches quality preset, dropping maps and shared pipelines created for the previous preset.

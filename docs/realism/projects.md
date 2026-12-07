@@ -6,9 +6,9 @@ This roadmap tracks the projects derived from [gap-analysis.md](gap-analysis.md)
 
 ## 1. Quality Presets & Cost-Benchmarking Framework *(Shipped)*
 
-`nades-sandbox` now ships with four named presets (`--quality low|medium|high|ultra`, `NADES_SANDBOX_QUALITY`, persisted state, `--ui` selector, and an optional `quality` parameter on MCP `app_start`, `view_render`, `video_render`, and `lineup_render`), defaulting to **`High`** (keeping all 7 Pack v5 maps resident in **6,985 MB** GPU ledger / **7,619 MB** physical footprint, within [SPEC.md §9](../../SPEC.md)'s 8 GiB budget):
+`nades-sandbox` now ships with four named presets (`--quality low|medium|high|ultra`, `NADES_SANDBOX_QUALITY`, persisted state, `--ui` selector, and an optional `quality` parameter on MCP `app_start`, `view_render`, `video_render`, and `lineup_render`), defaulting to **`Ultra`** (full 2048 px surface detail, 4× MSAA, 4×4 XeGTAO, 16× AF; use `--quality high` when keeping all 7 Pack v5 maps resident simultaneously within [SPEC.md §9](../../SPEC.md)'s 8 GiB budget — **6,985 MB** GPU ledger / **7,619 MB** physical footprint):
 
-| Feature / Knob | `Low` *(Fastest / Budget)* | `Medium` *(Balanced Interactive)* | `High` *(Shipped Default)* | `Ultra` *(1:1 CS2 Parity / Offline Video)* |
+| Feature / Knob | `Low` *(Fastest / Budget)* | `Medium` *(Balanced Interactive)* | `High` *(1024 px / 7-Map Resident)* | `Ultra` *(Shipped Default · 1:1 CS2 Parity)* |
 |---|---|---|---|---|
 | **Anti-Aliasing** | Off (1×) | Off (1×) | **4× MSAA + sharpened A2C** *(compute resolve)* | **4× MSAA + sharpened A2C** *(compute resolve)* |
 | **Ambient Occlusion (XeGTAO)** | Off | **Half-res XeGTAO** *(indirect only)* | **Full-res XeGTAO** *(indirect + multi-bounce)* | **Full-res XeGTAO 4×4** *(indirect + multi-bounce)* |
@@ -52,7 +52,7 @@ flowchart TD
 ---
 
 ### P1 · Quality Preset Scaffolding & Benchmark Harness — **Shipped** ([S74–S75](../decisions.md))
-- **Delivered:** `Quality` / `QualityConfig` (`Low`, `Medium`, `High`, `Ultra`, default `High`) in `crates/render/src/quality.rs`, `crates/control`, `crates/mcp`, and `nades-sandbox` (`--quality`, `NADES_SANDBOX_QUALITY`, persisted state, `--ui` dropdown), plus [`bench/twin.py`](../../bench/twin.py) and **[index.html](index.html)**.
+- **Delivered:** `Quality` / `QualityConfig` (`Low`, `Medium`, `High`, `Ultra`, default `Ultra`) in `crates/render/src/quality.rs`, `crates/control`, `crates/mcp`, and `nades-sandbox` (`--quality`, `NADES_SANDBOX_QUALITY`, persisted state, `--ui` dropdown), plus [`bench/twin.py`](../../bench/twin.py) and **[index.html](index.html)**.
 
 ### P2 · Hardware MSAA (4×) + Alpha-to-Coverage + Compute Resolve — **Shipped** ([S74–S75](../decisions.md))
 - **Delivered:** Depth + octahedral view-space normal prepass with sharpened 4× MSAA Alpha-to-Coverage on `Stage::Mask`, compute resolve (`resolve_msaa4.wgsl` / `resolve_1x.wgsl` + depth-only re-resolve for forward depth writers), and MSAA-matched `ThrowLayer` scene rendering in `crates/render/`.

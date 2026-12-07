@@ -270,7 +270,7 @@ pub struct StartParams {
     /// Locally packed CS2 map ID, such as de_cache. No path or extension.
     #[serde(default = "default_map")]
     pub map: String,
-    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `high`.
+    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `ultra`.
     #[serde(default)]
     pub quality: Option<nades_control::Quality>,
 }
@@ -409,7 +409,7 @@ pub struct VideoParams {
     /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
     #[serde(default)]
     pub encoder: nades_control::video::VideoEncoder,
-    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `high`.
+    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `ultra`.
     #[serde(default)]
     pub quality: Option<nades_control::Quality>,
 }
@@ -470,7 +470,7 @@ pub struct LineupRenderParams {
     /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
     #[serde(default)]
     pub encoder: nades_control::video::VideoEncoder,
-    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `high`.
+    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `ultra`.
     #[serde(default)]
     pub quality: Option<nades_control::Quality>,
 }
@@ -541,7 +541,7 @@ pub struct RenderParams {
     /// Material animation timestamp in seconds. Copy capture metadata to reproduce its animation phase.
     #[serde(default)]
     pub render_time_seconds: f64,
-    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `high`.
+    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `ultra`.
     #[serde(default)]
     pub quality: Option<nades_control::Quality>,
 }

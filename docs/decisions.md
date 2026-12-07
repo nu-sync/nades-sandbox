@@ -2452,7 +2452,7 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
 
 - **Decision:** bump `nades_pack::VERSION` from 4 to 5 (Phase 2) and cut over the verified 6-pass Forward+ renderer,
   modular WGSL shader stack, mip-offset texture upload, and 4-tier quality presets (`low`, `medium`, `high`, `ultra`,
-  default `high`) into production `crates/render/`, `crates/sandbox/`, `crates/control/`, and `crates/mcp/` (Phase 3),
+  default `ultra`) into production `crates/render/`, `crates/sandbox/`, `crates/control/`, and `crates/mcp/` (Phase 3),
   retiring legacy `crates/render/src/map.wgsl` and delegating `crates/twin` directly to `nades_render` (**−1,485 net
   LOC**, single source of truth, zero duplicate shaders). Full visual contact sheets and architecture notes live in
   [docs/realism/README.md](realism/README.md), [docs/realism/architecture.md](realism/architecture.md), and
@@ -2510,7 +2510,7 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
     and Pass 6 volumetric smoke (`smoke.wgsl`) onto single-sample `R32Float` `resolved_depth`; scoped `SharedPipelines`
     per `QualityConfig` with `Resident::set_quality` for live preset switching; kept simulation, collider, and effects off
     the first frame and skipped MSAA/normal/AO/refract-copy allocations on `Low`.
-  - **CLI, UI & MCP wiring:** added `--quality low|medium|high|ultra` (default `high`), `NADES_SANDBOX_QUALITY` env
+  - **CLI, UI & MCP wiring:** added `--quality low|medium|high|ultra` (default `ultra`), `NADES_SANDBOX_QUALITY` env
     override, persisted quality in `state.json`, and a live Quality selector in `--ui`; added `nades_control::Quality`,
     `AppState.quality`, `RenderResponse.quality`, and optional backward-compatible `quality` on `app_start`,
     `view_render`, `video_render`, `lineup_render`, and `VideoRequest` without altering `scene.rs` v1/v2.

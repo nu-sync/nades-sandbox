@@ -71,7 +71,7 @@ pub struct Status<'a> {
 impl<'a> Status<'a> {
     /// The shell before anything is read: for laying it out once while the window is made.
     pub fn empty(map: &'a str, maps: &'a [String]) -> Self {
-        Self { map, maps, quality: nades_render::Quality::High, notice: None, timings: String::new(), loading_map: None, copied: false, scene: None, practice: None, free: true }
+        Self { map, maps, quality: nades_render::Quality::default(), notice: None, timings: String::new(), loading_map: None, copied: false, scene: None, practice: None, free: true }
     }
 }
 
@@ -171,8 +171,8 @@ fn top_bar(ui: &mut egui::Ui, status: &Status<'_>, actions: &mut Vec<Action>) {
                 for (q, label, hint) in [
                     (nades_render::Quality::Low, "Low", "512 px, 1× MSAA, no AO, fast water"),
                     (nades_render::Quality::Medium, "Medium", "1024 px, 1× MSAA, half-res XeGTAO"),
-                    (nades_render::Quality::High, "High", "1024 px, 4× MSAA, full-res XeGTAO (default)"),
-                    (nades_render::Quality::Ultra, "Ultra", "2048 px, 4× MSAA, 4×4 XeGTAO, 16× AF"),
+                    (nades_render::Quality::High, "High", "1024 px, 4× MSAA, full-res XeGTAO"),
+                    (nades_render::Quality::Ultra, "Ultra", "2048 px, 4× MSAA, 4×4 XeGTAO, 16× AF (default)"),
                 ] {
                     if ui.selectable_label(q == status.quality, label).on_hover_text(hint).clicked() && q != status.quality {
                         actions.push(Action::Quality(q));

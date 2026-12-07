@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 pub enum Quality {
     Low,
     Medium,
-    #[default]
     High,
+    #[default]
     Ultra,
 }
 
@@ -273,6 +273,7 @@ mod tests {
         assert!(Quality::Medium.config().indoor_cubemaps);
         assert!(Quality::Medium.config().parallax_windows);
         assert!(!Quality::Medium.config().indoor_lights);
+        assert_eq!(Quality::default(), Quality::Ultra);
         assert_eq!(Quality::High.config().ao_size(1280, 720), (1280, 720));
         assert!(Quality::High.config().indoor_cubemaps);
         assert!(Quality::High.config().indoor_lights);

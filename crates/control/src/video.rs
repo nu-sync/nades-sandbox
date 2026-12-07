@@ -80,7 +80,7 @@ pub struct VideoRequest {
     /// Video encoder tier: `hardware` (default: VideoToolbox HEVC / NVENC H.264, falling back to `x264`) or `x264` (software H.264).
     #[serde(default, skip_serializing_if = "VideoEncoder::is_default")]
     pub encoder: VideoEncoder,
-    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `high`.
+    /// Optional rendering quality preset (`low`, `medium`, `high`, `ultra`); defaults to `ultra`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<crate::Quality>,
 }

@@ -591,7 +591,7 @@ pub struct FrameEffects {
 }
 
 impl Map {
-    /// Puts `scene` on the GPU from `pack` at default `High` quality.
+    /// Puts `scene` on the GPU from `pack` at default [`Quality::Ultra`] quality.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -601,7 +601,7 @@ impl Map {
         output: wgpu::TextureFormat,
         mark: &(dyn Fn(&'static str) + Sync),
     ) -> Self {
-        Self::new_with_quality(device, queue, pack, scene, shared_source, output, Quality::High.config(), mark)
+        Self::new_with_quality(device, queue, pack, scene, shared_source, output, Quality::default().config(), mark)
     }
 
     /// Puts `scene` on the GPU from `pack` with an explicit [`QualityConfig`].

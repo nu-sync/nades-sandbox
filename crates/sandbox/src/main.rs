@@ -224,7 +224,7 @@ fn run() -> Result<()> {
     let args = args()?;
     assets::set_packs(args.packs.as_deref())?;
     let cli_or_env_quality = args.quality.or(env_quality()?);
-    let default_quality = cli_or_env_quality.unwrap_or(nades_render::Quality::High);
+    let default_quality = cli_or_env_quality.unwrap_or_default();
     if args.control_stdio { clock::enable_logs(); }
     if let Some(request) = &args.video_request {
         // how the frames leave: PNGs, or for an encoder packed RGBA, or the NV12 it would make of that (S51)
@@ -258,7 +258,7 @@ fn run() -> Result<()> {
     let remembered = state::load().filter(|_| !bench);
     let quality = cli_or_env_quality
         .or_else(|| (!args.control_stdio).then(|| remembered.as_ref().and_then(|r| r.quality).map(render_quality)).flatten())
-        .unwrap_or(nades_render::Quality::High);
+        .unwrap_or_default();
     // a scene file to open shows on its own map from the first frame
     let opened = match &args.scene {
         Some(path) => {
@@ -1493,7 +1493,7 @@ mod control_view_tests {
 
     fn signature(map: &str) -> ViewSignature {
         ViewSignature {
-            map: map.into(), quality: nades_control::Quality::High, camera: Camera::bench().pose(), scene: nades_control::SceneSummary::default(),
+            map: map.into(), quality: nades_control::Quality::default(), camera: Camera::bench().pose(), scene: nades_control::SceneSummary::default(),
             viewport: nades_control::ViewportRect { x: 0, y: 0, width: 100, height: 100 }, window_size: (100, 100),
         }
     }

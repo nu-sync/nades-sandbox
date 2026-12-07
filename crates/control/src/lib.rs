@@ -15,10 +15,10 @@ pub enum Quality {
     Low,
     /// 1024 px textures, 1× MSAA, half-res XeGTAO, indoor cubemaps & parallax windows.
     Medium,
-    /// 1024 px textures, 4× MSAA + sharpened A2C, full-res XeGTAO, complex PBR & refractive water (default).
-    #[default]
+    /// 1024 px textures, 4× MSAA + sharpened A2C, full-res XeGTAO, complex PBR & refractive water.
     High,
-    /// 2048 px textures, 4× MSAA, 4×4 XeGTAO, 16× anisotropy.
+    /// 2048 px textures, 4× MSAA + sharpened A2C, 4×4 XeGTAO, 16× anisotropy, complex PBR & indoor lighting (default).
+    #[default]
     Ultra,
 }
 
