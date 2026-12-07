@@ -60,7 +60,7 @@ fn facing_mask(facing: vec4<f32>, band: vec2<f32>, normal: vec3<f32>) -> f32 {
     if facing.w == 0.0 {
         return 1.0;
     }
-    return smoothstep(band.x, band.y, dot(facing.xyz, normal) * 0.5 + 0.5);
+    return smoothstep(band.x, max(band.y, band.x + 1e-4), dot(facing.xyz, normal) * 0.5 + 0.5);
 }
 
 fn blend_weights(height_tex: vec2<f32>, height_scale: vec2<f32>, height_zero: vec2<f32>, blend_factor: f32, blend_softness: f32) -> vec2<f32> {
@@ -77,7 +77,9 @@ fn blend_weights(height_tex: vec2<f32>, height_scale: vec2<f32>, height_zero: ve
 }
 
 fn blend_modulation(blend_factor: f32, mask: f32, softness: f32) -> f32 {
-    return smoothstep(max(0.0, mask - softness), min(1.0, mask + softness), blend_factor);
+    let lo = max(0.0, mask - max(softness, 0.0));
+    let hi = max(min(1.0, mask + max(softness, 0.0)), lo + 1e-4);
+    return smoothstep(lo, hi, blend_factor);
 }
 
 fn environment(mi: u32, in: Varyings, uv0: Uv, uv1: Uv, alpha_cutoff: f32, skip_binary_discard: bool) -> Surface {
@@ -207,7 +209,7 @@ fn environment(mi: u32, in: Varyings, uv0: Uv, uv1: Uv, alpha_cutoff: f32, skip_
         let puddle_level = wet_paint * wp.x * 2.0;
         let puddle = clamp(smoothstep(blended_h - puddle_soft, blended_h + puddle_soft, puddle_level) * wp.w * up_mask, 0.0, 1.0);
         // Subtle wet edge darkening around puddles
-        let edge_band = clamp(smoothstep(blended_h - puddle_soft - wx.y, blended_h, puddle_level) * (1.0 - puddle) * wx.x, 0.0, 1.0);
+        let edge_band = clamp(smoothstep(blended_h - puddle_soft - max(wx.y, 0.0), blended_h, puddle_level) * (1.0 - puddle) * wx.x, 0.0, 1.0);
         let total_damp = clamp(max(damp, edge_band), 0.0, 1.0);
         albedo *= mix(1.0, clamp(1.0 - 0.36 * porosity * darken_layer, 0.25, 1.0), total_damp);
         if ws.w > 0.001 && puddle > 0.01 {

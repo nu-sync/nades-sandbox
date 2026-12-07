@@ -250,7 +250,7 @@ fn evaluate_indoor_lights(
 
         let skirt = clamp(light.color_skirt.w, 0.001, 0.999);
         let center_dist = sqrt(max(center_dist_sq, 1e-6));
-        let range_fade = smoothstep(range, range * (1.0 - skirt), center_dist);
+        let range_fade = 1.0 - smoothstep(range * (1.0 - skirt), range, center_dist);
 
         if kind == 0u {
             // light_omni2: inverse-square from 2.54 m ref distance (pre-multiplied in color_skirt.rgb)
@@ -258,7 +258,9 @@ fn evaluate_indoor_lights(
             let l_dir = to_center * inv_d;
             if (lflags & LIGHT_SPOT_CONE) != 0u {
                 let cos_theta = dot(-l_dir, fwd);
-                let spot = smoothstep(light.right_param.w, light.dir_param.w, cos_theta);
+                let cone_lo = light.right_param.w;
+                let cone_hi = max(light.dir_param.w, cone_lo + 1e-4);
+                let spot = smoothstep(cone_lo, cone_hi, cos_theta);
                 shape_atten = spot * spot;
             }
             dist_atten = range_fade / max(center_dist_sq, 0.0254 * 0.0254);

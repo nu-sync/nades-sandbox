@@ -58,7 +58,7 @@ pub struct QualityConfig {
     pub glass_fresnel: bool,
     /// Backlit sunlit subsurface scattering for `csgo_foliage.vfx`.
     pub foliage_subsurface: bool,
-    /// Vertex-painted puddle wetness (`paint.z`) on `F_ENABLE_WETNESS` `csgo_environment_blend` surfaces.
+    /// Vertex-painted puddle wetness (`paint.z`) on `F_WETNESS` `csgo_environment_blend` surfaces.
     pub wetness_puddles: bool,
     /// 3-layer tangent-space interior parallax for `csgo_simple_3layer_parallax.vfx` windows.
     pub parallax_windows: bool,

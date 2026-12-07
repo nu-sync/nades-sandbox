@@ -65,7 +65,7 @@ SCENES: tuple[SceneCam, ...] = (
         setang="10,160",
         eye=64.0,
         focus="Beer-Lambert refractive water (replaces solid white milk even on Low), local courtyard cubemap reflection, XeGTAO, masonry & cobblestones",
-        pack_note="Pack v5: local EnvMapArray reflections, explicit F_ENABLE_WETNESS gating, csgo_complex metalness/emissive, and 2048 px Ultra textures.",
+        pack_note="Pack v5: local EnvMapArray reflections, explicit F_WETNESS gating, csgo_complex metalness/emissive, and 2048 px Ultra textures.",
         crop=(0.72, 0.56, 0.22),
     ),
     SceneCam(
@@ -108,8 +108,8 @@ SCENES: tuple[SceneCam, ...] = (
         setpos="-400,200,1750",
         setang="5,180",
         eye=64.0,
-        focus="F_ENABLE_WETNESS vertex-painted puddles (in.paint.z) with local cubemap reflection, parallax windows above doorway, crisp 4× MSAA handrails, and deep doorway XeGTAO",
-        pack_note="Pack v5: exact F_ENABLE_WETNESS gating, 3-layer parallax windows above the bay, and 2048 px Ultra surface detail.",
+        focus="F_WETNESS vertex-painted puddles (in.paint.z) with local cubemap reflection, parallax windows above doorway, crisp 4× MSAA handrails, and deep doorway XeGTAO",
+        pack_note="Pack v5: exact F_WETNESS gating, 3-layer parallax windows above the bay, and 2048 px Ultra surface detail.",
         crop=(0.50, 0.65, 0.22),
     ),
     SceneCam(
@@ -120,7 +120,7 @@ SCENES: tuple[SceneCam, ...] = (
         setang="10,90",
         eye=64.0,
         focus="4× MSAA + sharpened Alpha-to-Coverage foliage canopies, backlit leaf translucency, damp mossy stone path, metallic door hardware & stair XeGTAO",
-        pack_note="Pack v5: csgo_complex.vfx metalness/roughness, exact F_ENABLE_WETNESS gating, and 2048 px Ultra stone/foliage detail.",
+        pack_note="Pack v5: csgo_complex.vfx metalness/roughness, exact F_WETNESS gating, and 2048 px Ultra stone/foliage detail.",
         crop=(0.45, 0.68, 0.22),
     ),
     SceneCam(
