@@ -220,10 +220,11 @@ fn format_clock(seconds: f64) -> String {
 }
 
 /// Top-center compact round HUD pill: round number, live round / bomb countdown clock (or `DEFUSED` / `EXPLODED`
-/// status from `bomb` at `t`), and T vs CT scores/alive counts.
-pub fn round_pill(out: &mut Vec<Rect>, round: Option<&RoundMeta>, players: &[ScenePlayer], bomb: &[BombSample], t: f64, size: (u32, u32)) {
+/// status from `bomb` at `t`), and T vs CT scores/alive counts. Returns the placed bounding rect `[x0, y0, x1, y1]`
+/// when drawn so projected overlays can avoid colliding with it.
+pub fn round_pill(out: &mut Vec<Rect>, round: Option<&RoundMeta>, players: &[ScenePlayer], bomb: &[BombSample], t: f64, size: (u32, u32)) -> Option<[f32; 4]> {
     if round.is_none() && players.is_empty() && bomb.is_empty() {
-        return;
+        return None;
     }
     let (mut t_alive, mut ct_alive) = (0u32, 0u32);
     for p in players {
@@ -330,6 +331,7 @@ pub fn round_pill(out: &mut Vec<Rect>, round: Option<&RoundMeta>, players: &[Sce
             cursor += sep_w + sep_gap;
         }
     }
+    Some([x0, y0, x0 + total_w, y0 + pill_h])
 }
 
 /// Exact bottom Y pixel coordinate of [`round_pill`] at `size`, so elements anchored beneath it never collide across rounding steps.
@@ -435,9 +437,10 @@ pub struct Nameplate {
 
 /// Draws compact projected player nameplates (`<NAME> <HP>`, optional `[WEAPON]` tag when `show_weapons` is true,
 /// plus `BLIND` badge when flashed), vertically de-overlapped against each other and any `avoid` HUD rects.
-pub fn nameplates(out: &mut Vec<Rect>, mut plates: Vec<Nameplate>, size: (u32, u32), show_weapons: bool, avoid: &[[f32; 4]]) {
+/// Returns the placed bounding rects so later projected labels (such as 3D annotations) can avoid overlapping them.
+pub fn nameplates(out: &mut Vec<Rect>, mut plates: Vec<Nameplate>, size: (u32, u32), show_weapons: bool, avoid: &[[f32; 4]]) -> Vec<[f32; 4]> {
     if plates.is_empty() {
-        return;
+        return Vec::new();
     }
     plates.sort_by(|a, b| a.depth.total_cmp(&b.depth).then_with(|| a.name.cmp(&b.name)));
     let u = unit(size);
@@ -536,6 +539,7 @@ pub fn nameplates(out: &mut Vec<Rect>, mut plates: Vec<Nameplate>, size: (u32, u
             text(out, "BLIND", ((bx0 + pad_x).round(), text_y), dot, BLIND_FG, 1.0);
         }
     }
+    placed.split_off(avoid.len())
 }
 
 /// Compact broadcast-style team roster strips (left edge = T, right edge = CT), positioned cleanly below the
@@ -854,11 +858,95 @@ pub fn spectate_badge(
     }
 }
 
-/// Bottom-left translucent scenario caption pill.
-pub fn caption(out: &mut Vec<Rect>, line: &str, size: (u32, u32)) {
+/// A projected 3D teaching annotation label to lay out on the frame.
+#[derive(Debug, Clone)]
+pub struct AnnotationLabel {
+    pub text: String,
+    pub color: [u8; 3],
+    pub screen_x: f32,
+    pub screen_y: f32,
+    pub depth: f32,
+}
+
+/// Draws projected 3D annotation callout pills, avoiding collisions with `obstacles` (such as `round_pill`,
+/// `nameplates`, and `caption`) and with each other. Returns the placed bounding rects.
+pub fn annotation_labels(out: &mut Vec<Rect>, mut labels: Vec<AnnotationLabel>, obstacles: &[[f32; 4]], size: (u32, u32)) -> Vec<[f32; 4]> {
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    labels.sort_by(|a, b| a.depth.total_cmp(&b.depth).then_with(|| a.text.cmp(&b.text)));
+    let u = unit(size);
+    let dot = (1.8 * u).round().max(1.0);
+    let pad_x = (7.0 * u).round();
+    let pad_y = (4.5 * u).round();
+    let accent_w = (3.5 * u).round().max(2.0);
+    let accent_h = (1.5 * u).round().max(1.0);
+    let gap_x = (5.0 * u).round();
+    let gap_y = (4.0 * u).round();
+    let pill_h = 7.0 * dot + 2.0 * pad_y + accent_h;
+    let margin_x = (12.0 * u).round();
+    let top_margin = (14.0 * u).round();
+    let bottom_margin = (size.1 as f32 - 14.0 * u).round().max(top_margin + pill_h);
+    let max_y0 = (bottom_margin - pill_h).max(top_margin);
+    let frame_w = size.0 as f32;
+
+    let overlaps = |a: [f32; 4], b: [f32; 4]| a[0] < b[2] + gap_x && a[2] > b[0] - gap_x && a[1] < b[3] + gap_y && a[3] > b[1] - gap_y;
+
+    let mut occupied: Vec<[f32; 4]> = obstacles.to_vec();
+    let mut placed: Vec<[f32; 4]> = Vec::with_capacity(labels.len());
+
+    for label in labels {
+        let text_str = truncate_label(&label.text, 48);
+        if text_str.is_empty() {
+            continue;
+        }
+        let total_w = accent_w + pad_x + text_width(&text_str, dot) + pad_x;
+        let x0 = (label.screen_x - total_w * 0.5).clamp(margin_x, (frame_w - margin_x - total_w).max(margin_x)).round();
+        let x1 = x0 + total_w;
+        let desired_y0 = (label.screen_y - pill_h * 0.5).clamp(top_margin, max_y0).round();
+
+        let fits = |cand_y0: f32, occ: &[[f32; 4]]| {
+            let rect = [x0, cand_y0, x1, cand_y0 + pill_h];
+            cand_y0 >= top_margin && cand_y0 <= max_y0 && !occ.iter().any(|&b| overlaps(rect, b))
+        };
+
+        let y0 = if fits(desired_y0, &occupied) {
+            desired_y0
+        } else {
+            // Search the closest non-overlapping vertical slot above or below every horizontally overlapping obstacle.
+            let mut candidates: Vec<f32> = Vec::with_capacity(occupied.len() * 2 + 2);
+            for &b in &occupied {
+                if x0 < b[2] + gap_x && x1 > b[0] - gap_x {
+                    candidates.push((b[3] + gap_y).round());
+                    candidates.push((b[1] - gap_y - pill_h).round());
+                }
+            }
+            candidates.push(top_margin);
+            candidates.push(max_y0);
+            candidates
+                .into_iter()
+                .filter(|&c| fits(c, &occupied))
+                .min_by(|a, b| (a - desired_y0).abs().total_cmp(&(b - desired_y0).abs()))
+                .unwrap_or(desired_y0)
+        };
+        let y1 = y0 + pill_h;
+        let rect = [x0, y0, x1, y1];
+        occupied.push(rect);
+        placed.push(rect);
+
+        out.push(Rect { at: [x0, y0, x1, y1], color: PILL_BG, alpha: 0.82 });
+        out.push(Rect { at: [x0, y0, x0 + accent_w, y1], color: label.color, alpha: 0.98 });
+        out.push(Rect { at: [x0, y1 - accent_h, x1, y1], color: label.color, alpha: 0.85 });
+        text(out, &text_str, ((x0 + accent_w + pad_x).round(), (y0 + pad_y).round()), dot, WHITE, 0.98);
+    }
+    placed
+}
+
+/// Bottom-left translucent scenario caption pill. Returns its placed bounding rect when drawn.
+pub fn caption(out: &mut Vec<Rect>, line: &str, size: (u32, u32)) -> Option<[f32; 4]> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return;
+        return None;
     }
     let u = unit(size);
     let mut dot = (1.8 * u).round().max(1.0);
@@ -877,6 +965,7 @@ pub fn caption(out: &mut Vec<Rect>, line: &str, size: (u32, u32)) {
     out.push(Rect { at: [x, y, x + w, y + h], color: PILL_BG, alpha: 0.74 });
     out.push(Rect { at: [x, y, x + accent_w, y + h], color: [195, 202, 214], alpha: 0.85 });
     text(out, trimmed, ((x + accent_w + pad_x).round(), (y + pad_y).round()), dot, WHITE, 0.95);
+    Some([x, y, x + w, y + h])
 }
 
 /// Crisp uppercase short weapon tag for killfeed pills (`AK47`, `M4A1-S`, `AWP`, `HE`, `MOLLY`, ...).
@@ -1516,5 +1605,42 @@ mod tests {
         // Center crosshairs pass cleanly through (cx, cy)
         assert!(rects.iter().any(|r| r.alpha >= 0.9 && r.at[0] <= 400.0 && r.at[2] >= 880.0 && r.at[1] <= 360.0 && r.at[3] >= 360.0));
         assert!(rects.iter().any(|r| r.alpha >= 0.9 && r.at[1] <= 100.0 && r.at[3] >= 620.0 && r.at[0] <= 640.0 && r.at[2] >= 640.0));
+    }
+
+    #[test]
+    fn annotation_labels_avoid_round_pill_and_each_other() {
+        let size = (1280, 720);
+        let round = RoundMeta {
+            number: Some(7),
+            t_score: Some(1),
+            ct_score: Some(5),
+            t_team: Some("G2 Esports".into()),
+            ct_team: Some("Team Vitality".into()),
+            ..RoundMeta::default()
+        };
+        let mut rects = Vec::new();
+        let pill = round_pill(&mut rects, Some(&round), &[], &[], 7.5, size).expect("round pill drawn");
+        let pill_cx = (pill[0] + pill[2]) * 0.5;
+        let pill_cy = (pill[1] + pill[3]) * 0.5;
+
+        // Place two annotation labels dead-center on top of round_pill
+        let mut ann_rects = Vec::new();
+        let placed = annotation_labels(
+            &mut ann_rects,
+            vec![
+                AnnotationLabel { text: "AWP sightline".into(), color: [255, 75, 75], screen_x: pill_cx, screen_y: pill_cy, depth: 5.0 },
+                AnnotationLabel { text: "248 u spacing".into(), color: [80, 235, 255], screen_x: pill_cx, screen_y: pill_cy, depth: 8.0 },
+            ],
+            &[pill],
+            size,
+        );
+        assert_eq!(placed.len(), 2);
+        // Neither annotation label may overlap round_pill
+        for r in &placed {
+            assert!(r[1] >= pill[3] || r[3] <= pill[1] || r[0] >= pill[2] || r[2] <= pill[0], "annotation {r:?} collided with round_pill {pill:?}");
+            assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[2] <= 1280.0 && r[3] <= 720.0);
+        }
+        // And the two annotation labels must not overlap each other
+        assert!(placed[0][1] >= placed[1][3] || placed[1][1] >= placed[0][3], "annotations overlapped each other: {placed:?}");
     }
 }

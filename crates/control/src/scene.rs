@@ -21,9 +21,9 @@
 //! flying and goes off where it did, instead of being simulated. A version 1 file reads as before.
 //!
 //! Version 3 adds mid-round game state: top-level `players` ([`ScenePlayer`]), `bomb` ([`BombSample`]), `round`
-//! ([`RoundMeta`]), `kills` ([`KillEvent`]) and `shots` ([`ShotEvent`]), plus per-throw `side`, `effect_duration`
-//! and `ignites`, and extends the round clock limit to 200 s and tracks to 8192 samples. Version 1 and 2 files read
-//! as before.
+//! ([`RoundMeta`]), `kills` ([`KillEvent`]), `shots` ([`ShotEvent`]) and optional 3D teaching `annotations`
+//! ([`Annotation`]), plus per-throw `side`, `effect_duration` and `ignites`, and extends the round clock limit to
+//! 200 s and tracks to 8192 samples. Version 1 and 2 files read as before.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,14 @@ pub const MAX_BOMB_SAMPLES: usize = 4096;
 pub const MAX_KILLS: usize = 64;
 /// The most gunfire shot events a scene holds.
 pub const MAX_SHOTS: usize = 2048;
+/// The most 3D teaching annotations a scene holds.
+pub const MAX_ANNOTATIONS: usize = 64;
+/// Default sRGB color for a 3D teaching annotation when `color` is omitted.
+pub const DEFAULT_ANNOTATION_COLOR: [u8; 3] = [255, 215, 65];
+/// Minimum valid radius for a ring annotation, in Hammer units.
+pub const MIN_ANNOTATION_RADIUS: f32 = 1.0;
+/// Maximum valid radius for a ring annotation, in Hammer units.
+pub const MAX_ANNOTATION_RADIUS: f32 = 4096.0;
 /// A standing player's eye above their feet, units (46 crouched).
 pub const STANDING_EYE: f64 = 64.0;
 /// The latest start a throw (or scene sample) may have, in seconds (covers full CS2 rounds with bomb plant).
@@ -228,6 +236,14 @@ fn default_bomb_timer() -> f64 {
 
 fn is_default_bomb_timer(v: &f64) -> bool {
     (*v - 40.0).abs() < 1e-9
+}
+
+fn default_annotation_color() -> [u8; 3] {
+    DEFAULT_ANNOTATION_COLOR
+}
+
+fn is_default_annotation_color(v: &[u8; 3]) -> bool {
+    *v == DEFAULT_ANNOTATION_COLOR
 }
 
 fn is_teleport(a: [f64; 3], b: [f64; 3], dt: f64) -> bool {
@@ -697,6 +713,176 @@ fn validate_shots(shots: &[ShotEvent]) -> Result<(), ControlError> {
         return Err(invalid("Shot events must be in non-decreasing time order."));
     }
     Ok(())
+}
+
+/// A lightweight 3D teaching annotation placed in a Scene v3 world (version 3).
+///
+/// Coordinates are Hammer units (z up); optional `start` / `end` define an inclusive scene-clock visibility window in
+/// seconds (0–200). RGB `color` defaults to coaching gold (`[255, 215, 65]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Annotation {
+    /// A 3D ruler or segment between `from` and `to`, with optional arrowhead, midpoint label, and wall/smoke X-ray.
+    Line {
+        from: [f64; 3],
+        to: [f64; 3],
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        arrow_head: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        xray: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<f64>,
+        #[serde(default = "default_annotation_color", skip_serializing_if = "is_default_annotation_color")]
+        color: [u8; 3],
+    },
+    /// A 3D directional arrow from `from` to `to` (`arrow_head` defaults to `true`), with optional label and X-ray.
+    Arrow {
+        from: [f64; 3],
+        to: [f64; 3],
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        arrow_head: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        xray: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<f64>,
+        #[serde(default = "default_annotation_color", skip_serializing_if = "is_default_annotation_color")]
+        color: [u8; 3],
+    },
+    /// A horizontal ground ring centered at `center` with `radius` Hammer units, optional label, and optional X-ray.
+    Ring {
+        center: [f64; 3],
+        radius: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        xray: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<f64>,
+        #[serde(default = "default_annotation_color", skip_serializing_if = "is_default_annotation_color")]
+        color: [u8; 3],
+    },
+    /// A floating world-space callout pill projected onto the HUD at `pos`.
+    Label {
+        pos: [f64; 3],
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<f64>,
+        #[serde(default = "default_annotation_color", skip_serializing_if = "is_default_annotation_color")]
+        color: [u8; 3],
+    },
+}
+
+impl Annotation {
+    /// The optional `[start, end]` visibility window on the scene clock, in seconds.
+    pub fn window(&self) -> (Option<f64>, Option<f64>) {
+        match *self {
+            Annotation::Line { start, end, .. }
+            | Annotation::Arrow { start, end, .. }
+            | Annotation::Ring { start, end, .. }
+            | Annotation::Label { start, end, .. } => (start, end),
+        }
+    }
+
+    /// Whether this annotation is visible at scene time `t` (inclusive bounds; always `false` for non-finite `t`).
+    pub fn visible_at(&self, t: f64) -> bool {
+        if !t.is_finite() {
+            return false;
+        }
+        let (start, end) = self.window();
+        start.is_none_or(|s| t >= s) && end.is_none_or(|e| t <= e)
+    }
+
+    /// The annotation's sRGB color.
+    pub fn color(&self) -> [u8; 3] {
+        match *self {
+            Annotation::Line { color, .. }
+            | Annotation::Arrow { color, .. }
+            | Annotation::Ring { color, .. }
+            | Annotation::Label { color, .. } => color,
+        }
+    }
+
+    /// World-space anchor point, non-empty text, and color for HUD label projection, when this annotation carries text.
+    pub fn label_anchor(&self) -> Option<([f64; 3], &str, [u8; 3])> {
+        match self {
+            Annotation::Line { from, to, label: Some(text), color, .. }
+            | Annotation::Arrow { from, to, label: Some(text), color, .. }
+                if !text.trim().is_empty() =>
+            {
+                let mid = [(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5, (from[2] + to[2]) * 0.5 + 10.0];
+                Some((mid, text.as_str(), *color))
+            }
+            Annotation::Ring { center, label: Some(text), color, .. } if !text.trim().is_empty() => {
+                Some(([center[0], center[1], center[2] + 14.0], text.as_str(), *color))
+            }
+            Annotation::Label { pos, text, color, .. } if !text.trim().is_empty() => Some((*pos, text.as_str(), *color)),
+            _ => None,
+        }
+    }
+
+    pub fn validated(self) -> Result<Self, ControlError> {
+        let invalid = |message: &str| ControlError::new("invalid_scene", message, false);
+        let pos_ok = |p: [f64; 3]| p.iter().all(|v| v.is_finite() && v.abs() <= 65_536.0);
+        let (start, end) = self.window();
+        if start.is_some_and(|s| !s.is_finite() || !(0.0..=MAX_START).contains(&s))
+            || end.is_some_and(|e| !e.is_finite() || !(0.0..=MAX_START).contains(&e))
+        {
+            return Err(invalid("An annotation's start and end must be finite and within 0–200 seconds."));
+        }
+        if let (Some(s), Some(e)) = (start, end)
+            && e < s
+        {
+            return Err(invalid("An annotation's end must be greater than or equal to its start."));
+        }
+        match &self {
+            Annotation::Line { from, to, label, .. } | Annotation::Arrow { from, to, label, .. } => {
+                if !pos_ok(*from) || !pos_ok(*to) {
+                    return Err(invalid("Annotation line/arrow endpoints must be finite and within ±65536 units."));
+                }
+                let dx = to[0] - from[0];
+                let dy = to[1] - from[1];
+                let dz = to[2] - from[2];
+                if dx * dx + dy * dy + dz * dz < 1e-4 {
+                    return Err(invalid("Annotation line/arrow endpoints must be distinct."));
+                }
+                if label.as_ref().is_some_and(|l| l.chars().count() > 120) {
+                    return Err(invalid("An annotation label holds at most 120 characters."));
+                }
+            }
+            Annotation::Ring { center, radius, label, .. } => {
+                if !pos_ok(*center) {
+                    return Err(invalid("Annotation ring center must be finite and within ±65536 units."));
+                }
+                if !radius.is_finite() || !(MIN_ANNOTATION_RADIUS..=MAX_ANNOTATION_RADIUS).contains(radius) {
+                    return Err(invalid("Annotation ring radius must be finite and 1–4096 units."));
+                }
+                if label.as_ref().is_some_and(|l| l.chars().count() > 120) {
+                    return Err(invalid("An annotation label holds at most 120 characters."));
+                }
+            }
+            Annotation::Label { pos, text, .. } => {
+                if !pos_ok(*pos) {
+                    return Err(invalid("Annotation label pos must be finite and within ±65536 units."));
+                }
+                if text.trim().is_empty() || text.chars().count() > 120 {
+                    return Err(invalid("Annotation label text must be non-empty and at most 120 characters."));
+                }
+            }
+        }
+        Ok(self)
+    }
 }
 
 /// A player around a throw, as another application recorded them: where they stood and looked from some seconds before
@@ -1206,6 +1392,8 @@ pub struct SceneInput {
     pub kills: Vec<KillEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shots: Vec<ShotEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<Annotation>,
 }
 
 impl SceneInput {
@@ -1221,6 +1409,7 @@ impl SceneInput {
             round: self.round,
             kills: self.kills,
             shots: self.shots,
+            annotations: self.annotations,
         }
         .validated()
     }
@@ -1296,6 +1485,9 @@ pub struct Scene {
     /// Gunfire shots for 3D bullet tracer visualization (version 3, at most 2048).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shots: Vec<ShotEvent>,
+    /// Optional 3D tactical teaching annotations (version 3, at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<Annotation>,
 }
 
 fn format() -> String {
@@ -1318,10 +1510,11 @@ impl Scene {
             round: None,
             kills: Vec::new(),
             shots: Vec::new(),
+            annotations: Vec::new(),
         }
     }
 
-    /// The scene with every throw, player, bomb sample, kill, shot and round metadata checked, or why it cannot be shown.
+    /// The scene with every throw, player, bomb sample, kill, shot, round metadata and annotation checked, or why it cannot be shown.
     pub fn validated(mut self) -> Result<Self, ControlError> {
         let invalid = |message: String| ControlError::new("invalid_scene", message, false);
         if self.format != FORMAT {
@@ -1337,12 +1530,16 @@ impl Scene {
         if self.players.len() > MAX_PLAYERS {
             return Err(invalid(format!("A scene holds at most {MAX_PLAYERS} players.")));
         }
+        if self.annotations.len() > MAX_ANNOTATIONS {
+            return Err(invalid(format!("A scene holds at most {MAX_ANNOTATIONS} annotations.")));
+        }
         self.throws = self.throws.into_iter().map(SceneThrow::validated).collect::<Result<_, _>>()?;
         self.players = self.players.into_iter().map(ScenePlayer::validated).collect::<Result<_, _>>()?;
         validate_bomb(&self.bomb)?;
         validate_kills(&self.kills)?;
         validate_shots(&self.shots)?;
         self.round = self.round.map(RoundMeta::validated).transpose()?;
+        self.annotations = self.annotations.into_iter().map(Annotation::validated).collect::<Result<_, _>>()?;
         self.version = VERSION;
         Ok(self)
     }
@@ -2232,5 +2429,128 @@ mod tests {
             Scene::parse(r#"{"format":"nades-sandbox-scene","version":3,"map":"de_mirage","players":[{"name":"ZywOo","side":"ct","samples":[{"t":0.0,"feet":[0,0,0],"pitch":0,"yaw":0,"unknown_field":1}]}]}"#).unwrap_err().code,
             "invalid_scene"
         );
+    }
+
+    #[test]
+    fn scene_v3_annotations_roundtrip_timing_and_validation() {
+        let mut scene = Scene::new("de_mirage");
+        scene.annotations = vec![
+            Annotation::Line {
+                from: [-744.0, -1487.0, -120.0],
+                to: [-522.0, -1461.0, -12.0],
+                arrow_head: false,
+                label: Some("248 u spacing".into()),
+                xray: false,
+                start: Some(5.0),
+                end: Some(9.5),
+                color: [80, 235, 255],
+            },
+            Annotation::Arrow {
+                from: [-1131.0, -503.0, -104.0],
+                to: [-744.0, -1487.0, -104.0],
+                arrow_head: true,
+                label: Some("AWP sightline".into()),
+                xray: true,
+                start: Some(4.0),
+                end: None,
+                color: [255, 75, 75],
+            },
+            Annotation::Ring {
+                center: [-590.0, -1620.0, -168.0],
+                radius: 120.0,
+                label: Some("Stairs choke".into()),
+                xray: false,
+                start: None,
+                end: Some(12.0),
+                color: DEFAULT_ANNOTATION_COLOR,
+            },
+            Annotation::Label {
+                pos: [-990.0, -1415.0, -40.0],
+                text: "Jungle smoke gap".into(),
+                start: None,
+                end: None,
+                color: [110, 245, 140],
+            },
+        ];
+
+        // Round-trip through Scene and SceneInput, omitting default fields cleanly
+        let text = scene.to_json();
+        assert!(text.contains("\"annotations\"") && text.contains("\"kind\": \"line\"") && text.contains("\"kind\": \"arrow\"") && text.contains("\"kind\": \"ring\"") && text.contains("\"kind\": \"label\""));
+        assert_eq!(Scene::parse(&text).unwrap(), scene);
+        let via_input: SceneInput = serde_json::from_str(&text).unwrap();
+        assert_eq!(via_input.scene().unwrap(), scene);
+        // Empty annotations field is omitted from JSON (backwards compatible)
+        assert!(!Scene::new("de_mirage").to_json().contains("annotations"));
+        // Minimal JSON defaults deserialize cleanly (arrow defaults arrow_head=true, color=DEFAULT_ANNOTATION_COLOR)
+        let minimal = Scene::parse(
+            r#"{"map":"de_mirage","annotations":[
+                {"kind":"line","from":[0,0,0],"to":[100,0,0]},
+                {"kind":"arrow","from":[0,0,0],"to":[0,100,0]},
+                {"kind":"ring","center":[10,20,30],"radius":80},
+                {"kind":"label","pos":[1,2,3],"text":"Callout"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(minimal.annotations.len(), 4);
+        assert!(matches!(minimal.annotations[0], Annotation::Line { arrow_head: false, xray: false, color, .. } if color == DEFAULT_ANNOTATION_COLOR));
+        assert!(matches!(minimal.annotations[1], Annotation::Arrow { arrow_head: true, xray: false, color, .. } if color == DEFAULT_ANNOTATION_COLOR));
+        assert_eq!(minimal.annotations[0].label_anchor(), None);
+
+        // Visibility windows (inclusive bounds, half-open unbounded, NaN rejected)
+        assert!(!scene.annotations[0].visible_at(4.99));
+        assert!(scene.annotations[0].visible_at(5.0));
+        assert!(scene.annotations[0].visible_at(7.5));
+        assert!(scene.annotations[0].visible_at(9.5));
+        assert!(!scene.annotations[0].visible_at(9.51));
+        assert!(!scene.annotations[0].visible_at(f64::NAN));
+        assert!(!scene.annotations[1].visible_at(3.9));
+        assert!(scene.annotations[1].visible_at(4.0));
+        assert!(scene.annotations[1].visible_at(199.0));
+        assert!(scene.annotations[2].visible_at(0.0));
+        assert!(scene.annotations[2].visible_at(12.0));
+        assert!(!scene.annotations[2].visible_at(12.1));
+        assert!(scene.annotations[3].visible_at(0.0));
+        assert!(scene.annotations[3].visible_at(150.0));
+
+        // Label anchors project line/arrow midpoint (+10 z), ring center (+14 z), and label pos
+        let (mid, txt, col) = scene.annotations[0].label_anchor().unwrap();
+        assert_eq!((mid, txt, col), ([-633.0, -1474.0, -56.0], "248 u spacing", [80, 235, 255]));
+        let (rc, rtxt, _) = scene.annotations[2].label_anchor().unwrap();
+        assert_eq!((rc, rtxt), ([-590.0, -1620.0, -154.0], "Stairs choke"));
+        let (lp, ltxt, _) = scene.annotations[3].label_anchor().unwrap();
+        assert_eq!((lp, ltxt), ([-990.0, -1415.0, -40.0], "Jungle smoke gap"));
+
+        // Schema generation succeeds
+        let _ = schemars::schema_for!(Scene);
+        let _ = schemars::schema_for!(SceneInput);
+
+        // Strict validation: unknown fields, max count, bounds, degenerate geometry, bad timing, empty/long text
+        assert_eq!(Scene::parse(r#"{"map":"de_mirage","annotations":[{"kind":"label","pos":[0,0,0],"text":"ok","bogus":1}]}"#).unwrap_err().code, "invalid_scene");
+        assert_eq!(Scene::parse(r#"{"map":"de_mirage","annotations":[{"kind":"line","from":[1,2,3],"to":[1,2,3]}]}"#).unwrap_err().code, "invalid_scene");
+        assert_eq!(Scene::parse(r#"{"map":"de_mirage","annotations":[{"kind":"arrow","from":[0,0,0],"to":[70000,0,0]}]}"#).unwrap_err().code, "invalid_scene");
+        assert_eq!(Scene::parse(r#"{"map":"de_mirage","annotations":[{"kind":"ring","center":[0,0,0],"radius":0}]}"#).unwrap_err().code, "invalid_scene");
+        assert_eq!(Scene::parse(r#"{"map":"de_mirage","annotations":[{"kind":"ring","center":[0,0,0],"radius":5000}]}"#).unwrap_err().code, "invalid_scene");
+        assert_eq!(Scene::parse(r#"{"map":"de_mirage","annotations":[{"kind":"label","pos":[0,0,0],"text":"   "}]}"#).unwrap_err().code, "invalid_scene");
+        assert_eq!(Scene::parse(r#"{"map":"de_mirage","annotations":[{"kind":"label","pos":[0,0,0],"text":"ok","start":10,"end":5}]}"#).unwrap_err().code, "invalid_scene");
+        assert_eq!(Scene::parse(r#"{"map":"de_mirage","annotations":[{"kind":"label","pos":[0,0,0],"text":"ok","start":-1}]}"#).unwrap_err().code, "invalid_scene");
+        assert_eq!(Scene::parse(r#"{"map":"de_mirage","annotations":[{"kind":"label","pos":[0,0,0],"text":"ok","end":201}]}"#).unwrap_err().code, "invalid_scene");
+
+        let too_many = Scene {
+            annotations: (0..=MAX_ANNOTATIONS).map(|i| Annotation::Label { pos: [i as f64, 0.0, 0.0], text: format!("a{i}"), start: None, end: None, color: DEFAULT_ANNOTATION_COLOR }).collect(),
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(too_many.validated().unwrap_err().code, "invalid_scene");
+
+        let nan_ring = Scene {
+            annotations: vec![Annotation::Ring { center: [0.0; 3], radius: f32::NAN, label: None, xray: false, start: None, end: None, color: DEFAULT_ANNOTATION_COLOR }],
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(nan_ring.validated().unwrap_err().code, "invalid_scene");
+
+        let long_label = Scene {
+            annotations: vec![Annotation::Label { pos: [0.0; 3], text: "x".repeat(121), start: None, end: None, color: DEFAULT_ANNOTATION_COLOR }],
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(long_label.validated().unwrap_err().code, "invalid_scene");
     }
 }

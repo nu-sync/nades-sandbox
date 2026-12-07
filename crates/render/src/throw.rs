@@ -756,6 +756,28 @@ pub struct TacticalDeathMarker {
     pub xray: bool,
 }
 
+/// A lightweight 3D teaching annotation drawn through the tactical mesh path (no `nades-control` dependency).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TacticalAnnotation {
+    /// A 3D tube segment from `from` to `to`, optionally tipped with a cone arrowhead.
+    Line {
+        from: DVec3,
+        to: DVec3,
+        arrow_head: bool,
+        color: [u8; 3],
+        /// When `true`, also emits a translucent X-ray copy visible through walls and smoke.
+        xray: bool,
+    },
+    /// A horizontal ground ring centered at `center` with `radius` Hammer units.
+    Ring {
+        center: DVec3,
+        radius: f32,
+        color: [u8; 3],
+        /// When `true`, also emits a translucent X-ray copy visible through walls and smoke.
+        xray: bool,
+    },
+}
+
 /// Pipelines, layouts, samplers and static textures shared across every resident map's [`ThrowLayer`].
 pub struct SharedThrow {
     group_layout: wgpu::BindGroupLayout,
@@ -1409,7 +1431,8 @@ impl ThrowLayer {
 
     /// Uploads 3D tactical game-state markers: alive/dead players (with facing cones, flashed crowns, and optional
     /// wall/smoke X-ray silhouettes), planted/dropped bomb beacon, lingering tactical flash stars + shock-rings,
-    /// short-lived gunfire bullet tracers, and brief fading floor death markers.
+    /// short-lived gunfire bullet tracers, brief fading floor death markers, and 3D teaching annotations
+    /// (lines/arrows/rings, with optional X-ray).
     /// Passing empty slices and `None` clears all tactical draws with zero GPU allocations or draw overhead.
     #[allow(clippy::too_many_arguments)]
     pub fn set_tactical(
@@ -1421,8 +1444,9 @@ impl ThrowLayer {
         flashes: &[TacticalFlash],
         tracers: &[TacticalTracer],
         deaths: &[TacticalDeathMarker],
+        annotations: &[TacticalAnnotation],
     ) {
-        if players.is_empty() && bomb.is_none() && flashes.is_empty() && tracers.is_empty() && deaths.is_empty() {
+        if players.is_empty() && bomb.is_none() && flashes.is_empty() && tracers.is_empty() && deaths.is_empty() && annotations.is_empty() {
             if let Some((_, n)) = &mut self.tactical_opaque {
                 *n = 0;
             }
@@ -1446,7 +1470,7 @@ impl ThrowLayer {
         let mut glows = Vec::new();
         let mut flash_instances = Vec::new();
 
-        build_tactical_geometry(players, bomb, flashes, tracers, deaths, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_instances);
+        build_tactical_geometry(players, bomb, flashes, tracers, deaths, annotations, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_instances);
 
         if !flash_instances.is_empty() && self.flash_meshes.is_none() {
             self.flash_meshes = Some(build_flash_meshes(device));
@@ -1613,7 +1637,7 @@ impl ThrowLayer {
 }
 
 /// Populates 3D tactical meshes, glows, and flash instances from tactical players, bomb, recent flashes,
-/// gunfire tracers, and fading floor death markers.
+/// gunfire tracers, fading floor death markers, and 3D teaching annotations.
 #[allow(clippy::too_many_arguments)]
 fn build_tactical_geometry(
     players: &[TacticalPlayer],
@@ -1621,6 +1645,7 @@ fn build_tactical_geometry(
     flashes: &[TacticalFlash],
     tracers: &[TacticalTracer],
     deaths: &[TacticalDeathMarker],
+    annotations: &[TacticalAnnotation],
     opaque: &mut Meshes,
     translucent: &mut Meshes,
     xray: &mut Meshes,
@@ -1750,7 +1775,6 @@ fn build_tactical_geometry(
             color: [8.0, 6.8, 3.2, 0.55 * fade * fade],
         });
     }
-
     for tr in tracers {
         if tr.lifetime <= 0.0 || tr.age < 0.0 || tr.age >= tr.lifetime {
             continue;
@@ -1831,6 +1855,61 @@ fn build_tactical_geometry(
             let xr_col = [team_lin[0] * 1.35, team_lin[1] * 1.35, team_lin[2] * 1.35, 0.36 * fade];
             xray.flat_bar(top, Vec3::new(1.0, 1.0, 0.0), 29.0, 3.8, 0.9, xr_col, [0.0, 0.0]);
             xray.flat_bar(top, Vec3::new(1.0, -1.0, 0.0), 29.0, 3.8, 0.9, xr_col, [0.0, 0.0]);
+        }
+    }
+
+    for ann in annotations {
+        match *ann {
+            TacticalAnnotation::Line { from, to, arrow_head, color, xray: use_xray } => {
+                let (a, b) = (v3(from), v3(to));
+                let delta = b - a;
+                let len = delta.length();
+                if len < 1e-2 {
+                    continue;
+                }
+                let dir = delta / len;
+                let lin = srgb([f32::from(color[0]) / 255.0, f32::from(color[1]) / 255.0, f32::from(color[2]) / 255.0], 1.0);
+                let solid = [lin[0] * 1.25, lin[1] * 1.25, lin[2] * 1.25, 1.0];
+                let xcol = [lin[0] * 1.35, lin[1] * 1.35, lin[2] * 1.35, 0.50];
+
+                let emit = |mesh: &mut Meshes, col: [f32; 4]| {
+                    if arrow_head {
+                        let head_len = (len * 0.30).clamp(10.0, 28.0).min(len * 0.65);
+                        let head_radius = (head_len * 0.30).clamp(4.2, 7.5);
+                        let shaft_end = b - dir * (head_len * 0.85);
+                        mesh.tube(&[a, shaft_end], 2.3, 10, col, [0.0, 0.0]);
+                        mesh.cone(b - dir * head_len, b, head_radius, 12, col, [0.0, 0.0]);
+                        mesh.sphere(a, 3.4, col, [0.0, 0.0]);
+                    } else {
+                        mesh.tube(&[a, b], 2.1, 10, col, [0.0, 0.0]);
+                        mesh.sphere(a, 4.0, col, [0.0, 0.0]);
+                        mesh.sphere(b, 4.0, col, [0.0, 0.0]);
+                        let tick_axis = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                        let tick = tick_axis * 8.0;
+                        mesh.tube(&[a - tick, a + tick], 1.5, 8, col, [0.0, 0.0]);
+                        mesh.tube(&[b - tick, b + tick], 1.5, 8, col, [0.0, 0.0]);
+                    }
+                };
+                emit(opaque, solid);
+                if use_xray {
+                    emit(xray, xcol);
+                }
+            }
+            TacticalAnnotation::Ring { center, radius, color, xray: use_xray } => {
+                if !radius.is_finite() || radius < 1.0 {
+                    continue;
+                }
+                let c = v3(center) + Vec3::new(0.0, 0.0, 3.0);
+                let segments = ((radius * 0.35).round() as usize).clamp(28, 72);
+                let tube_r = (radius * 0.025).clamp(2.2, 4.0);
+                let lin = srgb([f32::from(color[0]) / 255.0, f32::from(color[1]) / 255.0, f32::from(color[2]) / 255.0], 1.0);
+                let solid = [lin[0] * 1.25, lin[1] * 1.25, lin[2] * 1.25, 1.0];
+                let xcol = [lin[0] * 1.35, lin[1] * 1.35, lin[2] * 1.35, 0.50];
+                opaque.ring(c, Vec3::Z, radius, tube_r, segments, 8, solid, [0.0, 0.0]);
+                if use_xray {
+                    xray.ring(c, Vec3::Z, radius, tube_r, segments, 8, xcol, [0.0, 0.0]);
+                }
+            }
         }
     }
 }
@@ -1940,7 +2019,7 @@ mod tests {
         ];
         let (mut opaque, mut translucent, mut xray) = (Meshes::default(), Meshes::default(), Meshes::default());
         let (mut glows, mut flash_insts) = (Vec::new(), Vec::new());
-        build_tactical_geometry(&players, bomb, &flashes, &tracers, &deaths, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_insts);
+        build_tactical_geometry(&players, bomb, &flashes, &tracers, &deaths, &[], &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_insts);
         assert!(!opaque.vertices.is_empty(), "alive + dead + flashed halo + bomb");
         assert!(!translucent.vertices.is_empty(), "bomb ring + flash shock ring + tracer + death X");
         assert!(!xray.vertices.is_empty(), "xray player + flashed crown + bomb + flash ring + tracer + death X");
@@ -1950,8 +2029,30 @@ mod tests {
         // Expired tracers and expired death markers emit zero geometry.
         let (mut o2, mut t2, mut x2) = (Meshes::default(), Meshes::default(), Meshes::default());
         let (mut g2, mut f2) = (Vec::new(), Vec::new());
-        build_tactical_geometry(&[], None, &[], &tracers[1..], &deaths[1..], &mut o2, &mut t2, &mut x2, &mut g2, &mut f2);
+        build_tactical_geometry(&[], None, &[], &tracers[1..], &deaths[1..], &[], &mut o2, &mut t2, &mut x2, &mut g2, &mut f2);
         assert!(o2.vertices.is_empty() && t2.vertices.is_empty() && x2.vertices.is_empty() && g2.is_empty() && f2.is_empty());
+    }
+
+    #[test]
+    fn tactical_annotations_populate_opaque_and_optional_xray_meshes() {
+        let non_xray = [
+            TacticalAnnotation::Line { from: DVec3::ZERO, to: DVec3::new(180.0, 0.0, 0.0), arrow_head: false, color: [80, 235, 255], xray: false },
+            TacticalAnnotation::Ring { center: DVec3::new(50.0, 50.0, 0.0), radius: 100.0, color: [255, 215, 65], xray: false },
+        ];
+        let (mut opaque, mut translucent, mut xray) = (Meshes::default(), Meshes::default(), Meshes::default());
+        let (mut glows, mut flash_insts) = (Vec::new(), Vec::new());
+        build_tactical_geometry(&[], None, &[], &[], &[], &non_xray, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_insts);
+        assert!(!opaque.vertices.is_empty(), "line + ring populate depth-tested opaque meshes");
+        assert!(xray.vertices.is_empty(), "xray stays empty when xray=false");
+
+        let with_xray = [
+            TacticalAnnotation::Line { from: DVec3::ZERO, to: DVec3::new(0.0, 300.0, 0.0), arrow_head: true, color: [255, 75, 75], xray: true },
+            TacticalAnnotation::Ring { center: DVec3::ZERO, radius: 64.0, color: [100, 250, 140], xray: true },
+        ];
+        opaque.vertices.clear();
+        build_tactical_geometry(&[], None, &[], &[], &[], &with_xray, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_insts);
+        assert!(!opaque.vertices.is_empty());
+        assert!(!xray.vertices.is_empty(), "xray=true populates occluded-only xray meshes");
     }
 
     #[test]
@@ -1967,12 +2068,21 @@ mod tests {
         let flashes = [TacticalFlash { pos: DVec3::new(0.0, 0.0, 90.0), age: 0.2, hold_seconds: 2.0, is_ct: Some(true) }];
         let tracers = [TacticalTracer { origin: DVec3::new(0.0, 0.0, 64.0), target: DVec3::new(300.0, 0.0, 64.0), is_ct: false, age: 0.05, lifetime: 0.14, heavy: true, xray: false }];
         let deaths = [TacticalDeathMarker { pos: DVec3::new(300.0, 0.0, 0.0), is_ct: true, age: 1.0, hold_seconds: 4.0, xray: true }];
-        layer.set_tactical(&gpu.device, &gpu.queue, &players, None, &flashes, &tracers, &deaths);
+        layer.set_tactical(&gpu.device, &gpu.queue, &players, None, &flashes, &tracers, &deaths, &[]);
         assert!(layer.writes_depth());
         assert!(layer.has_effects());
 
         // Clearing tactical state leaves zero depth writes and zero effects draws
-        layer.set_tactical(&gpu.device, &gpu.queue, &[], None, &[], &[], &[]);
+        layer.set_tactical(&gpu.device, &gpu.queue, &[], None, &[], &[], &[], &[]);
+        assert!(!layer.writes_depth());
+        assert!(!layer.has_effects());
+
+        // Annotations alone trigger depth writes (and effects when xray=true)
+        let anns = [TacticalAnnotation::Line { from: DVec3::ZERO, to: DVec3::new(100.0, 0.0, 0.0), arrow_head: true, color: [255, 80, 80], xray: true }];
+        layer.set_tactical(&gpu.device, &gpu.queue, &[], None, &[], &[], &[], &anns);
+        assert!(layer.writes_depth());
+        assert!(layer.has_effects());
+        layer.set_tactical(&gpu.device, &gpu.queue, &[], None, &[], &[], &[], &[]);
         assert!(!layer.writes_depth());
         assert!(!layer.has_effects());
     }

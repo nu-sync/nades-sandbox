@@ -26,6 +26,7 @@ pub struct Staged {
     pub bomb: Vec<nades_control::scene::BombSample>,
     pub kills: Vec<nades_control::scene::KillEvent>,
     pub shots: Vec<nades_control::scene::ShotEvent>,
+    pub annotations: Vec<nades_control::scene::Annotation>,
     pub collider: Option<nades_scene::collider::Collider>,
     /// Active first-person POV target for the next frames (throw's tracked player or spectated world player).
     pub pov: Option<sim::PovTarget>,
@@ -92,6 +93,7 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
         bomb: scene.bomb.clone(),
         kills: scene.kills.clone(),
         shots: scene.shots.clone(),
+        annotations: scene.annotations.clone(),
         collider,
         pov: None,
         frame_options: sim::FrameOptions::default(),
@@ -146,7 +148,7 @@ fn draw_into(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: 
     let size = s.targets.size();
     let samples = if sim::smoking(&s.placed, t) { samples.max(1) } else { 1 };
     let options = sim::FrameOptions { accumulated: 0, lineup_flash, pov: s.pov, ..s.frame_options };
-    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, &s.players, &s.bomb, &s.kills, &s.shots, s.collider.as_ref(), t, eye, size, options);
+    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, &s.players, &s.bomb, &s.kills, &s.shots, &s.annotations, s.collider.as_ref(), t, eye, size, options);
     s.map.ready_clouds(&s.gpu.device, &mut s.targets);
     let mut encoder = s.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
     s.map.render_scene(&s.gpu.queue, &mut encoder, &s.targets, eye, material_seconds, &effects);
@@ -279,6 +281,9 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
         if show_hud && !scene.kills.is_empty() {
             crate::hud::killfeed(&mut r, &scene.kills, shot.time, shot.size);
         }
+        if !scene.annotations.is_empty() {
+            sim::annotation_hud(&mut r, &scene.annotations, shot.time, &eye, shot.size, &[]);
+        }
         r
     } else if let Some(idx) = through_spectate {
         sim::tactical_hud(
@@ -299,7 +304,7 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
                 pov_scope_overlay,
             },
         )
-    } else if show_hud || show_roster || (show_players && !scene.players.is_empty()) {
+    } else if show_hud || show_roster || (show_players && !scene.players.is_empty()) || !scene.annotations.is_empty() {
         sim::tactical_hud(
             &scene,
             shot.time,
@@ -635,7 +640,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         .and_then(|p| request.scene.find_player(p))
         .or_else(|| (view == ViewName::Spectate && !request.scene.players.is_empty()).then_some(0));
     let has_spectate = top_spectate.is_some() || request.shot.iter().any(|m| matches!(m, nades_control::video::ShotMove::Spectate { .. }));
-    let needs_hud = s.placed.iter().any(|(b, _)| b.throw.player.is_some()) || has_spectate || show_hud || show_roster || (show_players && !request.scene.players.is_empty());
+    let needs_hud = s.placed.iter().any(|(b, _)| b.throw.player.is_some()) || has_spectate || show_hud || show_roster || (show_players && !request.scene.players.is_empty()) || !request.scene.annotations.is_empty();
     let mut hud = needs_hud.then(|| nades_render::hud::Hud::new(&s.gpu.device, crate::OFFSCREEN_FORMAT));
     // the frames drawn and waiting to be read, oldest first: number, readback, submission, whether it shows the crosshair
     let mut pending: std::collections::VecDeque<(u32, usize, wgpu::SubmissionIndex, bool)> = Default::default();
@@ -808,6 +813,9 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
                 if show_hud && !request.scene.kills.is_empty() {
                     crate::hud::killfeed(&mut r, &request.scene.kills, t, (width, height));
                 }
+                if !request.scene.annotations.is_empty() {
+                    sim::annotation_hud(&mut r, &request.scene.annotations, t, &eye, (width, height), &[]);
+                }
                 r
             }
             Some(sim::PovTarget::Spectate(idx)) => sim::tactical_hud(
@@ -828,7 +836,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
                     pov_scope_overlay,
                 },
             ),
-            None if show_hud || frame_roster || (show_players && !request.scene.players.is_empty()) => sim::tactical_hud(
+            None if show_hud || frame_roster || (show_players && !request.scene.players.is_empty()) || !request.scene.annotations.is_empty() => sim::tactical_hud(
                 &request.scene,
                 t,
                 &eye,

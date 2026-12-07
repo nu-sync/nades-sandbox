@@ -877,6 +877,7 @@ impl Sandbox {
             &self.scene.scene.bomb,
             &self.scene.scene.kills,
             &self.scene.scene.shots,
+            &self.scene.scene.annotations,
             sight,
             t,
             eye,
@@ -917,6 +918,9 @@ impl Sandbox {
             if self.tactical.show_hud && !self.scene.scene.kills.is_empty() {
                 crate::hud::killfeed(&mut r, &self.scene.scene.kills, t, size);
             }
+            if !self.scene.scene.annotations.is_empty() {
+                sim::annotation_hud(&mut r, &self.scene.scene.annotations, t, eye, size, &[]);
+            }
             return r;
         }
         if !self.free
@@ -942,7 +946,7 @@ impl Sandbox {
                 },
             );
         }
-        if self.tactical.show_hud && (self.scene.scene.round.is_some() || !self.scene.scene.players.is_empty() || !self.scene.scene.kills.is_empty()) {
+        if (self.tactical.show_hud && (self.scene.scene.round.is_some() || !self.scene.scene.players.is_empty() || !self.scene.scene.kills.is_empty())) || !self.scene.scene.annotations.is_empty() {
             return sim::tactical_hud(
                 &self.scene.scene,
                 t,
@@ -950,11 +954,11 @@ impl Sandbox {
                 size,
                 sight,
                 sim::TacticalHudOptions {
-                    show_players: self.tactical.show_players,
-                    show_hud: true,
+                    show_players: self.tactical.show_hud && self.tactical.show_players,
+                    show_hud: self.tactical.show_hud,
                     xray_players: self.tactical.xray_players,
                     show_weapons: self.tactical.show_weapons,
-                    show_roster: self.tactical.show_roster,
+                    show_roster: self.tactical.show_hud && self.tactical.show_roster,
                     spectate_player: None,
                     crosshair: false,
                     pov_flash_overlay: false,
