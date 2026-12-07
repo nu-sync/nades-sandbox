@@ -115,6 +115,7 @@ struct Args {
     budget_mb: Option<u64>,
     packs: Option<PathBuf>,
     quality: Option<nades_render::Quality>,
+    debug: Option<nades_render::map::DebugView>,
 }
 
 pub(crate) fn render_quality(q: nades_control::Quality) -> nades_render::Quality {
@@ -175,6 +176,9 @@ fn args() -> Result<Args> {
             "--quality" => {
                 args.quality = Some(it.next().context("--quality needs low, medium, high, or ultra")?.parse().map_err(anyhow::Error::msg)?);
             }
+            "--debug" => {
+                args.debug = Some(it.next().context("--debug needs shaded, ao, normals, depth, albedo, ibl, or lights")?.parse().map_err(anyhow::Error::msg)?);
+            }
             "--budget-mb" => args.budget_mb = Some(it.next().and_then(|n| n.parse().ok()).context("--budget-mb needs megabytes")?),
             "--exit-after-first-frame" => args.exit_after_first_frame = true,
             "--screenshot" => args.screenshot = Some(it.next().context("--screenshot needs a file")?.into()),
@@ -222,6 +226,9 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = args()?;
+    if let Some(debug) = args.debug {
+        nades_render::map::DebugView::set_default(debug);
+    }
     assets::set_packs(args.packs.as_deref())?;
     let cli_or_env_quality = args.quality.or(env_quality()?);
     let default_quality = cli_or_env_quality.unwrap_or_default();
@@ -436,11 +443,20 @@ fn bench_offscreen(args: &Args, quality: nades_render::Quality, frames: usize) -
         view_formats: &[],
     });
     let output = output.create_view(&Default::default());
-    let camera = Camera::bench();
+    let base_view = match (args.setpos, args.setang) {
+        (Some(setpos), Some([pitch, yaw])) => {
+            let mut eye = Eye::from_setpos(setpos, pitch, yaw, args.eye.unwrap_or(64.0));
+            if let Some(fov) = args.fov {
+                eye.fov_y = fov.to_radians();
+            }
+            eye
+        }
+        _ => Camera::bench().view(),
+    };
     let mut times = Vec::with_capacity(frames);
     for k in 0..frames {
         let started = Instant::now();
-        let mut view = camera.view();
+        let mut view = base_view;
         // a little motion, so nothing is cached between frames
         view.eye.x += (k % 2) as f32 * 0.01;
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bench") });
@@ -460,7 +476,13 @@ fn bench_offscreen(args: &Args, quality: nades_render::Quality, frames: usize) -
     let mut ms: Vec<f64> = times[WARM_UP_FRAMES..].to_vec();
     ms.sort_by(f64::total_cmp);
     let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
-    println!("{{\"frames\":{frames},\"width\":{width},\"height\":{height},\"median_ms\":{:.3},\"p95_ms\":{:.3}}}", at(0.5), at(0.95));
+    let gpu_mb = (map.gpu_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0;
+    println!(
+        "{{\"frames\":{frames},\"width\":{width},\"height\":{height},\"quality\":\"{}\",\"gpu_mb\":{gpu_mb:.1},\"median_ms\":{:.3},\"p95_ms\":{:.3}}}",
+        quality.name(),
+        at(0.5),
+        at(0.95)
+    );
     Ok(())
 }
 

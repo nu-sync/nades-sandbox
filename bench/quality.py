@@ -2,17 +2,18 @@
 # requires-python = ">=3.12"
 # dependencies = ["numpy>=2", "pillow>=11"]
 # ///
-"""Side-by-side Digital Twin visual & performance benchmark: nades-sandbox (v1) vs nades-twin (low/medium/high/ultra).
+"""Side-by-side visual & performance benchmark for nades-sandbox quality presets (low / medium / high / ultra).
 
-    uv run bench/twin.py [--runs 5] [--frames 90] [--sizes 1280x720,2880x1800] [--skip-visuals]
-    uv run bench/twin.py --html-only .runs/twin-<timestamp> [--export-html docs/realism]
+    uv run bench/quality.py [--runs 5] [--frames 90] [--sizes 1280x720,2880x1800] [--skip-visuals]
+    uv run bench/quality.py --baseline /path/to/older/nades-sandbox [--runs 5]
+    uv run bench/quality.py --html-only .runs/quality-<timestamp> [--export-html docs/realism]
 
 Methodology (follows AGENTS.md performance rules):
-- Warm-up throwaway launch per binary first so macOS executable verification does not skew medians.
-- Alternated runs across all 5 tiers (v1, low, medium, high, ultra) for each (scene, size) pair with n >= 5 rounds.
+- Warm-up throwaway launch first so macOS executable verification does not skew medians.
+- Alternated runs across all presets (low, medium, high, ultra; plus optional --baseline) with n >= 5 rounds.
 - Records `sysctl -n vm.loadavg` beside every benchmark block.
 - Produces side-by-side renders, contact sheets, JSON data, and an interactive HTML contact-sheet comparison page
-  in `.runs/twin-<timestamp>/index.html`.
+  in `.runs/quality-<timestamp>/index.html`.
 """
 
 from __future__ import annotations
@@ -32,14 +33,15 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKS = Path.home() / ".cache/nades/packs"
 RUNS = ROOT / ".runs"
 PRESETS = ("low", "medium", "high", "ultra")
-ALL_VIEWS = (
-    ("v1", "nades-sandbox (v1)", "1× · baseline"),
-    ("low", "twin · Low", "1× · 512 px · sky IBL · fast water"),
-    ("medium", "twin · Medium", "1× · 1024 px · half AO · cubemaps · parallax"),
-    ("high", "twin · High", "4× MSAA · 1024 px · full AO · indoor lights"),
-    ("ultra", "twin · Ultra", "4× MSAA · 2048 px · 4×4 AO · 16× AF · full PBR"),
-    ("ao", "twin · XeGTAO", "Screen-space indirect AO"),
+ALL_VIEWS_WITH_BASELINE = (
+    ("v1", "baseline", "1× · reference"),
+    ("low", "Low", "1× · 512 px · sky IBL · fast water"),
+    ("medium", "Medium", "1× · 1024 px · half AO · cubemaps · parallax"),
+    ("high", "High", "4× MSAA · 1024 px · full AO · indoor lights"),
+    ("ultra", "Ultra", "4× MSAA · 2048 px · 4×4 AO · 16× AF · default"),
+    ("ao", "XeGTAO", "Screen-space indirect AO"),
 )
+ALL_VIEWS_PRESETS = ALL_VIEWS_WITH_BASELINE[1:]
 
 
 @dataclass(frozen=True)
@@ -165,23 +167,7 @@ def run_json(cmd: list[str], timeout: float = 180.0) -> dict:
     return json.loads(lines[-1])
 
 
-def v1_args(binary: Path, cam: SceneCam, size: str) -> list[str]:
-    return [
-        str(binary),
-        "--map",
-        cam.map_name,
-        "--setpos",
-        cam.setpos,
-        "--setang",
-        cam.setang,
-        "--eye",
-        str(cam.eye),
-        "--size",
-        size,
-    ]
-
-
-def twin_args(binary: Path, cam: SceneCam, size: str, quality: str, debug: str = "shaded") -> list[str]:
+def sandbox_args(binary: Path, cam: SceneCam, size: str, quality: str | None = None, debug: str = "shaded") -> list[str]:
     cmd = [
         str(binary),
         "--map",
@@ -194,9 +180,9 @@ def twin_args(binary: Path, cam: SceneCam, size: str, quality: str, debug: str =
         str(cam.eye),
         "--size",
         size,
-        "--quality",
-        quality,
     ]
+    if quality is not None:
+        cmd.extend(["--quality", quality])
     if debug != "shaded":
         cmd.extend(["--debug", debug])
     return cmd
@@ -214,8 +200,12 @@ def draw_label(img: Image.Image, text: str) -> Image.Image:
     return out
 
 
-def make_contact_sheet(rows: list[tuple[SceneCam, dict[str, Path]]], out_path: Path) -> None:
-    cols = [("v1", "nades-sandbox (v1)"), ("low", "twin: low"), ("ultra", "twin: ultra"), ("ao", "twin: XeGTAO")]
+def make_contact_sheet(rows: list[tuple[SceneCam, dict[str, Path]]], out_path: Path, has_baseline: bool) -> None:
+    cols = (
+        [("v1", "baseline"), ("low", "Low"), ("ultra", "Ultra"), ("ao", "XeGTAO")]
+        if has_baseline
+        else [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("ultra", "Ultra")]
+    )
     tw, th = 480, 270
     gap = 6
     sheet = Image.new("RGB", (len(cols) * tw + (len(cols) + 1) * gap, len(rows) * th + (len(rows) + 1) * gap), (18, 20, 24))
@@ -228,8 +218,12 @@ def make_contact_sheet(rows: list[tuple[SceneCam, dict[str, Path]]], out_path: P
     sheet.save(out_path, optimize=True)
 
 
-def make_crop_sheet(rows: list[tuple[SceneCam, dict[str, Path]]], out_path: Path) -> None:
-    cols = [("v1", "nades-sandbox (v1)"), ("medium", "twin: medium"), ("high", "twin: high"), ("ultra", "twin: ultra")]
+def make_crop_sheet(rows: list[tuple[SceneCam, dict[str, Path]]], out_path: Path, has_baseline: bool) -> None:
+    cols = (
+        [("v1", "baseline"), ("medium", "Medium"), ("high", "High"), ("ultra", "Ultra")]
+        if has_baseline
+        else [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("ultra", "Ultra")]
+    )
     tw, th = 420, 236
     gap = 6
     sheet = Image.new("RGB", (len(cols) * tw + (len(cols) + 1) * gap, len(rows) * th + (len(rows) + 1) * gap), (18, 20, 24))
@@ -253,9 +247,11 @@ def svg_frame_time_chart(benchmarks: list[dict], size: str) -> str:
     rows = [b for b in benchmarks if b["size"] == size]
     if not rows:
         return ""
+    has_v1 = "v1" in rows[0]["tiers"]
+    base_key = "v1" if has_v1 else "low"
     tiers = [
-        ("v1", "v1 baseline", "#94a3b8"),
-        ("low", "Low", "#93c5fd"),
+        *( [("v1", "baseline", "#94a3b8")] if has_v1 else [] ),
+        ("low", "Low", "#93c5fd" if has_v1 else "#94a3b8"),
         ("medium", "Medium", "#60a5fa"),
         ("high", "High", "#2563eb"),
         ("ultra", "Ultra", "#1d4ed8"),
@@ -316,10 +312,10 @@ def svg_frame_time_chart(benchmarks: list[dict], size: str) -> str:
             y = bars_y + ti * (bar_h + bar_gap)
             val = d["median_ms"]
             bw = max(2.0, sx(val) - left)
-            delta = d["delta_vs_v1_ms"]
-            val_txt = f"{val:.2f} ms" if key == "v1" else f"{val:.2f} ms ({delta:+.2f})"
-            weight = "600" if key in ("v1", "ultra") else "500"
-            tfill = "#0f172a" if key in ("v1", "ultra") else "#475569"
+            delta = d.get("delta_vs_v1_ms", d.get("delta_vs_base_ms", 0.0))
+            val_txt = f"{val:.2f} ms" if key == base_key else f"{val:.2f} ms ({delta:+.2f})"
+            weight = "600" if key in (base_key, "ultra") else "500"
+            tfill = "#0f172a" if key in (base_key, "ultra") else "#475569"
             parts.append(
                 f'<text x="{left - 8}" y="{y + 10.5}" text-anchor="end" font-size="10.5" fill="#64748b">{html.escape(tlabel)}</text>'
             )
@@ -390,9 +386,12 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
     runs = results.get("runs", 5)
     frames = results.get("frames_per_run", 90)
 
-    # Identify scenes present in image directory
+    # Identify scenes & whether baseline ("v1") images exist
     img_root = out_dir / image_rel_dir
-    scenes_present = [s for s in SCENES if (img_root / f"{s.name}_v1.{image_ext}").is_file()]
+    has_baseline = any((img_root / f"{s.name}_v1.{image_ext}").is_file() for s in SCENES)
+    views = ALL_VIEWS_WITH_BASELINE if has_baseline else ALL_VIEWS_PRESETS
+    probe_key = "v1" if has_baseline else "ultra"
+    scenes_present = [s for s in SCENES if (img_root / f"{s.name}_{probe_key}.{image_ext}").is_file()]
     if not scenes_present:
         scenes_present = list(SCENES)
 
@@ -415,7 +414,7 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
     scene_payload = []
     for cam in scenes_present:
         cx, cy, hw = cam.crop
-        imgs = {k: f"{image_rel_dir}/{cam.name}_{k}.{image_ext}" for k, _, _ in ALL_VIEWS}
+        imgs = {k: f"{image_rel_dir}/{cam.name}_{k}.{image_ext}" for k, _, _ in views}
         b_scene = bench_by_scene.get(cam.name, {})
         vram = vram_mb.get(cam.map_name, {})
         scene_payload.append(
@@ -445,15 +444,20 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
         f'<a class="pill" href="#scene-{html.escape(s["name"])}">{html.escape(s["title"])}</a>' for s in scene_payload
     )
 
-    view_meta_json = json.dumps([{"key": k, "label": lbl, "sub": sub} for k, lbl, sub in ALL_VIEWS])
+    view_meta_json = json.dumps([{"key": k, "label": lbl, "sub": sub} for k, lbl, sub in views])
     scenes_json = json.dumps(scene_payload)
+    sheet4_json = json.dumps(["v1", "low", "ultra", "ao"] if has_baseline else ["low", "medium", "high", "ultra"])
+    base_key_js = "v1" if has_baseline else "low"
+    base_label = "baseline" if has_baseline else "Low"
+    all_label = f"All {len(views)} Views"
+    legend_base = '<span><i style="background:#94a3b8"></i>baseline</span><span><i style="background:#93c5fd"></i>Low</span>' if has_baseline else '<span><i style="background:#94a3b8"></i>Low</span>'
 
     page = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>nades-twin · Phase 2 (Pack v5) Contact Sheet &amp; Quality Comparison</title>
+<title>nades-sandbox · Pack v5 Quality Preset Contact Sheet</title>
 <style>
   :root {{
     --bg: #ffffff;
@@ -684,9 +688,9 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
 <body>
 <div class="wrap">
   <header class="hero">
-    <div class="eyebrow">nades-sandbox · Digital Twin Phase 2 (Pack v5)</div>
+    <div class="eyebrow">nades-sandbox · Pack v5 Quality Comparison</div>
     <h1>CS2 PBR shaders, parallax windows, indoor cubemaps &amp; direct lights across Low / Medium / High / Ultra</h1>
-    <p class="lead">Side-by-side contact sheet comparing legacy <code>nades-sandbox</code> (v1) against the clean-room <code>nades-twin</code> renderer across <b>Low</b> (512 px), <b>Medium</b> (1024 px + cubemaps + parallax), <b>High</b> (4× MSAA + full XeGTAO + indoor lights), and <b>Ultra</b> (2048 px + 4×4 XeGTAO + 16× AF) from one Pack v5 file per map.</p>
+    <p class="lead">Side-by-side contact sheet across <b>Low</b> (512 px), <b>Medium</b> (1024 px + cubemaps + parallax), <b>High</b> (4× MSAA + full XeGTAO + indoor lights), and <b>Ultra</b> (default · 2048 px + 4×4 XeGTAO + 16× AF) from one Pack v5 file per map.</p>
     <div class="kpis">
       <div class="kpi">
         <div class="label">Ultra @ 1280×720</div>
@@ -714,7 +718,7 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
   <div class="toolbar">
     <div class="seg" role="tablist" aria-label="Comparison layout">
       <button type="button" data-mode="sheet4" class="active">Contact Sheet (4-up)</button>
-      <button type="button" data-mode="sheet6">All 6 Tiers</button>
+      <button type="button" data-mode="sheet6">{all_label}</button>
       <button type="button" data-mode="wipe">A/B Wipe Slider</button>
     </div>
 
@@ -731,7 +735,7 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
     </div>
 
     <nav class="pills" aria-label="Jump to scene">{nav_pills}</nav>
-    <div class="hint">Click any tile for full-res inspection · <kbd>1</kbd>–<kbd>6</kbd> switch tier · hold <kbd>Space</kbd> to blink against v1 · <kbd>Z</kbd> toggle 2× zoom · <kbd>←</kbd>/<kbd>→</kbd> change scene</div>
+    <div class="hint">Click any tile for full-res inspection · <kbd>1</kbd>–<kbd>{len(views)}</kbd> switch tier · hold <kbd>Space</kbd> to blink against {base_label} · <kbd>Z</kbd> toggle 2× zoom · <kbd>←</kbd>/<kbd>→</kbd> change scene</div>
   </div>
 
   <main id="scenes" class="scenes"></main>
@@ -744,8 +748,7 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
         <h3>Offscreen Frame Time · 1280×720</h3>
         <p>Median ms/frame (lower is faster). Delta vs legacy v1 shown in parentheses.</p>
         <div class="legend">
-          <span><i style="background:#94a3b8"></i>v1 baseline</span>
-          <span><i style="background:#93c5fd"></i>Low</span>
+          {legend_base}
           <span><i style="background:#60a5fa"></i>Medium</span>
           <span><i style="background:#2563eb"></i>High</span>
           <span><i style="background:#1d4ed8"></i>Ultra</span>
@@ -756,8 +759,7 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
         <h3>Offscreen Frame Time · 2880×1800 (Retina)</h3>
         <p>Median ms/frame at 5.18 MP. All presets hold under the 16.7 ms (60 fps) budget.</p>
         <div class="legend">
-          <span><i style="background:#94a3b8"></i>v1 baseline</span>
-          <span><i style="background:#93c5fd"></i>Low</span>
+          {legend_base}
           <span><i style="background:#60a5fa"></i>Medium</span>
           <span><i style="background:#2563eb"></i>High</span>
           <span><i style="background:#1d4ed8"></i>Ultra</span>
@@ -773,8 +775,8 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
   </section>
 
   <footer>
-    <span>Run <code>twin-{html.escape(stamp)}</code> · Generated by <code>bench/twin.py</code></span>
-    <span>Phase 2 (Pack v5): <code>csgo_complex</code> metal/emissives, 3-layer parallax windows, indoor <code>EnvMapArray</code> cubemaps, 4-channel shadowed indoor direct lights &amp; 2048 px Ultra tier.</span>
+    <span>Run <code>quality-{html.escape(stamp)}</code> · Generated by <code>bench/quality.py</code></span>
+    <span>Pack v5: <code>csgo_complex</code> metal/emissives, 3-layer parallax windows, indoor <code>EnvMapArray</code> cubemaps, 4-channel shadowed indoor direct lights &amp; 2048 px Ultra default.</span>
   </footer>
 </div>
 
@@ -793,19 +795,20 @@ def write_html_report(out_dir: Path, results: dict, image_rel_dir: str = "render
   </div>
   <div class="lb-foot">
     <span id="lbFocus"></span>
-    <span>Hold <kbd>Space</kbd> to blink vs <b>v1</b> · <kbd>1</kbd>–<kbd>6</kbd> switch tier · <kbd>←</kbd>/<kbd>→</kbd> prev/next scene</span>
+    <span>Hold <kbd>Space</kbd> to blink vs <b>{base_label}</b> · <kbd>1</kbd>–<kbd>{len(views)}</kbd> switch tier · <kbd>←</kbd>/<kbd>→</kbd> prev/next scene</span>
   </div>
 </div>
 
 <script>
 const VIEWS = {view_meta_json};
 const SCENES = {scenes_json};
-const SHEET4_KEYS = ['v1', 'low', 'ultra', 'ao'];
+const SHEET4_KEYS = {sheet4_json};
+const BASE_KEY = '{base_key_js}';
 
 const state = {{
   mode: 'sheet4',
   zoom: 1,
-  tierA: 'v1',
+  tierA: BASE_KEY,
   tierB: 'ultra',
   wipePct: 50,
   lbOpen: false,
@@ -855,7 +858,8 @@ function formatBadges(scene) {{
   const b720 = scene.bench && scene.bench['1280x720'];
   const b1800 = scene.bench && scene.bench['2880x1800'];
   if (b720) {{
-    out.push(`<span class="badge accent">720p: v1 ${{b720.v1.median_ms.toFixed(2)}} → Ultra ${{b720.ultra.median_ms.toFixed(2)}} ms</span>`);
+    const baseMs = (b720[BASE_KEY] || b720.low).median_ms;
+    out.push(`<span class="badge accent">720p: ${{BASE_KEY === 'v1' ? 'baseline' : 'Low'}} ${{baseMs.toFixed(2)}} → Ultra ${{b720.ultra.median_ms.toFixed(2)}} ms</span>`);
   }}
   if (b1800) {{
     out.push(`<span class="badge">1800p: Ultra ${{b1800.ultra.median_ms.toFixed(2)}} ms</span>`);
@@ -868,7 +872,7 @@ function formatBadges(scene) {{
 
 function renderTile(scene, si, key) {{
   const v = viewByKey[key];
-  const isTwin = key !== 'v1';
+  const isTwin = key !== BASE_KEY;
   return `
     <div class="tile" data-scene="${{si}}" data-view="${{key}}" title="Click to inspect full resolution">
       <div class="tile-frame">
@@ -993,7 +997,7 @@ function closeLightbox() {{
 
 function updateLightbox() {{
   const scene = SCENES[state.lbScene];
-  const activeKey = state.lbBlink ? 'v1' : state.lbView;
+  const activeKey = state.lbBlink ? BASE_KEY : state.lbView;
   const v = viewByKey[activeKey];
   lbTitle.textContent = `${{scene.title}} (${{state.lbScene + 1}} / ${{SCENES.length}})`;
   lbImg.src = scene.images[activeKey];
@@ -1046,14 +1050,14 @@ def export_docs_html(run_dir: Path, dest_dir: Path, jpeg_quality: int = 84) -> P
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--v1", type=Path, default=ROOT / "target/release/nades-sandbox")
-    parser.add_argument("--twin", type=Path, default=ROOT / "target/release/nades-twin")
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/nades-sandbox")
+    parser.add_argument("--baseline", type=Path, default=None, help="Optional older nades-sandbox binary to A/B against")
     parser.add_argument("--runs", type=int, default=5, help="Alternated rounds per (scene, size); >= 5 recommended")
     parser.add_argument("--frames", type=int, default=90, help="Offscreen frames per benchmark run (> 30)")
     parser.add_argument("--sizes", default="1280x720,2880x1800", help="Comma-separated WxH sizes to benchmark")
     parser.add_argument("--bench-scenes", default="inferno_water,nuke_indoor,cache_courtyard,cache_windows", help="Scenes to time")
     parser.add_argument("--skip-visuals", action="store_true")
-    parser.add_argument("--html-only", type=Path, help="Regenerate index.html from an existing .runs/twin-* directory")
+    parser.add_argument("--html-only", type=Path, help="Regenerate index.html from an existing .runs/quality-* or .runs/twin-* directory")
     parser.add_argument("--export-html", type=Path, help="Also export a JPEG-backed standalone index.html into this folder (e.g. docs/realism)")
     opts = parser.parse_args()
 
@@ -1071,16 +1075,18 @@ def main() -> int:
     if not available:
         raise SystemExit(f"No packed maps found under {PACKS}")
 
+    has_baseline = opts.baseline is not None
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    out_dir = RUNS / f"twin-{stamp}"
+    out_dir = RUNS / f"quality-{stamp}"
     render_dir = out_dir / "renders"
     render_dir.mkdir(parents=True, exist_ok=True)
 
-    # Throwaway launch for each binary so macOS code-signing checks are excluded from timings.
+    # Throwaway launch per binary so macOS code-signing checks are excluded from timings.
     print("Warming up binaries (excluded from measurements)...", flush=True)
     first = available[0]
-    run_json(v1_args(opts.v1, first, "640x360") + ["--bench-offscreen", "35"])
-    run_json(twin_args(opts.twin, first, "640x360", "low") + ["--bench-offscreen", "35"])
+    if opts.baseline is not None:
+        run_json(sandbox_args(opts.baseline, first, "640x360") + ["--bench-offscreen", "35"])
+    run_json(sandbox_args(opts.binary, first, "640x360", "low") + ["--bench-offscreen", "35"])
 
     visual_rows: list[tuple[SceneCam, dict[str, Path]]] = []
     vram_by_map: dict[str, dict[str, float]] = {}
@@ -1089,28 +1095,28 @@ def main() -> int:
         print(f"Rendering side-by-side visuals for {len(available)} scenes at 1280x720...", flush=True)
         for cam in available:
             files: dict[str, Path] = {}
-            p_v1 = render_dir / f"{cam.name}_v1.png"
-            run_json(v1_args(opts.v1, cam, "1280x720") + ["--render", str(p_v1)])
-            files["v1"] = p_v1
-            vram_by_map[cam.map_name] = {}
+            if opts.baseline is not None:
+                p_v1 = render_dir / f"{cam.name}_v1.png"
+                run_json(sandbox_args(opts.baseline, cam, "1280x720") + ["--render", str(p_v1)])
+                files["v1"] = p_v1
             for tier in PRESETS:
                 p_tier = render_dir / f"{cam.name}_{tier}.png"
-                meta = run_json(twin_args(opts.twin, cam, "1280x720", tier) + ["--render", str(p_tier)])
+                run_json(sandbox_args(opts.binary, cam, "1280x720", tier) + ["--render", str(p_tier)])
                 files[tier] = p_tier
-                vram_by_map[cam.map_name][tier] = meta["gpu_mb"]
             p_ao = render_dir / f"{cam.name}_ao.png"
-            run_json(twin_args(opts.twin, cam, "1280x720", "ultra", debug="ao") + ["--render", str(p_ao)])
+            run_json(sandbox_args(opts.binary, cam, "1280x720", "ultra", debug="ao") + ["--render", str(p_ao)])
             files["ao"] = p_ao
             visual_rows.append((cam, files))
             print(f"  rendered {cam.name} ({cam.map_name})", flush=True)
 
-        make_contact_sheet(visual_rows, out_dir / "sheet.png")
-        make_crop_sheet(visual_rows, out_dir / "crops.png")
+        make_contact_sheet(visual_rows, out_dir / "sheet.png", has_baseline)
+        make_crop_sheet(visual_rows, out_dir / "crops.png", has_baseline)
 
     bench_names = {n.strip() for n in opts.bench_scenes.split(",") if n.strip()}
     bench_scenes = [s for s in available if s.name in bench_names] or available[:3]
     sizes = [s.strip() for s in opts.sizes.split(",") if s.strip()]
-    tiers = ("v1",) + PRESETS
+    tiers = (("v1",) + PRESETS) if has_baseline else PRESETS
+    base_key = "v1" if has_baseline else "low"
 
     results: dict[str, dict] = {
         "timestamp": stamp,
@@ -1129,37 +1135,36 @@ def main() -> int:
             for r in range(opts.runs):
                 order = tiers if r % 2 == 0 else tuple(reversed(tiers))
                 for t in order:
-                    if t == "v1":
-                        res = run_json(v1_args(opts.v1, cam, size) + ["--bench-offscreen", str(opts.frames)])
+                    if t == "v1" and opts.baseline is not None:
+                        res = run_json(sandbox_args(opts.baseline, cam, size) + ["--bench-offscreen", str(opts.frames)])
                         samples[t].append({"median_ms": res["median_ms"], "p95_ms": res["p95_ms"]})
                     else:
-                        res = run_json(twin_args(opts.twin, cam, size, t) + ["--bench-offscreen", str(opts.frames)])
-                        samples[t].append(
-                            {
-                                "median_ms": res["bench"]["median_ms"],
-                                "p95_ms": res["bench"]["p95_ms"],
-                                "gpu_mb": res["gpu_mb"],
-                                "upload_ms": res["upload_ms"],
-                            }
-                        )
+                        res = run_json(sandbox_args(opts.binary, cam, size, t) + ["--bench-offscreen", str(opts.frames)])
+                        entry = {"median_ms": res["median_ms"], "p95_ms": res["p95_ms"]}
+                        if "gpu_mb" in res:
+                            entry["gpu_mb"] = res["gpu_mb"]
+                            vram_by_map.setdefault(cam.map_name, {})[t] = res["gpu_mb"]
+                        samples[t].append(entry)
             load_after = loadavg()
             summary = {}
-            v1_med = statistics.median(x["median_ms"] for x in samples["v1"])
+            base_med = statistics.median(x["median_ms"] for x in samples[base_key])
             for t in tiers:
                 med = round(statistics.median(x["median_ms"] for x in samples[t]), 3)
                 p95 = round(statistics.median(x["p95_ms"] for x in samples[t]), 3)
                 entry = {
                     "median_ms": med,
                     "p95_ms": p95,
-                    "delta_vs_v1_ms": round(med - v1_med, 3),
-                    "ratio_vs_v1": round(med / v1_med, 3) if v1_med > 0 else None,
+                    "delta_vs_base_ms": round(med - base_med, 3),
+                    "ratio_vs_base": round(med / base_med, 3) if base_med > 0 else None,
                     "rounds": samples[t],
                 }
-                if t != "v1":
+                if has_baseline:
+                    entry["delta_vs_v1_ms"] = entry["delta_vs_base_ms"]
+                if "gpu_mb" in samples[t][0]:
                     entry["gpu_mb"] = samples[t][0]["gpu_mb"]
                 summary[t] = entry
                 gpu_str = f" | gpu={entry['gpu_mb']:6.1f} MB" if "gpu_mb" in entry else ""
-                print(f"  {t:6s}: median={med:6.3f} ms  p95={p95:6.3f} ms  (vs v1: {entry['delta_vs_v1_ms']:+6.3f} ms){gpu_str}", flush=True)
+                print(f"  {t:6s}: median={med:6.3f} ms  p95={p95:6.3f} ms  (vs {base_key}: {entry['delta_vs_base_ms']:+6.3f} ms){gpu_str}", flush=True)
             results["benchmarks"].append(
                 {
                     "scene": cam.name,

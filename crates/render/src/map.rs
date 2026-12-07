@@ -252,6 +252,25 @@ pub enum DebugView {
     Lights,
 }
 
+static DEBUG_VIEW: OnceLock<DebugView> = OnceLock::new();
+
+impl std::str::FromStr for DebugView {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shaded" | "none" => Ok(DebugView::Shaded),
+            "ao" => Ok(DebugView::Ao),
+            "normals" | "normal" => Ok(DebugView::Normals),
+            "depth" => Ok(DebugView::Depth),
+            "albedo" => Ok(DebugView::Albedo),
+            "ibl" | "cubemaps" => Ok(DebugView::Ibl),
+            "lights" => Ok(DebugView::Lights),
+            other => Err(format!("unknown debug view '{other}' (expected shaded, ao, normals, depth, albedo, ibl, lights)")),
+        }
+    }
+}
+
 impl DebugView {
     pub fn as_u32(self) -> u32 {
         match self {
@@ -265,17 +284,18 @@ impl DebugView {
         }
     }
 
-    /// Reads optional `NADES_DEBUG` environment override once per process.
+    /// Installs a process-wide CLI `--debug` override before the first render.
+    pub fn set_default(view: Self) {
+        let _ = DEBUG_VIEW.set(view);
+    }
+
+    /// Reads the CLI `--debug` override or optional `NADES_DEBUG` environment variable once per process.
     pub fn from_env() -> Self {
-        static DEBUG: OnceLock<DebugView> = OnceLock::new();
-        *DEBUG.get_or_init(|| match std::env::var("NADES_DEBUG").as_deref() {
-            Ok("ao") => DebugView::Ao,
-            Ok("normals" | "normal") => DebugView::Normals,
-            Ok("depth") => DebugView::Depth,
-            Ok("albedo") => DebugView::Albedo,
-            Ok("ibl" | "cubemaps") => DebugView::Ibl,
-            Ok("lights") => DebugView::Lights,
-            _ => DebugView::Shaded,
+        *DEBUG_VIEW.get_or_init(|| {
+            std::env::var("NADES_DEBUG")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(DebugView::Shaded)
         })
     }
 }

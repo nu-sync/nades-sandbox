@@ -52,7 +52,7 @@ flowchart TD
 ---
 
 ### P1 · Quality Preset Scaffolding & Benchmark Harness — **Shipped** ([S74–S75](../decisions.md))
-- **Delivered:** `Quality` / `QualityConfig` (`Low`, `Medium`, `High`, `Ultra`, default `Ultra`) in `crates/render/src/quality.rs`, `crates/control`, `crates/mcp`, and `nades-sandbox` (`--quality`, `NADES_SANDBOX_QUALITY`, persisted state, `--ui` dropdown), plus [`bench/twin.py`](../../bench/twin.py) and **[index.html](index.html)**.
+- **Delivered:** `Quality` / `QualityConfig` (`Low`, `Medium`, `High`, `Ultra`, default `Ultra`) in `crates/render/src/quality.rs`, `crates/control`, `crates/mcp`, and `nades-sandbox` (`--quality`, `--debug`, `NADES_SANDBOX_QUALITY`, persisted state, `--ui` dropdown), plus [`bench/quality.py`](../../bench/quality.py) and **[index.html](index.html)**.
 
 ### P2 · Hardware MSAA (4×) + Alpha-to-Coverage + Compute Resolve — **Shipped** ([S74–S75](../decisions.md))
 - **Delivered:** Depth + octahedral view-space normal prepass with sharpened 4× MSAA Alpha-to-Coverage on `Stage::Mask`, compute resolve (`resolve_msaa4.wgsl` / `resolve_1x.wgsl` + depth-only re-resolve for forward depth writers), and MSAA-matched `ThrowLayer` scene rendering in `crates/render/`.

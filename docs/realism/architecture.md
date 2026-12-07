@@ -7,12 +7,12 @@ This document locks in the architectural decisions for bringing `nades-sandbox` 
 ## 1. Core Architectural Decisions
 
 ### Decision 1 · Scoped Clean-Room Digital Twin → Unified Production Cutover *(Shipped)*
-- **Choice:** Build and validate the next-generation map renderer side-by-side in **`crates/twin`** (Phase 1 on Pack v4, Phase 2 on Pack v5), then promote its unified shaders, quality presets, mip-offset upload, and 6-pass Forward+ frame graph cleanly into **`crates/render`** (Phase 3), retiring legacy `crates/render/src/map.wgsl` and delegating `crates/twin` to `nades_render`.
+- **Choice:** Build and validate the next-generation map renderer side-by-side in **`crates/twin`** (Phase 1 on Pack v4, Phase 2 on Pack v5), then promote its unified shaders, quality presets, mip-offset upload, and 6-pass Forward+ frame graph cleanly into **`crates/render`** (Phase 3), retiring both legacy `crates/render/src/map.wgsl` and the temporary `crates/twin` scaffolding.
 - **Why:**
   - ~75% of the workspace (~29k LOC across `physics`, `effects`, `scene`, `mcp`, `control`, `sandbox`, `demo`, `source2`) has zero realism debt and encodes 70+ empirically calibrated decisions.
   - 95% of the realism debt lived in map packing (`crates/packer`) and map rendering (`crates/render/src/{map,post}.{rs,wgsl}`).
   - Building side-by-side enabled **pixel-for-pixel, millisecond-for-millisecond A/B comparisons** via `bench/twin.py` on identical cameras (`--map`, `--setpos`, `--setang`, `--eye`, `--size`, `--quality`, `--render`, `--bench-offscreen`) before retiring the legacy renderer.
-  - **Cutover (Shipped in [S75](../decisions.md)):** `crates/render/` is now the single source of truth (`-1,485` net LOC, zero duplicate WGSL), while `nades-twin` stays compiling and CLI-compatible by wrapping `nades_render::map::Map`.
+  - **Cutover (Shipped in [S75](../decisions.md)):** `crates/render/` is now the single source of truth, `--debug shaded|ao|normals|depth|albedo|ibl|lights` lives directly on `nades-sandbox`, `bench/twin.py` was promoted to [`bench/quality.py`](../../bench/quality.py), and `crates/twin/` has been retired.
 
 ### Decision 2 · Explicit Forward+ Frame Graph with Depth-Normal Prepass
 - **Choice:** Replace the single-pass uber-shader (`map.wgsl`) with an explicit multi-pass frame graph and modular WGSL shaders:
@@ -46,7 +46,7 @@ flowchart LR
 
 ### Decision 5 · Modular WGSL Shaders Matching Source 2 Families *(Shipped)*
 - **Choice:** Split shading logic into focused, composable WGSL modules inside `crates/render/src/shaders/` (`common.wgsl`, `lighting.wgsl`, `prepass.wgsl`, `resolve_msaa4.wgsl`, `resolve_1x.wgsl`, `gtao.wgsl`, `map.wgsl`, `transparent.wgsl`) alongside `smoke.wgsl`, `throw.wgsl`, and `post.wgsl`, retiring legacy monolithic `crates/render/src/map.wgsl`.
-- **Why:** Cleaner maintenance, single source of truth shared by `nades-sandbox` and `nades-twin`, lower per-pipeline VGPR pressure, and direct 1:1 correspondence with Source 2 Viewer's `.slang` shader structure.
+- **Why:** Cleaner maintenance, single source of truth in `crates/render/`, lower per-pipeline VGPR pressure, and direct 1:1 correspondence with Source 2 Viewer's `.slang` shader structure.
 
 ---
 
@@ -61,7 +61,7 @@ flowchart LR
 
 ## Phase 1 Measured Results (`crates/twin` on Pack v4)
 
-Measured via [`bench/twin.py`](../../bench/twin.py) (`.runs/twin-20261206-204541/`, **5 alternated rounds × 90 offscreen frames**, order reversed on odd rounds, warm-up launch discarded, macOS load average `7.54–8.69`).
+Measured via [`bench/quality.py`](../../bench/quality.py) (then `bench/twin.py`, `.runs/twin-20261206-204541/`, **5 alternated rounds × 90 offscreen frames**, order reversed on odd rounds, warm-up launch discarded, macOS load average `7.54–8.69`).
 
 ### Visual Comparison (v1 vs `twin: low` vs `twin: ultra` vs `XeGTAO`)
 
@@ -104,7 +104,7 @@ Key observations:
 
 ## Phase 2 Measured Results (Pack v5 Across All 7 Maps)
 
-Measured via [`bench/twin.py`](../../bench/twin.py) (`.runs/twin-20261206-223801/`, **5 alternated rounds × 90 offscreen frames**, warm-up discarded, `vm.loadavg` `10.88–12.69`) and exported to **[index.html](index.html)**.
+Measured via [`bench/quality.py`](../../bench/quality.py) (then `bench/twin.py`, `.runs/twin-20261206-223801/`, **5 alternated rounds × 90 offscreen frames**, warm-up discarded, `vm.loadavg` `10.88–12.69`) and exported to **[index.html](index.html)**.
 
 ### 3-Tier Single-Pack VRAM (`gpu_mb`, Pack v5)
 

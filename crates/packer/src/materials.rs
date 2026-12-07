@@ -20,7 +20,7 @@ use crate::gltf;
 /// Scene units per Hammer unit: the export's metres.
 pub const INCH: f32 = 0.0254;
 /// The longest side a colour, normal, detail, self-illum, or window-mask texture keeps (2048 px in Pack v5;
-/// `crates/twin/src/upload.rs` slices down to 1024 px on Medium/High and 512 px on Low).
+/// `crates/render/src/upload.rs` slices down to 1024 px on Medium/High and 512 px on Low).
 pub const DETAIL_SIZE: u32 = 2048;
 /// The longest side metalness, tint, detail, and effect masks keep.
 pub const MASK_SIZE: u32 = 1024;

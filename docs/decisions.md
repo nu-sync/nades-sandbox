@@ -2501,8 +2501,9 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
 - **Phase 3 — Production Cutover (`crates/render`, `crates/sandbox`, `crates/control`, `crates/mcp`):**
   - **Unified shaders & upload:** promoted `quality.rs`, `upload.rs` (mip-offset slicing + Metal zero-copy `buffer_over`,
     paced uploads, cross-map shared GPU texture cache, chunked Windows/Linux fallback), and `shaders/*.wgsl` into
-    `crates/render/`. Retired legacy `crates/render/src/map.wgsl` and duplicate `crates/twin/src/{quality,upload,renderer,shaders/*}`
-    (**−1,485 net LOC**); `nades-twin` delegates to `nades_render::map::Map` with identical CLI/JSON output.
+    `crates/render/`. Retired legacy `crates/render/src/map.wgsl` and the temporary `crates/twin/` crate
+    (**−1,800 net LOC**); promoted `--debug shaded|ao|normals|depth|albedo|ibl|lights` and `--setpos`/`--setang`
+    offscreen benchmarking directly onto `nades-sandbox`, and renamed `bench/twin.py` → `bench/quality.py`.
   - **Full simulator parity:** wired dynamic throw `PointLight` (Lambert/π) into `lighting.wgsl`; ran `ThrowLayer`
     scene draws (arcs, bounce/landing marks, flying grenade models, flash stars, GPU-skinned POV viewmodels) in Pass 4
     matching active MSAA (`1×`/`4×`) with depth-only re-resolve (`resolve_depth_msaa4` / `resolve_depth_1x`) whenever
@@ -2514,7 +2515,7 @@ shutdown. Process-boundary regressions prevent a repeat from silently passing th
     override, persisted quality in `state.json`, and a live Quality selector in `--ui`; added `nades_control::Quality`,
     `AppState.quality`, `RenderResponse.quality`, and optional backward-compatible `quality` on `app_start`,
     `view_render`, `video_render`, `lineup_render`, and `VideoRequest` without altering `scene.rs` v1/v2.
-- **Phase 3 Measured & Verified (default `High`, `NADES_SANDBOX_STATE` on scratch file):**
+- **Phase 3 Measured & Verified (`High` initial cutover verification before switching default to `Ultra`, `NADES_SANDBOX_STATE` on scratch file):**
   - **Startup & steady offscreen (`bench/startup.py`, `.runs/startup-20261206-230939/`, `de_cache`, heavy load 21.15–24.41):**
     `frame:presented` median **205.51 ms** (`loaded` 175.99 ms, `window` 140.42 ms, `first_gpu` 27.09 ms), `window:visible`
     median **251.27 ms** (best 203.89 ms); under lighter load during MCP verify: `loaded` **135.1 ms**, `frame:presented`
