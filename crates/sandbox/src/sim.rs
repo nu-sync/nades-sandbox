@@ -967,15 +967,37 @@ pub fn hud(throws: &[Placed], k: usize, t: f64, size: (u32, u32), crosshair: boo
     rects
 }
 
+/// Controls which tactical HUD elements are drawn on a frame.
+#[derive(Debug, Clone, Copy)]
+pub struct TacticalHudOptions {
+    pub show_players: bool,
+    pub show_hud: bool,
+    pub show_weapons: bool,
+    pub show_roster: bool,
+}
+
 /// Tactical mid-round HUD overlay for `scene` at `t` seen through `eye` into a frame `size` pixels across:
-/// top-center round/bomb/score/alive pill, projected 3D player nameplates (with `BLIND` badges), and bottom-left
-/// scenario caption.
-pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32, u32), show_players: bool, show_hud: bool) -> Vec<nades_render::hud::Rect> {
+/// top-center round/bomb/score/alive pill, active defuse progress bar, projected 3D player nameplates
+/// (with optional weapon tags and `BLIND` badges), left/right team roster strips, top-right killfeed,
+/// and bottom-left scenario caption.
+pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32, u32), options: TacticalHudOptions) -> Vec<nades_render::hud::Rect> {
     let mut rects = Vec::new();
-    if show_hud && (scene.round.is_some() || !scene.players.is_empty() || !scene.bomb.is_empty()) {
+    let mut avoid_rects = Vec::new();
+    if options.show_hud && (scene.round.is_some() || !scene.players.is_empty() || !scene.bomb.is_empty()) {
         crate::hud::round_pill(&mut rects, scene.round.as_ref(), &scene.players, &scene.bomb, t, size);
     }
-    if show_players && !scene.players.is_empty() {
+    if options.show_hud && !scene.bomb.is_empty()
+        && let Some(defuse_rect) = crate::hud::defuse_bar(&mut rects, scene.round.as_ref(), &scene.bomb, t, size)
+    {
+        avoid_rects.push(defuse_rect);
+    }
+    if options.show_hud && !scene.kills.is_empty() {
+        crate::hud::killfeed(&mut rects, &scene.kills, t, size);
+    }
+    if options.show_roster && !scene.players.is_empty() {
+        avoid_rects.extend(crate::hud::team_rosters(&mut rects, &scene.players, t, size));
+    }
+    if options.show_players && !scene.players.is_empty() {
         let aspect = size.0 as f32 / size.1.max(1) as f32;
         let vp = eye.view_proj(aspect) * nades_render::throw::source_to_scene();
         let (w, h) = (size.0 as f32, size.1 as f32);
@@ -1006,18 +1028,16 @@ pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32,
                     health: sample.health,
                     side: p.side,
                     flashed: sample.flashed,
+                    weapon: sample.weapon,
                     screen_x: sx,
                     screen_y: sy,
                     depth: clip.w,
                 });
             }
         }
-        crate::hud::nameplates(&mut rects, plates, size);
+        crate::hud::nameplates(&mut rects, plates, size, options.show_weapons, &avoid_rects);
     }
-    if show_hud && !scene.kills.is_empty() {
-        crate::hud::killfeed(&mut rects, &scene.kills, t, size);
-    }
-    if show_hud
+    if options.show_hud
         && let Some(label) = scene.round.as_ref().and_then(|r| r.label.as_deref())
     {
         crate::hud::caption(&mut rects, label, size);
@@ -1382,8 +1402,20 @@ mod tests {
         assert!(active_tracers(&shots, 10.25, Some(&wall), None, false).is_empty());
 
         // Death marker appears at alive->dead transition and expires after DEATH_MARKER_SECONDS (4.0 s).
-        use nades_control::scene::WorldPlayerSample;
-        let wp = |t: f64, alive: bool| WorldPlayerSample { t, feet: [100.0, 50.0, 0.0], eye: 64.0, pitch: 0.0, yaw: 0.0, alive, health: if alive { 100 } else { 0 }, flashed: 0.0, weapon: None };
+        use nades_control::scene::{PlayerUtility, WorldPlayerSample};
+        let wp = |t: f64, alive: bool| WorldPlayerSample {
+            t,
+            feet: [100.0, 50.0, 0.0],
+            eye: 64.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            alive,
+            health: if alive { 100 } else { 0 },
+            flashed: 0.0,
+            weapon: None,
+            primary_weapon: None,
+            utility: PlayerUtility::default(),
+        };
         let players = vec![
             ScenePlayer { name: "NiKo".into(), side: Side::Ct, samples: vec![wp(9.0, true), wp(10.0, false)] },
             ScenePlayer { name: "old_dead".into(), side: Side::T, samples: vec![wp(0.0, false)] },

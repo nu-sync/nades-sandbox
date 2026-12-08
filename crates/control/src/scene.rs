@@ -202,6 +202,10 @@ fn is_full_health(v: &u8) -> bool {
     *v == 100
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
@@ -234,6 +238,40 @@ fn is_teleport(a: [f64; 3], b: [f64; 3], dt: f64) -> bool {
     dx * dx + dy * dy + dz * dz > limit * limit
 }
 
+/// Carried grenades and defuse kit snapshot for a player at one moment (version 3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlayerUtility {
+    /// Smoke grenades carried (0–4).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub smokes: u8,
+    /// Flashbangs carried (0–4).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub flashes: u8,
+    /// HE grenades carried (0–4).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub hes: u8,
+    /// Molotovs or incendiaries carried (0–4).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub mollies: u8,
+    /// Decoy grenades carried (0–4).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub decoys: u8,
+    /// Whether the player carries a defuse kit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_kit: bool,
+}
+
+impl PlayerUtility {
+    pub fn is_empty(&self) -> bool {
+        self.smokes == 0 && self.flashes == 0 && self.hes == 0 && self.mollies == 0 && self.decoys == 0 && !self.has_kit
+    }
+
+    fn valid(&self) -> bool {
+        self.smokes <= 4 && self.flashes <= 4 && self.hes <= 4 && self.mollies <= 4 && self.decoys <= 4
+    }
+}
+
 /// One player's world state at a moment on the scene clock (version 3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -260,6 +298,12 @@ pub struct WorldPlayerSample {
     /// Active weapon name, if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon: Option<String>,
+    /// Best carried firearm (primary rifle/SMG/sniper/heavy, else secondary pistol) for roster strips, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_weapon: Option<String>,
+    /// Carried grenades and defuse kit snapshot, omitted when empty/default.
+    #[serde(default, skip_serializing_if = "PlayerUtility::is_empty")]
+    pub utility: PlayerUtility,
 }
 
 /// A player tracked on the map across the scene (version 3).
@@ -309,6 +353,8 @@ impl ScenePlayer {
             health: a.health,
             flashed: a.flashed,
             weapon: a.weapon.clone(),
+            primary_weapon: a.primary_weapon.clone(),
+            utility: a.utility,
         })
     }
 
@@ -329,10 +375,12 @@ impl ScenePlayer {
                 && s.flashed.is_finite()
                 && (0.0..=10.0).contains(&s.flashed)
                 && s.weapon.as_ref().is_none_or(|w| w.chars().count() <= 64)
+                && s.primary_weapon.as_ref().is_none_or(|w| w.chars().count() <= 64)
+                && s.utility.valid()
         };
         if !self.samples.iter().all(sample_ok) {
             return Err(invalid(
-                "A scene player's samples are finite: t in 0–200 s, feet within ±65536, eye 0–96, pitch within ±90°, flashed 0–10 s, weapon at most 64 characters.",
+                "A scene player's samples are finite: t in 0–200 s, feet within ±65536, eye 0–96, pitch within ±90°, flashed 0–10 s, weapon/primary_weapon at most 64 characters, carried grenade counts 0–4.",
             ));
         }
         if self.samples.windows(2).any(|w| w[1].t <= w[0].t) {
@@ -367,18 +415,45 @@ pub struct BombSample {
     pub carrier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// Name of the CT actively defusing the bomb at this sample, when a defuse is in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defuser: Option<String>,
+    /// Total duration of the active defuse attempt in seconds (5.0 with kit, 10.0 without).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defuse_length: Option<f64>,
+    /// Remaining seconds until the active defuse completes at this sample's time `t` (0–15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defuse_remaining: Option<f64>,
+}
+
+impl BombSample {
+    /// Whether a CT is actively defusing the planted bomb at this sample.
+    pub fn is_defusing(&self) -> bool {
+        self.state == BombState::Planted && (self.defuse_remaining.is_some() || self.defuse_length.is_some() || self.defuser.is_some())
+    }
 }
 
 /// The bomb's state at scene time `t`: interpolates `pos` while `Carried` (same carrier) or `Dropped` across intervals
-/// of at most 2 s without teleports, otherwise snaps to the earlier sample. Clamps to the first/last sample outside the
-/// recorded span; returns `None` when `samples` is empty or `t` is not finite.
+/// of at most 2 s without teleports, otherwise snaps to the earlier sample and advances any active `defuse_remaining`
+/// countdown smoothly with elapsed time. Clamps to the first/last sample outside the recorded span; returns `None` when
+/// `samples` is empty or `t` is not finite.
 pub fn bomb_at(samples: &[BombSample], t: f64) -> Option<BombSample> {
     if samples.is_empty() || !t.is_finite() {
         return None;
     }
+    let advance_defuse = |mut sample: BombSample, query_t: f64| -> BombSample {
+        if sample.state == BombState::Planted
+            && query_t > sample.t
+            && let Some(rem) = sample.defuse_remaining
+        {
+            sample.defuse_remaining = Some((rem - (query_t - sample.t)).max(0.0));
+        }
+        sample
+    };
     let k = samples.partition_point(|s| s.t <= t);
     let (Some(a), Some(b)) = (samples.get(k.wrapping_sub(1)), samples.get(k)) else {
-        return samples.get(k.saturating_sub(1).min(samples.len() - 1)).cloned();
+        let clamped = samples.get(k.saturating_sub(1).min(samples.len() - 1))?.clone();
+        return Some(advance_defuse(clamped, t));
     };
     let dt = b.t - a.t;
     let continuous = a.state == b.state
@@ -387,7 +462,9 @@ pub fn bomb_at(samples: &[BombSample], t: f64) -> Option<BombSample> {
         && dt <= 2.0
         && !is_teleport(a.pos, b.pos, dt);
     if !continuous {
-        return Some(BombSample { t, ..a.clone() });
+        let mut out = advance_defuse(a.clone(), t);
+        out.t = t;
+        return Some(out);
     }
     let w = ((t - a.t) / dt.max(1e-9)).clamp(0.0, 1.0);
     let mix = |x: f64, y: f64| x + (y - x) * w;
@@ -397,6 +474,9 @@ pub fn bomb_at(samples: &[BombSample], t: f64) -> Option<BombSample> {
         state: a.state,
         carrier: a.carrier.clone(),
         site: a.site.clone(),
+        defuser: None,
+        defuse_length: None,
+        defuse_remaining: None,
     })
 }
 
@@ -411,10 +491,13 @@ fn validate_bomb(samples: &[BombSample]) -> Result<(), ControlError> {
             && s.pos.iter().all(|v| v.is_finite() && v.abs() <= 65_536.0)
             && s.carrier.as_ref().is_none_or(|c| c.chars().count() <= 64)
             && s.site.as_ref().is_none_or(|site| site.chars().count() <= 32)
+            && s.defuser.as_ref().is_none_or(|d| d.chars().count() <= 64)
+            && s.defuse_length.is_none_or(|len| len.is_finite() && (1.0..=15.0).contains(&len))
+            && s.defuse_remaining.is_none_or(|rem| rem.is_finite() && (0.0..=15.0).contains(&rem) && s.defuse_length.is_none_or(|len| rem <= len + 0.5))
     };
     if !samples.iter().all(ok) {
         return Err(invalid(
-            "Bomb samples are finite: t in 0–200 s, pos within ±65536, carrier at most 64 characters, site at most 32 characters.",
+            "Bomb samples are finite: t in 0–200 s, pos within ±65536, carrier/defuser at most 64 characters, site at most 32 characters, defuse_length 1–15 s, defuse_remaining 0–15 s.",
         ));
     }
     if samples.windows(2).any(|w| w[1].t <= w[0].t) {
@@ -1474,6 +1557,8 @@ mod tests {
             health: hp,
             flashed,
             weapon: weapon.map(str::to_string),
+            primary_weapon: None,
+            utility: PlayerUtility::default(),
         };
         let player = ScenePlayer {
             name: "donk".into(),
@@ -1551,14 +1636,14 @@ mod tests {
     #[test]
     fn scene_v3_bomb_and_round_meta_validate_and_query() {
         let bomb = vec![
-            BombSample { t: 0.0, pos: [0.0, 0.0, 0.0], state: BombState::Carried, carrier: Some("chopper".into()), site: None },
-            BombSample { t: 2.0, pos: [200.0, 0.0, 0.0], state: BombState::Carried, carrier: Some("chopper".into()), site: None },
-            BombSample { t: 3.0, pos: [250.0, 50.0, 0.0], state: BombState::Dropped, carrier: None, site: None },
-            BombSample { t: 4.0, pos: [270.0, 50.0, 0.0], state: BombState::Dropped, carrier: None, site: None },
-            BombSample { t: 5.0, pos: [300.0, 50.0, 0.0], state: BombState::Planting, carrier: Some("magixx".into()), site: Some("B".into()) },
-            BombSample { t: 8.2, pos: [300.0, 50.0, 0.0], state: BombState::Planted, carrier: None, site: Some("B".into()) },
-            BombSample { t: 20.0, pos: [300.0, 50.0, 0.0], state: BombState::Defused, carrier: None, site: Some("B".into()) },
-            BombSample { t: 48.2, pos: [300.0, 50.0, 0.0], state: BombState::Exploded, carrier: None, site: Some("B".into()) },
+            BombSample { t: 0.0, pos: [0.0, 0.0, 0.0], state: BombState::Carried, carrier: Some("chopper".into()), site: None, defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample { t: 2.0, pos: [200.0, 0.0, 0.0], state: BombState::Carried, carrier: Some("chopper".into()), site: None, defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample { t: 3.0, pos: [250.0, 50.0, 0.0], state: BombState::Dropped, carrier: None, site: None, defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample { t: 4.0, pos: [270.0, 50.0, 0.0], state: BombState::Dropped, carrier: None, site: None, defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample { t: 5.0, pos: [300.0, 50.0, 0.0], state: BombState::Planting, carrier: Some("magixx".into()), site: Some("B".into()), defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample { t: 8.2, pos: [300.0, 50.0, 0.0], state: BombState::Planted, carrier: None, site: Some("B".into()), defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample { t: 20.0, pos: [300.0, 50.0, 0.0], state: BombState::Defused, carrier: None, site: Some("B".into()), defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample { t: 48.2, pos: [300.0, 50.0, 0.0], state: BombState::Exploded, carrier: None, site: Some("B".into()), defuser: None, defuse_length: None, defuse_remaining: None },
         ];
         assert!(bomb_at(&[], 1.0).is_none());
         assert!(bomb_at(&bomb, f64::NAN).is_none());
@@ -1612,8 +1697,8 @@ mod tests {
         // Invalid bomb order and invalid round metadata are refused
         let bad_bomb = Scene {
             bomb: vec![
-                BombSample { t: 5.0, pos: [0.0; 3], state: BombState::Dropped, carrier: None, site: None },
-                BombSample { t: 4.0, pos: [0.0; 3], state: BombState::Dropped, carrier: None, site: None },
+                BombSample { t: 5.0, pos: [0.0; 3], state: BombState::Dropped, carrier: None, site: None, defuser: None, defuse_length: None, defuse_remaining: None },
+                BombSample { t: 4.0, pos: [0.0; 3], state: BombState::Dropped, carrier: None, site: None, defuser: None, defuse_length: None, defuse_remaining: None },
             ],
             ..Scene::new("de_nuke")
         };
@@ -1740,5 +1825,148 @@ mod tests {
             ..Scene::new("de_mirage")
         };
         assert_eq!(too_many_shots.validated().unwrap_err().code, "invalid_scene");
+    }
+
+    #[test]
+    fn scene_v3_loadout_utility_and_defuse_countdown_validate_and_roundtrip() {
+        // Default/empty utility and absent primary_weapon omit cleanly from JSON.
+        let bare = WorldPlayerSample {
+            t: 0.0,
+            feet: [0.0; 3],
+            eye: 64.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            alive: true,
+            health: 100,
+            flashed: 0.0,
+            weapon: Some("ak47".into()),
+            primary_weapon: None,
+            utility: PlayerUtility::default(),
+        };
+        let bare_json = serde_json::to_string(&bare).unwrap();
+        assert!(!bare_json.contains("utility") && !bare_json.contains("primary_weapon"), "empty fields omitted: {bare_json}");
+
+        let loaded = WorldPlayerSample {
+            t: 1.0,
+            feet: [100.0, 0.0, 0.0],
+            eye: 64.0,
+            pitch: 0.0,
+            yaw: 90.0,
+            alive: true,
+            health: 84,
+            flashed: 0.0,
+            weapon: Some("knife_butterfly".into()),
+            primary_weapon: Some("m4a1_silencer".into()),
+            utility: PlayerUtility { smokes: 1, flashes: 2, hes: 1, mollies: 1, decoys: 0, has_kit: true },
+        };
+        let loaded_json = serde_json::to_string(&loaded).unwrap();
+        assert!(loaded_json.contains("\"primary_weapon\":\"m4a1_silencer\""));
+        assert!(loaded_json.contains("\"has_kit\":true") && !loaded_json.contains("\"decoys\""));
+
+        let player = ScenePlayer { name: "NertZ".into(), side: Side::Ct, samples: vec![bare, loaded] };
+        // Interpolation preserves discrete loadout/utility from the earlier sample.
+        let at_half = player.at(0.5).unwrap();
+        assert_eq!(at_half.utility, PlayerUtility::default());
+        let at_end = player.at(2.0).unwrap();
+        assert_eq!(at_end.primary_weapon.as_deref(), Some("m4a1_silencer"));
+        assert!(at_end.utility.has_kit && at_end.utility.flashes == 2);
+
+        // Bomb defuse countdown advances smoothly across planted span and clears on abort or completion.
+        let bomb = vec![
+            BombSample { t: 5.0, pos: [200.0, 100.0, 0.0], state: BombState::Planted, carrier: None, site: Some("A".into()), defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample {
+                t: 10.0,
+                pos: [200.0, 100.0, 0.0],
+                state: BombState::Planted,
+                carrier: None,
+                site: Some("A".into()),
+                defuser: Some("NertZ".into()),
+                defuse_length: Some(5.0),
+                defuse_remaining: Some(5.0),
+            },
+            BombSample { t: 12.0, pos: [200.0, 100.0, 0.0], state: BombState::Planted, carrier: None, site: Some("A".into()), defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample {
+                t: 14.0,
+                pos: [200.0, 100.0, 0.0],
+                state: BombState::Planted,
+                carrier: None,
+                site: Some("A".into()),
+                defuser: Some("MATYS".into()),
+                defuse_length: Some(10.0),
+                defuse_remaining: Some(10.0),
+            },
+            BombSample { t: 24.0, pos: [200.0, 100.0, 0.0], state: BombState::Defused, carrier: None, site: Some("A".into()), defuser: None, defuse_length: None, defuse_remaining: None },
+        ];
+        assert!(!bomb_at(&bomb, 7.0).unwrap().is_defusing());
+        let mid_kit = bomb_at(&bomb, 11.4).unwrap();
+        assert!(mid_kit.is_defusing());
+        assert_eq!(mid_kit.defuser.as_deref(), Some("NertZ"));
+        assert!((mid_kit.defuse_remaining.unwrap() - 3.6).abs() < 1e-9);
+        assert!(!bomb_at(&bomb, 13.0).unwrap().is_defusing(), "aborted fake defuse clears active defuse state");
+        let mid_nokit = bomb_at(&bomb, 19.5).unwrap();
+        assert!(mid_nokit.is_defusing());
+        assert_eq!((mid_nokit.defuser.as_deref(), mid_nokit.defuse_length), (Some("MATYS"), Some(10.0)));
+        assert!((mid_nokit.defuse_remaining.unwrap() - 4.5).abs() < 1e-9);
+        assert!(!bomb_at(&bomb, 24.5).unwrap().is_defusing());
+
+        // Full scene roundtrip.
+        let scene = Scene { players: vec![player], bomb, ..Scene::new("de_inferno") }.validated().unwrap();
+        assert_eq!(Scene::parse(&scene.to_json()).unwrap(), scene);
+
+        // deny_unknown_fields rejects typos inside utility.
+        assert!(serde_json::from_str::<PlayerUtility>(r#"{"smokes":1,"bogus":true}"#).is_err());
+
+        // Validation catches out-of-range grenade count, defuse_length, and defuse_remaining > defuse_length.
+        let bad_util = Scene {
+            players: vec![ScenePlayer {
+                name: "x".into(),
+                side: Side::T,
+                samples: vec![WorldPlayerSample {
+                    t: 0.0,
+                    feet: [0.0; 3],
+                    eye: 64.0,
+                    pitch: 0.0,
+                    yaw: 0.0,
+                    alive: true,
+                    health: 100,
+                    flashed: 0.0,
+                    weapon: None,
+                    primary_weapon: None,
+                    utility: PlayerUtility { flashes: 9, ..PlayerUtility::default() },
+                }],
+            }],
+            ..Scene::new("de_inferno")
+        };
+        assert_eq!(bad_util.validated().unwrap_err().code, "invalid_scene");
+
+        let bad_defuse_len = Scene {
+            bomb: vec![BombSample {
+                t: 1.0,
+                pos: [0.0; 3],
+                state: BombState::Planted,
+                carrier: None,
+                site: Some("A".into()),
+                defuser: Some("NertZ".into()),
+                defuse_length: Some(0.2),
+                defuse_remaining: Some(0.2),
+            }],
+            ..Scene::new("de_inferno")
+        };
+        assert_eq!(bad_defuse_len.validated().unwrap_err().code, "invalid_scene");
+
+        let bad_defuse_rem = Scene {
+            bomb: vec![BombSample {
+                t: 1.0,
+                pos: [0.0; 3],
+                state: BombState::Planted,
+                carrier: None,
+                site: Some("A".into()),
+                defuser: Some("NertZ".into()),
+                defuse_length: Some(5.0),
+                defuse_remaining: Some(9.0),
+            }],
+            ..Scene::new("de_inferno")
+        };
+        assert_eq!(bad_defuse_rem.validated().unwrap_err().code, "invalid_scene");
     }
 }
