@@ -41,6 +41,11 @@ pub struct VideoRequest {
     /// Where it ends; with a `shot`, omit it to end with the shot.
     #[serde(default)]
     pub end_seconds: Option<f64>,
+    /// Scene-clock speed multiplier (`0.1`–`4.0`, default `1.0`) for non-shot clips (`camera`, `camera_keyframes`, or
+    /// `view`). Output video duration is `(end_seconds - start_seconds) / time_scale`. For scripted `shot` clips, set
+    /// `time_scale` on individual moves (or use `{"move": "freeze"}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_scale: Option<f64>,
     #[serde(default = "width")]
     pub width: u32,
     #[serde(default = "height")]
@@ -120,6 +125,12 @@ pub struct VideoRequest {
 
 /// Default flash marker linger duration when `tactical` is true and `flash_hold_seconds` is omitted.
 pub const TACTICAL_FLASH_HOLD_SECONDS: f64 = 2.0;
+
+/// Minimum positive `time_scale` multiplier (10× slow-motion).
+pub const MIN_TIME_SCALE: f64 = 0.1;
+
+/// Maximum `time_scale` multiplier (4× fast-forward).
+pub const MAX_TIME_SCALE: f64 = 4.0;
 
 /// The size an MP4 keeps under when none is asked for, megabytes.
 pub const DEFAULT_MAX_MEGABYTES: f64 = 25.0;
@@ -294,16 +305,20 @@ pub enum ShotMove {
         after_player: bool,
     },
     /// Behind `throw`'s grenade from now until it goes off (and `after_seconds` more, looking at what it left).
+    /// Optional `time_scale` (`0.1`–`4.0`, default `1.0`) slows down or speeds up the scene clock during the follow.
     Follow {
         throw: usize,
         #[serde(default)]
         after_seconds: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_scale: Option<f64>,
     },
     /// A horizontal circle around what `throw` left (its smoke's middle, its fire, where it went off): `radius` units
     /// out, `height` units above that point, turning `degrees` (360 by default; negative turns clockwise) in `seconds`,
     /// always looking at it. It starts on the bearing the camera already has, unless `start_degrees` (0 = east, +x;
     /// 90 = north, +y) is given, and eases in from the previous camera over its first second. A wall between the point
-    /// and the camera brings the camera in front of the wall.
+    /// and the camera brings the camera in front of the wall. Optional `time_scale` (`0.0` freeze or `0.1`–`4.0`,
+    /// default `1.0`) scales the scene clock while the orbit runs for `seconds` of output video.
     Orbit {
         throw: usize,
         #[serde(default = "radius")]
@@ -316,10 +331,13 @@ pub enum ShotMove {
         degrees: f64,
         #[serde(default)]
         start_degrees: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_scale: Option<f64>,
     },
     /// A horizontal circle around a fixed world point (for framing a multi-throw tactical zone, not tied to a single
     /// throw): `radius` units out, `height` units above `focus`, turning `degrees` (90 by default) in `seconds`,
-    /// always looking at `focus`.
+    /// always looking at `focus`. Optional `time_scale` (`0.0` freeze or `0.1`–`4.0`, default `1.0`) scales the scene
+    /// clock while the orbit runs for `seconds` of output video.
     OrbitPoint {
         focus: [f64; 3],
         #[serde(default = "orbit_point_radius")]
@@ -334,9 +352,12 @@ pub enum ShotMove {
         start_degrees: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fov: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_scale: Option<f64>,
     },
     /// An elevated tactical orbit that auto-frames a group of throws (or all throws plus active players when `throws`
-    /// is empty).
+    /// is empty). Optional `time_scale` (`0.0` freeze or `0.1`–`4.0`, default `1.0`) scales the scene clock while the
+    /// overview runs for `seconds` of output video.
     Overview {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         throws: Vec<usize>,
@@ -354,34 +375,72 @@ pub enum ShotMove {
         radius: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fov: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_scale: Option<f64>,
     },
-    /// The thrower's eye as `throw` leaves the hand, for `seconds`.
+    /// The thrower's eye as `throw` leaves the hand, for `seconds` of output video (`time_scale`: `0.0` or `0.1`–`4.0`,
+    /// default `1.0`).
     Thrower {
         throw: usize,
         #[serde(default = "hold_seconds")]
         seconds: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_scale: Option<f64>,
     },
-    /// A fixed camera for `seconds`.
-    Hold { camera: CameraPose, seconds: f64 },
+    /// A fixed camera for `seconds` of output video (`time_scale`: `0.0` or `0.1`–`4.0`, default `1.0`).
+    Hold {
+        camera: CameraPose,
+        seconds: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_scale: Option<f64>,
+    },
+    /// Holds the scene simulation clock frozen (`time_scale = 0.0`) for `seconds` of output video while the camera
+    /// either stays still (on the previous move's pose, or `camera`) or smoothly orbits around `focus`, `throw`, the
+    /// previous move's orbit ring, or auto-framed active throws/players.
+    Freeze {
+        #[serde(default = "hold_seconds")]
+        seconds: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        camera: Option<CameraPose>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        throw: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degrees: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radius: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_degrees: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fov: Option<f64>,
+    },
     /// `throw`'s tracked player from now until their track ends, through their eye as the game shows it: what they
     /// hold in their hands, the crosshair, and what they hold down on the frame. The throw needs a `player` track.
     /// With `until_aim` it ends at the aim: the last moment in the 1.5 s before the grenade leaves the hand when the
     /// player stood still, before a jump-throw's jump or a run-up's first step; the release itself when they never
     /// did (a throw on the run) or still do (a standing throw). A player move that opens the shot starts the
     /// scene's clock where the track starts, when that is after the clip's start: what other throws left before then
-    /// is there as the player saw it.
+    /// is there as the player saw it. Optional `time_scale` (`0.1`–`4.0`, default `1.0`) scales the scene clock.
     Player {
         throw: usize,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         until_aim: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_scale: Option<f64>,
     },
     /// First-person spectator POV attached to a world player in `scene.players` (by zero-based index or player name),
     /// with automatic self-culling, crosshair, and held weapon viewmodel. Lasts `seconds` when given, else until the
-    /// player's track ends.
+    /// player's track ends. Optional `time_scale` (`0.0` or `0.1`–`4.0` when `seconds` is given, else `0.1`–`4.0`,
+    /// default `1.0`) scales the scene clock.
     Spectate {
         player: PlayerRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seconds: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_scale: Option<f64>,
     },
 }
 
@@ -419,6 +478,22 @@ fn is_true(v: &bool) -> bool {
     *v
 }
 
+fn is_valid_positive_time_scale(s: f64) -> bool {
+    s.is_finite() && (MIN_TIME_SCALE..=MAX_TIME_SCALE).contains(&s)
+}
+
+fn is_valid_move_time_scale(s: f64) -> bool {
+    s == 0.0 || is_valid_positive_time_scale(s)
+}
+
+fn normalize_zero(s: &mut Option<f64>) {
+    if let Some(v) = s
+        && *v == 0.0
+    {
+        *v = 0.0;
+    }
+}
+
 impl ShotMove {
     /// The throw it is about, if any.
     pub fn throw(&self) -> Option<usize> {
@@ -428,11 +503,12 @@ impl ShotMove {
             | ShotMove::Orbit { throw, .. }
             | ShotMove::Thrower { throw, .. }
             | ShotMove::Player { throw, .. } => Some(*throw),
+            ShotMove::Freeze { throw, .. } => *throw,
             ShotMove::OrbitPoint { .. } | ShotMove::Overview { .. } | ShotMove::Hold { .. } | ShotMove::Spectate { .. } => None,
         }
     }
 
-    /// Its length when it has one of its own (a follow lasts as long as the flight).
+    /// Its output video length when it has one of its own (a follow or player move lasts until its scene target).
     pub fn seconds(&self) -> Option<f64> {
         match self {
             ShotMove::Follow { .. } | ShotMove::Player { .. } => None,
@@ -441,7 +517,38 @@ impl ShotMove {
             | ShotMove::OrbitPoint { seconds, .. }
             | ShotMove::Overview { seconds, .. }
             | ShotMove::Thrower { seconds, .. }
-            | ShotMove::Hold { seconds, .. } => Some(*seconds),
+            | ShotMove::Hold { seconds, .. }
+            | ShotMove::Freeze { seconds, .. } => Some(*seconds),
+        }
+    }
+
+    /// Effective scene-clock multiplier for this move (`0.0` = frozen, `1.0` = real time).
+    pub fn time_scale(&self) -> f64 {
+        match self {
+            ShotMove::Lineup { .. } => 1.0,
+            ShotMove::Freeze { .. } => 0.0,
+            ShotMove::Follow { time_scale, .. }
+            | ShotMove::Orbit { time_scale, .. }
+            | ShotMove::OrbitPoint { time_scale, .. }
+            | ShotMove::Overview { time_scale, .. }
+            | ShotMove::Thrower { time_scale, .. }
+            | ShotMove::Hold { time_scale, .. }
+            | ShotMove::Player { time_scale, .. }
+            | ShotMove::Spectate { time_scale, .. } => time_scale.unwrap_or(1.0),
+        }
+    }
+
+    fn time_scale_mut(&mut self) -> Option<&mut Option<f64>> {
+        match self {
+            ShotMove::Lineup { .. } | ShotMove::Freeze { .. } => None,
+            ShotMove::Follow { time_scale, .. }
+            | ShotMove::Orbit { time_scale, .. }
+            | ShotMove::OrbitPoint { time_scale, .. }
+            | ShotMove::Overview { time_scale, .. }
+            | ShotMove::Thrower { time_scale, .. }
+            | ShotMove::Hold { time_scale, .. }
+            | ShotMove::Player { time_scale, .. }
+            | ShotMove::Spectate { time_scale, .. } => Some(time_scale),
         }
     }
 }
@@ -533,7 +640,13 @@ impl VideoRequest {
             if self.camera.is_some() || !self.camera_keyframes.is_empty() || self.view.is_some() || self.spectate.is_some() {
                 return Err(invalid("A shot is the whole camera: leave camera, camera_keyframes, view and spectate out."));
             }
-            for m in &mut self.shot {
+            if self.time_scale.is_some() {
+                return Err(invalid("Set time_scale on individual shot moves instead of the top-level request."));
+            }
+            for (i, m) in self.shot.iter_mut().enumerate() {
+                if let Some(ts) = m.time_scale_mut() {
+                    normalize_zero(ts);
+                }
                 if m.throw().is_some_and(|k| k >= self.scene.throws.len()) {
                     return Err(invalid("A shot's move names a throw the scene does not have."));
                 }
@@ -541,24 +654,40 @@ impl VideoRequest {
                     return Err(invalid("A move lasts more than 0 and at most 60 seconds."));
                 }
                 match m {
-                    ShotMove::Follow { after_seconds, .. } if !after_seconds.is_finite() || !(0.0..=30.0).contains(after_seconds) => return Err(invalid("after_seconds is 0–30.")),
-                    ShotMove::Orbit { radius, height, degrees, start_degrees, .. } if ![*radius, *height, *degrees, start_degrees.unwrap_or(0.0)].iter().all(|v| v.is_finite()) || !(16.0..=4000.0).contains(radius) || height.abs() > 2000.0 || degrees.abs() > 3600.0 => {
-                        return Err(invalid("An orbit's radius is 16–4000 units, its height within ±2000, its turn within ±3600°."));
+                    ShotMove::Follow { after_seconds, time_scale, .. } => {
+                        if !after_seconds.is_finite() || !(0.0..=30.0).contains(after_seconds) {
+                            return Err(invalid("after_seconds is 0–30."));
+                        }
+                        if time_scale.is_some_and(|s| !is_valid_positive_time_scale(s)) {
+                            return Err(invalid("time_scale on follow and player moves is 0.1–4.0 (use freeze or a fixed-duration move for 0.0)."));
+                        }
                     }
-                    ShotMove::OrbitPoint { focus, radius, height, degrees, start_degrees, fov, .. }
+                    ShotMove::Orbit { radius, height, degrees, start_degrees, time_scale, .. } => {
+                        if ![*radius, *height, *degrees, start_degrees.unwrap_or(0.0)].iter().all(|v| v.is_finite()) || !(16.0..=4000.0).contains(radius) || height.abs() > 2000.0 || degrees.abs() > 3600.0 {
+                            return Err(invalid("An orbit's radius is 16–4000 units, its height within ±2000, its turn within ±3600°."));
+                        }
+                        if time_scale.is_some_and(|s| !is_valid_move_time_scale(s)) {
+                            return Err(invalid("time_scale is 0.0 (freeze) or 0.1–4.0."));
+                        }
+                    }
+                    ShotMove::OrbitPoint { focus, radius, height, degrees, start_degrees, fov, time_scale, .. } => {
                         if ![focus[0], focus[1], focus[2], *radius, *height, *degrees].iter().all(|v| v.is_finite())
                             || focus.iter().any(|v| v.abs() > 65_536.0)
                             || start_degrees.is_some_and(|d| !d.is_finite())
                             || !(16.0..=4000.0).contains(radius)
                             || !(-2000.0..=2500.0).contains(height)
                             || degrees.abs() > 3600.0
-                            || fov.is_some_and(|f| !f.is_finite() || !(20.0..=110.0).contains(&f)) =>
-                    {
-                        return Err(invalid(
-                            "An orbit_point's focus is within ±65536, radius 16–4000, height -2000–2500, turn within ±3600°, and fov 20–110°.",
-                        ));
+                            || fov.is_some_and(|f| !f.is_finite() || !(20.0..=110.0).contains(&f))
+                        {
+                            return Err(invalid(
+                                "An orbit_point's focus is within ±65536, radius 16–4000, height -2000–2500, turn within ±3600°, and fov 20–110°.",
+                            ));
+                        }
+                        if time_scale.is_some_and(|s| !is_valid_move_time_scale(s)) {
+                            return Err(invalid("time_scale is 0.0 (freeze) or 0.1–4.0."));
+                        }
                     }
-                    ShotMove::Overview { throws, include_players, degrees, start_degrees, height, radius, fov, .. } => {
+                    ShotMove::Overview { throws, include_players, degrees, start_degrees, height, radius, fov, time_scale, .. } => {
                         if throws.iter().any(|&k| k >= self.scene.throws.len()) {
                             return Err(invalid("An overview move names a throw the scene does not have."));
                         }
@@ -579,21 +708,89 @@ impl VideoRequest {
                                 "An overview's radius is 16–4000, height -2000–2500, turn within ±3600°, and fov 20–110°.",
                             ));
                         }
+                        if time_scale.is_some_and(|s| !is_valid_move_time_scale(s)) {
+                            return Err(invalid("time_scale is 0.0 (freeze) or 0.1–4.0."));
+                        }
                     }
-                    ShotMove::Hold { camera, .. } => *camera = camera.clone().validated()?,
-                    ShotMove::Player { throw, .. } if self.scene.throws[*throw].player.is_none() => return Err(invalid("A player move needs a throw with a `player` track.")),
-                    ShotMove::Lineup { throw, after_player: true, .. } if self.scene.throws[*throw].player.is_none() => return Err(invalid("A lineup move after a player needs a throw with a `player` track.")),
-                    ShotMove::Spectate { player, .. } => {
+                    ShotMove::Thrower { time_scale, .. } if time_scale.is_some_and(|s| !is_valid_move_time_scale(s)) => {
+                        return Err(invalid("time_scale is 0.0 (freeze) or 0.1–4.0."));
+                    }
+                    ShotMove::Hold { camera, time_scale, .. } => {
+                        *camera = camera.clone().validated()?;
+                        if time_scale.is_some_and(|s| !is_valid_move_time_scale(s)) {
+                            return Err(invalid("time_scale is 0.0 (freeze) or 0.1–4.0."));
+                        }
+                    }
+                    ShotMove::Freeze { camera, focus, throw, degrees, radius, height, start_degrees, fov, .. } => {
+                        let has_orbit = focus.is_some()
+                            || throw.is_some()
+                            || degrees.is_some()
+                            || radius.is_some()
+                            || height.is_some()
+                            || start_degrees.is_some()
+                            || fov.is_some();
+                        if let Some(cam) = camera {
+                            if has_orbit {
+                                return Err(invalid("A freeze move takes either a fixed camera or orbit parameters, not both."));
+                            }
+                            *cam = cam.clone().validated()?;
+                        } else {
+                            if focus.is_some() && throw.is_some() {
+                                return Err(invalid("A freeze move orbits either a world focus or a throw, not both."));
+                            }
+                            if i == 0
+                                && focus.is_none()
+                                && throw.is_none()
+                                && self.scene.throws.is_empty()
+                                && self.scene.players.is_empty()
+                            {
+                                return Err(invalid("A freeze move starting a shot needs a camera, a focus, or at least one throw or player in the scene."));
+                            }
+                            if focus.is_some_and(|f| !f.iter().all(|v| v.is_finite() && v.abs() <= 65_536.0))
+                                || degrees.is_some_and(|d| !d.is_finite() || d.abs() > 3600.0)
+                                || start_degrees.is_some_and(|d| !d.is_finite())
+                                || radius.is_some_and(|r| !r.is_finite() || !(16.0..=4000.0).contains(&r))
+                                || height.is_some_and(|h| !h.is_finite() || !(-2000.0..=2500.0).contains(&h))
+                                || fov.is_some_and(|f| !f.is_finite() || !(20.0..=110.0).contains(&f))
+                            {
+                                return Err(invalid(
+                                    "A freeze orbit's focus is within ±65536, radius 16–4000, height -2000–2500, turn within ±3600°, and fov 20–110°.",
+                                ));
+                            }
+                        }
+                    }
+                    ShotMove::Player { throw, time_scale, .. } => {
+                        if self.scene.throws[*throw].player.is_none() {
+                            return Err(invalid("A player move needs a throw with a `player` track."));
+                        }
+                        if time_scale.is_some_and(|s| !is_valid_positive_time_scale(s)) {
+                            return Err(invalid("time_scale on follow and player moves is 0.1–4.0 (use freeze or a fixed-duration move for 0.0)."));
+                        }
+                    }
+                    ShotMove::Lineup { throw, after_player: true, .. } if self.scene.throws[*throw].player.is_none() => {
+                        return Err(invalid("A lineup move after a player needs a throw with a `player` track."));
+                    }
+                    ShotMove::Spectate { player, seconds, time_scale } => {
                         let idx = self.scene.resolve_player(player).map_err(|e| invalid(&e.message))?;
                         if self.scene.players[idx].samples.is_empty() {
                             return Err(invalid("A spectate move needs a player with at least one sample."));
+                        }
+                        if let Some(s) = *time_scale {
+                            let ok = if seconds.is_some() { is_valid_move_time_scale(s) } else { is_valid_positive_time_scale(s) };
+                            if !ok {
+                                return Err(invalid("time_scale is 0.0 (freeze, with explicit seconds) or 0.1–4.0."));
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            if self.shot.iter().filter_map(ShotMove::seconds).sum::<f64>() > 60.0 {
+            let fixed_shot_seconds: f64 = self.shot.iter().filter_map(ShotMove::seconds).sum();
+            if fixed_shot_seconds > 60.0 {
                 return Err(invalid("A shot lasts at most 60 seconds."));
+            }
+            if (1..=60).contains(&self.fps) && (fixed_shot_seconds * f64::from(self.fps)).ceil() > 1800.0 {
+                return Err(invalid("Use even dimensions up to 1920×1080, 1–60 fps, and at most 1800 frames."));
             }
         } else if spectate_mode {
             if self.camera.is_some() || !self.camera_keyframes.is_empty() {
@@ -601,6 +798,9 @@ impl VideoRequest {
             }
             if self.view.is_some_and(|v| v != ViewName::Spectate) {
                 return Err(invalid("`spectate` can only be combined with `view: \"spectate\"` (or omit `view`)."));
+            }
+            if self.time_scale.is_some_and(|s| !is_valid_positive_time_scale(s)) {
+                return Err(invalid("Top-level time_scale is 0.1–4.0 (use a shot with freeze or time_scale: 0.0 for freeze frames)."));
             }
             let target = self.spectate.clone().unwrap_or(PlayerRef::Index(0));
             let idx = self.scene.resolve_player(&target).map_err(|e| invalid(&e.message))?;
@@ -610,14 +810,23 @@ impl VideoRequest {
             self.spectate = Some(target);
             self.view = Some(ViewName::Spectate);
             if self.end_seconds.is_none() {
-                self.shot = vec![ShotMove::Spectate { player: PlayerRef::Index(idx), seconds: None }];
+                let time_scale = self.time_scale.take();
+                self.shot = vec![ShotMove::Spectate { player: PlayerRef::Index(idx), seconds: None, time_scale }];
                 self.view = None;
                 self.spectate = None;
             }
         } else if self.camera.is_none() && self.camera_keyframes.is_empty() && self.view.is_none() && !self.scene.throws.is_empty() {
+            if self.time_scale.is_some() {
+                return Err(invalid("Set time_scale on individual shot moves instead of the top-level request."));
+            }
             self.shot = vec![ShotMove::Lineup { throw: self.throw.unwrap_or(0), seconds: None, after_player: false }];
-        } else if self.end_seconds.is_none() {
-            return Err(invalid("Give end_seconds, or a shot the clip ends with."));
+        } else {
+            if self.end_seconds.is_none() {
+                return Err(invalid("Give end_seconds, or a shot the clip ends with."));
+            }
+            if self.time_scale.is_some_and(|s| !is_valid_positive_time_scale(s)) {
+                return Err(invalid("Top-level time_scale is 0.1–4.0 (use a shot with freeze or time_scale: 0.0 for freeze frames)."));
+            }
         }
         if self.samples.is_some_and(|n| !(1..=16).contains(&n)) {
             return Err(invalid("samples is 1–16."));
@@ -637,17 +846,35 @@ impl VideoRequest {
                 return Err(invalid("A still's path is absolute and ends in .png or .webp; its seconds are 0 or more."));
             }
         }
-        let end = self.end_seconds.unwrap_or(self.start_seconds + 1.0);
-        let duration = end - self.start_seconds;
-        if !self.start_seconds.is_finite() || self.start_seconds < 0.0
-            || !end.is_finite()
-            || duration <= 0.0
-            || duration > 60.0
-        {
-            return Err(invalid(
-                "Start at 0 s or later; the clip's duration must be positive and no more than 60 seconds.",
-            ));
-        }
+        let duration = match self.end_seconds {
+            Some(end) => {
+                if !self.start_seconds.is_finite() || self.start_seconds < 0.0 || !end.is_finite() {
+                    return Err(invalid(
+                        "Start at 0 s or later; the clip's duration must be positive and no more than 60 seconds.",
+                    ));
+                }
+                let span = end - self.start_seconds;
+                let output_duration = if self.shot.is_empty() {
+                    span / self.time_scale.unwrap_or(1.0)
+                } else {
+                    span
+                };
+                if !output_duration.is_finite() || output_duration <= 0.0 || output_duration > 60.0 {
+                    return Err(invalid(
+                        "Start at 0 s or later; the clip's duration must be positive and no more than 60 seconds.",
+                    ));
+                }
+                output_duration
+            }
+            None => {
+                if !self.start_seconds.is_finite() || self.start_seconds < 0.0 {
+                    return Err(invalid(
+                        "Start at 0 s or later; the clip's duration must be positive and no more than 60 seconds.",
+                    ));
+                }
+                1.0
+            }
+        };
         if self.width == 0
             || self.height == 0
             || self.width > 1920
@@ -699,14 +926,47 @@ impl VideoRequest {
         Ok(self)
     }
 
+    /// Output video duration in seconds when `end_seconds` is given (`None` for a shot whose end comes from simulation).
+    pub fn output_duration_seconds(&self) -> Option<f64> {
+        self.end_seconds.map(|end| {
+            let span = end - self.start_seconds;
+            if self.shot.is_empty() {
+                span / self.time_scale.unwrap_or(1.0)
+            } else {
+                span
+            }
+        })
+    }
+
+    /// Output frames for an output video duration in seconds.
+    pub fn frames_for_duration(&self, output_seconds: f64) -> u32 {
+        (output_seconds * f64::from(self.fps)).ceil().max(1.0) as u32
+    }
+
     /// Frames from the start to `end` (the request's end, or the end its shot resolves to).
     pub fn frames_until(&self, end: f64) -> u32 {
-        ((end - self.start_seconds) * f64::from(self.fps)).ceil().max(1.0) as u32
+        let span = end - self.start_seconds;
+        let output_seconds = if self.shot.is_empty() {
+            span / self.time_scale.unwrap_or(1.0)
+        } else {
+            span
+        };
+        self.frames_for_duration(output_seconds)
     }
 
     /// Its frames, when its end is given.
     pub fn frame_count(&self) -> Option<u32> {
-        self.end_seconds.map(|end| self.frames_until(end))
+        self.output_duration_seconds().map(|d| self.frames_for_duration(d))
+    }
+
+    /// Scene clock timestamp at `elapsed` seconds into the output clip (for non-shot requests).
+    pub fn scene_time_at(&self, elapsed: f64) -> f64 {
+        let scale = self.time_scale.unwrap_or(1.0);
+        let t = self.start_seconds + elapsed.max(0.0) * scale;
+        match self.end_seconds {
+            Some(end) if self.shot.is_empty() => t.min(end),
+            _ => t,
+        }
     }
 
     pub fn camera_at(&self, seconds: f64) -> Option<CameraPose> {
@@ -761,6 +1021,7 @@ mod tests {
             scene: Scene::new("de_dust2"),
             start_seconds: 1.0,
             end_seconds: Some(3.0),
+            time_scale: None,
             width: 1280,
             height: 720,
             fps: 30,
@@ -846,7 +1107,7 @@ mod tests {
         let scene = serde_json::json!({"map":"de_mirage","throws":[{"grenade":"smoke","feet":[0,0,0],"pitch":0,"yaw":0}]});
         let json = serde_json::json!({"scene":scene,"shot":[{"move":"follow","throw":0,"after_seconds":1},{"move":"orbit","throw":0}]});
         let request = serde_json::from_value::<VideoRequest>(json).unwrap().validated().unwrap();
-        assert_eq!(request.shot[1], ShotMove::Orbit { throw: 0, radius: 350.0, height: 120.0, seconds: 8.0, degrees: 360.0, start_degrees: None });
+        assert_eq!(request.shot[1], ShotMove::Orbit { throw: 0, radius: 350.0, height: 120.0, seconds: 8.0, degrees: 360.0, start_degrees: None, time_scale: None });
         assert_eq!(request.frame_count(), None, "a shot's end is resolved against the simulation");
         assert_eq!(request.frames_until(10.0), 300);
         let bad = |shot: serde_json::Value| serde_json::from_value::<VideoRequest>(serde_json::json!({"scene":scene,"shot":shot})).unwrap().validated().unwrap_err().code;
@@ -901,6 +1162,7 @@ mod tests {
                 degrees: 90.0,
                 start_degrees: None,
                 fov: None,
+                time_scale: None,
             }
         );
         assert_eq!(
@@ -914,6 +1176,7 @@ mod tests {
                 height: None,
                 radius: None,
                 fov: None,
+                time_scale: None,
             }
         );
         assert_eq!((req.shot[0].throw(), req.shot[0].seconds()), (None, Some(8.0)));
@@ -1021,7 +1284,6 @@ mod tests {
 
         let _ = schemars::schema_for!(VideoRequest);
     }
-
     #[test]
     fn spectate_shot_and_view_validate_and_default_xray_off() {
         let scene = serde_json::json!({
@@ -1045,7 +1307,7 @@ mod tests {
         .unwrap()
         .validated()
         .unwrap();
-        assert_eq!(by_name.shot[0], ShotMove::Spectate { player: PlayerRef::Name("m0NESY".into()), seconds: Some(6.0) });
+        assert_eq!(by_name.shot[0], ShotMove::Spectate { player: PlayerRef::Name("m0NESY".into()), seconds: Some(6.0), time_scale: None });
         assert!(by_name.is_spectate_only());
         assert!(!by_name.xray_players_enabled());
         assert!(by_name.show_players_enabled());
@@ -1061,7 +1323,7 @@ mod tests {
         .unwrap()
         .validated()
         .unwrap();
-        assert_eq!(with_xray.shot[0], ShotMove::Spectate { player: PlayerRef::Index(0), seconds: None });
+        assert_eq!(with_xray.shot[0], ShotMove::Spectate { player: PlayerRef::Index(0), seconds: None, time_scale: None });
         assert!(with_xray.xray_players_enabled());
         assert!(with_xray.xray_for_spectate(true));
 
@@ -1087,7 +1349,7 @@ mod tests {
         .unwrap()
         .validated()
         .unwrap();
-        assert_eq!(top_auto.shot, [ShotMove::Spectate { player: PlayerRef::Index(0), seconds: None }]);
+        assert_eq!(top_auto.shot, [ShotMove::Spectate { player: PlayerRef::Index(0), seconds: None, time_scale: None }]);
         assert!(!top_auto.xray_players_enabled());
 
         let top_timed = serde_json::from_value::<VideoRequest>(serde_json::json!({
@@ -1111,5 +1373,180 @@ mod tests {
         assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "spectate", "player": 0, "seconds": 0.0}]})), "invalid_video");
         assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "spectate", "player": 0, "seconds": 61.0}]})), "invalid_video");
         assert_eq!(bad(serde_json::json!({"scene": scene, "spectate": 0, "view": "orbit", "end_seconds": 4.0})), "invalid_video");
+    }
+
+    #[test]
+    fn time_scale_and_freeze_validation_and_backwards_compatibility() {
+        let scene = serde_json::json!({
+            "map": "de_nuke",
+            "throws": [
+                {"grenade": "smoke", "feet": [100, -900, -415], "pitch": -20, "yaw": 45},
+                {
+                    "grenade": "flash",
+                    "feet": [120, -880, -415],
+                    "pitch": -15,
+                    "yaw": 60,
+                    "player": {
+                        "samples": [
+                            {"t": -1.0, "feet": [120, -880, -415], "pitch": -15, "yaw": 60},
+                            {"t": 0.0, "feet": [120, -880, -415], "pitch": -15, "yaw": 60}
+                        ]
+                    }
+                }
+            ]
+        });
+
+        // Omitting time_scale preserves 1.0x and omits the field from serialized JSON
+        let plain = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "shot": [
+                {"move": "follow", "throw": 0},
+                {"move": "orbit_point", "focus": [400, -1100, -380], "seconds": 4.0},
+                {"move": "overview", "seconds": 4.0}
+            ]
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(plain.shot.iter().map(ShotMove::time_scale).collect::<Vec<_>>(), vec![1.0, 1.0, 1.0]);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("time_scale"));
+
+        // Per-move slow-mo, fast-forward, 0.0 freeze, and dedicated Freeze variants
+        let timed = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "start_seconds": 10.0,
+            "shot": [
+                {"move": "follow", "throw": 0, "time_scale": 0.5},
+                {"move": "orbit_point", "focus": [400, -1100, -380], "seconds": 4.0, "time_scale": 0.25},
+                {"move": "freeze", "seconds": 2.5, "degrees": 40.0},
+                {"move": "freeze", "seconds": 1.5},
+                {"move": "freeze", "seconds": 2.0, "camera": {"position": [0, 0, 100], "pitch_degrees": 10, "yaw_degrees": 0}},
+                {"move": "freeze", "seconds": 2.0, "focus": [400, -1100, -380], "radius": 450, "height": 220, "degrees": 30, "fov": 75},
+                {"move": "freeze", "seconds": 2.0, "throw": 0, "degrees": 45},
+                {"move": "overview", "seconds": 3.0, "time_scale": -0.0},
+                {"move": "hold", "camera": {"position": [0, 0, 100], "pitch_degrees": 0, "yaw_degrees": 0}, "seconds": 2.0, "time_scale": 4.0},
+                {"move": "thrower", "throw": 0, "seconds": 1.0, "time_scale": 0.1},
+                {"move": "player", "throw": 1, "time_scale": 0.25}
+            ]
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(timed.shot[0].time_scale(), 0.5);
+        assert_eq!(timed.shot[1].time_scale(), 0.25);
+        assert_eq!(timed.shot[2].time_scale(), 0.0);
+        assert_eq!(timed.shot[7].time_scale(), 0.0);
+        assert!(!timed.shot[7].time_scale().is_sign_negative());
+        assert_eq!(timed.shot[8].time_scale(), 4.0);
+        assert_eq!(timed.shot[9].time_scale(), 0.1);
+        assert_eq!(timed.shot[10].time_scale(), 0.25);
+
+        // Validation rejections
+        let bad = |val: serde_json::Value| serde_json::from_value::<VideoRequest>(val).unwrap().validated().unwrap_err().code;
+        // Out-of-range time_scale values
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview", "seconds": 4.0, "time_scale": -0.5}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview", "seconds": 4.0, "time_scale": 0.05}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview", "seconds": 4.0, "time_scale": 4.5}]})), "invalid_video");
+        // Follow and Player cannot freeze (0.0)
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "follow", "throw": 0, "time_scale": 0.0}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "player", "throw": 1, "time_scale": 0.0}]})), "invalid_video");
+        // Freeze mutual exclusions & bounds
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "freeze", "seconds": 2.0, "camera": {"position": [0,0,0], "pitch_degrees": 0, "yaw_degrees": 0}, "degrees": 30}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "freeze", "seconds": 2.0, "focus": [0,0,0], "throw": 0}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "freeze", "seconds": 2.0, "throw": 9}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "freeze", "seconds": 0.0}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "freeze", "seconds": 61.0}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "freeze", "seconds": 2.0, "focus": [0,0,0], "fov": 10}]})), "invalid_video");
+        // Bare Freeze starting an empty scene has nothing to frame
+        let empty_scene = serde_json::json!({"map": "de_nuke"});
+        assert_eq!(bad(serde_json::json!({"scene": empty_scene, "shot": [{"move": "freeze", "seconds": 2.0}]})), "invalid_video");
+        // deny_unknown_fields remains enforced
+        assert!(serde_json::from_value::<VideoRequest>(serde_json::json!({"scene": scene, "shot": [{"move": "freeze", "seconds": 2.0, "bogus": 1}]})).is_err());
+        assert!(serde_json::from_value::<VideoRequest>(serde_json::json!({"scene": scene, "unknown_key": true})).is_err());
+    }
+
+    #[test]
+    fn output_duration_and_frame_limits_apply_to_output_video_not_scene_span() {
+        let scene = serde_json::json!({
+            "map": "de_mirage",
+            "throws": [{"grenade": "smoke", "feet": [0, 0, 0], "pitch": 0, "yaw": 0}]
+        });
+        let cam = serde_json::json!({"position": [0, 0, 100], "pitch_degrees": 10, "yaw_degrees": 0});
+
+        // 120 s scene span at 4.0x => 30 s output (900 frames at 30 fps) — valid!
+        let fast = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "start_seconds": 0.0,
+            "end_seconds": 120.0,
+            "time_scale": 4.0,
+            "fps": 30,
+            "camera_keyframes": [
+                {"at_seconds": 0.0, "camera": cam},
+                {"at_seconds": 15.0, "camera": cam},
+                {"at_seconds": 30.0, "camera": cam}
+            ]
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(fast.output_duration_seconds(), Some(30.0));
+        assert_eq!(fast.frame_count(), Some(900));
+        assert_eq!(fast.scene_time_at(0.0), 0.0);
+        assert_eq!(fast.scene_time_at(15.0), 60.0);
+        assert_eq!(fast.scene_time_at(30.0), 120.0);
+
+        // 2 s scene span at 0.25x => 8 s output (240 frames at 30 fps), keyframes span 0..=8 s!
+        let slow = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "start_seconds": 10.0,
+            "end_seconds": 12.0,
+            "time_scale": 0.25,
+            "fps": 30,
+            "camera_keyframes": [
+                {"at_seconds": 0.0, "camera": cam},
+                {"at_seconds": 4.0, "camera": cam},
+                {"at_seconds": 8.0, "camera": cam}
+            ]
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(slow.output_duration_seconds(), Some(8.0));
+        assert_eq!(slow.frame_count(), Some(240));
+        assert_eq!(slow.scene_time_at(0.0), 10.0);
+        assert_eq!(slow.scene_time_at(4.0), 11.0);
+        assert_eq!(slow.scene_time_at(8.0), 12.0);
+        assert_eq!(slow.scene_time_at(9.0), 12.0);
+
+        // Shot with 100 s scene span (25 s output @ 4.0x) is valid because output duration <= 60 s and frames <= 1800
+        let fast_shot = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "fps": 30,
+            "shot": [{"move": "overview", "seconds": 25.0, "time_scale": 4.0}]
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(fast_shot.shot[0].time_scale(), 4.0);
+
+        // Rejections against output duration / frame limits
+        let bad = |val: serde_json::Value| serde_json::from_value::<VideoRequest>(val).unwrap().validated().unwrap_err().code;
+        // 20 s scene span at 0.25x => 80 s output (> 60 s)
+        assert_eq!(bad(serde_json::json!({"scene": scene, "start_seconds": 0.0, "end_seconds": 20.0, "time_scale": 0.25, "camera": cam})), "invalid_video");
+        // 10 s scene span at 0.25x @ 60 fps => 40 s output, 2400 frames (> 1800)
+        assert_eq!(bad(serde_json::json!({"scene": scene, "start_seconds": 0.0, "end_seconds": 10.0, "time_scale": 0.25, "fps": 60, "camera": cam})), "invalid_video");
+        // Keyframe past output duration (30 s) even though within scene span (120 s)
+        assert_eq!(bad(serde_json::json!({"scene": scene, "start_seconds": 0.0, "end_seconds": 120.0, "time_scale": 4.0, "camera_keyframes": [{"at_seconds": 0.0, "camera": cam}, {"at_seconds": 35.0, "camera": cam}]})), "invalid_video");
+        // Top-level time_scale = 0.0 rejected for non-shot clips
+        assert_eq!(bad(serde_json::json!({"scene": scene, "start_seconds": 0.0, "end_seconds": 2.0, "time_scale": 0.0, "camera": cam})), "invalid_video");
+        // Top-level time_scale rejected alongside shot or default lineup
+        assert_eq!(bad(serde_json::json!({"scene": scene, "time_scale": 0.5, "shot": [{"move": "overview", "seconds": 4.0}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "time_scale": 0.5})), "invalid_video");
+        // Fixed-duration shot exceeding 1800 frames at 60 fps rejected early
+        assert_eq!(bad(serde_json::json!({"scene": scene, "fps": 60, "shot": [{"move": "overview", "seconds": 35.0}]})), "invalid_video");
+
+        // JSON schema exports time_scale and freeze
+        let schema = serde_json::to_string(&schemars::schema_for!(VideoRequest)).unwrap();
+        assert!(schema.contains("\"time_scale\"") && schema.contains("\"freeze\""));
     }
 }
