@@ -35,7 +35,17 @@ pub struct Staged {
 }
 
 /// Puts `scene`'s map on the GPU for frames of `size`, and simulates its throws against the map's collider.
-pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usize>>, quality: nades_render::Quality) -> Result<Staged> {
+pub fn stage(scene: &Scene, size: (u32, u32), arcs: Option<Option<usize>>, quality: nades_render::Quality) -> Result<Staged> {
+    stage_timed(scene, size, arcs, quality).map(|(staged, _)| staged)
+}
+
+/// Like [`stage`], also returning per-thread and critical-path setup timings.
+pub fn stage_timed(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usize>>, quality: nades_render::Quality) -> Result<(Staged, Vec<nades_control::video::StageTime>)> {
+    use nades_control::video::StageTime;
+    use std::time::Instant;
+    let ms = |since: Instant| since.elapsed().as_secs_f64() * 1e3;
+    let mut stages = Vec::with_capacity(8);
+
     // the colliders' trees and the throws' simulation against them are most of a start: both on one thread beside the
     // map going to the GPU, as a clip's sight collider is (S48), not after it (S55). The smoke is lit from the pack's
     // sun, which is the one the map's composite keeps (`app::toward_sun` reads it from there), sent once the pack is open
@@ -43,61 +53,95 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
     let simulated = {
         let (map, throws) = (scene.map.clone(), scene.throws.clone());
         std::thread::spawn(move || {
+            let t0 = Instant::now();
             let colliders = crate::assets::colliders(&map).map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
+            let colliders_ms = ms(t0);
             // no sun: the pack did not open, and the staging has failed already
-            let built: Vec<sim::Built> = lit.recv().map(|sun| throws.par_iter().map(|t| sim::simulate(t, colliders.as_ref(), sun)).collect()).unwrap_or_default();
-            (colliders, built)
+            let (built, sim_ms) = match lit.recv() {
+                Ok(sun) => {
+                    let t1 = Instant::now();
+                    let built: Vec<sim::Built> = throws.par_iter().map(|t| sim::simulate(t, colliders.as_ref(), sun)).collect();
+                    (built, ms(t1))
+                }
+                Err(_) => (Vec::new(), 0.0),
+            };
+            (colliders, built, colliders_ms, sim_ms)
         })
     };
     // the effects pack on a thread of its own too: its read (27-35 ms of decoding), then, once there is a device, the
     // noise's upload and the flipbooks' mips and uploads beside the map's
     let (device, devised) = std::sync::mpsc::channel::<(wgpu::Device, wgpu::Queue)>();
     let effects = std::thread::spawn(move || {
+        let t0 = Instant::now();
         let (noise, _, books) = crate::assets::effects();
+        let load_ms = ms(t0);
         let (device, queue) = devised.recv().ok()?;
-        Some((nades_render::smoke::noise_texture(&device, &queue, &noise), books.map(|b| b.upload(&device, &queue))))
+        let t1 = Instant::now();
+        let uploaded = (nades_render::smoke::noise_texture(&device, &queue, &noise), books.map(|b| b.upload(&device, &queue)));
+        let upload_ms = ms(t1);
+        Some((uploaded, load_ms, upload_ms))
     });
+    let t_pack = Instant::now();
     let (pack, data) = resident::open_cached(&crate::pack_path(Some(&scene.map)))?;
     let _ = sun.send(nades_render::smoke::SmokeLight::of(data.sun.as_ref()).toward_sun.as_dvec3());
+    stages.push(StageTime { stage: "stage:pack_open".into(), ms: ms(t_pack) });
+
+    let t_gpu = Instant::now();
     let gpu = Gpu::new(nades_render::instance(), None)?;
     gpu.check_render_capabilities()?;
     if width > gpu.device.limits().max_texture_dimension_2d || height > gpu.device.limits().max_texture_dimension_2d {
         bail!("{width}×{height} is more than the GPU draws");
     }
     let _ = device.send((gpu.device.clone(), gpu.queue.clone()));
+    stages.push(StageTime { stage: "stage:gpu_init".into(), ms: ms(t_gpu) });
+
+    let t_map = Instant::now();
     let shared_tex = crate::assets::shared_textures();
     if data.has_shared_textures() && shared_tex.is_none() {
         bail!("{} uses shared textures, but {} is missing (run `nades-pack --shared-textures`)", scene.map, nades_config::shared_textures_pack(crate::assets::packs()).display());
     }
     let mut map = Map::new_with_quality(&gpu.device, &gpu.queue, pack, &data, shared_tex, crate::OFFSCREEN_FORMAT, quality.config(), &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
-    let (noise, books) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?.context("the effects' thread had no device")?;
+    stages.push(StageTime { stage: "stage:map_upload".into(), ms: ms(t_map) });
+
+    let t_wait_fx = Instant::now();
+    let ((noise, books), fx_load_ms, fx_upload_ms) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?.context("the effects' thread had no device")?;
+    stages.push(StageTime { stage: "stage:wait_effects".into(), ms: ms(t_wait_fx) });
+    stages.push(StageTime { stage: "stage:effects_load (bg)".into(), ms: fx_load_ms });
+    stages.push(StageTime { stage: "stage:effects_upload (bg)".into(), ms: fx_upload_ms });
     map.composite.set_noise(&gpu.device, &noise);
     if let Some(books) = books {
         map.throw.set_flipbooks(&gpu.device, &books);
     }
 
-    let (colliders, built) = simulated.join().map_err(|_| anyhow!("the colliders' thread panicked"))?;
+    let t_wait_sim = Instant::now();
+    let (colliders, built, colliders_ms, sim_ms) = simulated.join().map_err(|_| anyhow!("the colliders' thread panicked"))?;
+    stages.push(StageTime { stage: "stage:wait_sim".into(), ms: ms(t_wait_sim) });
+    stages.push(StageTime { stage: "stage:colliders_load (bg)".into(), ms: colliders_ms });
+    stages.push(StageTime { stage: "stage:throws_simulate (bg)".into(), ms: sim_ms });
     let placed: Vec<Placed> = built.into_iter().zip(&scene.throws).map(|(b, t)| (Arc::new(b), t.start)).collect();
     let collider = colliders.map(|c| c.sight);
     if let Some(strong) = arcs {
         let arcs: Vec<_> = placed.iter().enumerate().map(|(k, (b, _))| b.arc(strong == Some(k))).collect();
         map.throw.set_arcs(&gpu.device, &arcs);
     }
-    Ok(Staged {
-        gpu,
-        map,
-        targets,
-        placed,
-        players: scene.players.clone(),
-        bomb: scene.bomb.clone(),
-        kills: scene.kills.clone(),
-        shots: scene.shots.clone(),
-        annotations: scene.annotations.clone(),
-        collider,
-        pov: None,
-        frame_options: sim::FrameOptions::default(),
-    })
+    Ok((
+        Staged {
+            gpu,
+            map,
+            targets,
+            placed,
+            players: scene.players.clone(),
+            bomb: scene.bomb.clone(),
+            kills: scene.kills.clone(),
+            shots: scene.shots.clone(),
+            annotations: scene.annotations.clone(),
+            collider,
+            pov: None,
+            frame_options: sim::FrameOptions::default(),
+        },
+        stages,
+    ))
 }
 
 /// What a throw did, as one JSON line.
@@ -543,7 +587,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         let map = request.scene.map.clone();
         std::thread::spawn(move || crate::assets::sight(&map))
     });
-    let mut s = stage(&request.scene, (width, height), request.arcs.then_some(strong), quality)?;
+    let (mut s, stage_sub) = stage_timed(&request.scene, (width, height), request.arcs.then_some(strong), quality)?;
     let flash_hold_seconds = request.effective_flash_hold_seconds();
     let trail_seconds = request.effective_trail_seconds();
     let show_players = request.show_players_enabled();
@@ -568,6 +612,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         trail_seconds,
     };
     mark("stage: the map on the GPU, the throws simulated", &mut setup);
+    setup.extend(stage_sub);
     for (i, (b, start)) in s.placed.iter().enumerate() {
         eprintln!("{}", report(i, b, *start));
     }
@@ -669,6 +714,8 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
     let mut last_key: Option<FrameKey> = None;
     let mut cached_bytes: Vec<u8> = Vec::new();
     let mut next_slot: usize = 0;
+    let mut rendered_frames: u32 = 0;
+    let mut cached_frames: u32 = 0;
     let drain_one = |device: &wgpu::Device,
                      item: (u32, usize, wgpu::SubmissionIndex, bool),
                      save_cache: bool,
@@ -895,10 +942,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
                 let save = pending.is_empty();
                 drain_one(&s.gpu.device, item, save, &mut cached_bytes, &mut stream, &mut writing_stills, wait_ms, convert_ms, stills_ms, write_ms)?;
             }
-            record_ms.push(0.0);
-            wait_ms.push(0.0);
-            convert_ms.push(0.0);
-            stills_ms.push(0.0);
+            cached_frames += 1;
             let writing = Instant::now();
             stream.write_all(&cached_bytes)?;
             write_ms.push(ms(writing));
@@ -907,13 +951,18 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         }
         cached_bytes.clear();
         last_key = Some(key);
-        let recording = Instant::now();
+        rendered_frames += 1;
         // a device's first two draws bloom a little unlike every later one (up to 28 levels in 0.5% of the pixels, S41):
-        // warm up with 1 sample before the first kept frame
+        // warm up with 1 sample before the first kept frame, timed as a setup stage rather than inflating frame 0's record
         let mat_seconds = t as f32;
-        for _ in 0..if frame == 0 { WARM_UP } else { 0 } {
-            draw_with(&mut s, &eye, t, mat_seconds, 1, lineup_flash);
+        if frame == 0 {
+            let warming = Instant::now();
+            for _ in 0..WARM_UP {
+                draw_with(&mut s, &eye, t, mat_seconds, 1, lineup_flash);
+            }
+            setup.push(StageTime { stage: "warmup: GPU pipeline warm-up draws".into(), ms: ms(warming) });
         }
+        let recording = Instant::now();
         let mut encoder = draw_into(&mut s, &eye, t, mat_seconds, samples, lineup_flash);
         let slot = next_slot % AHEAD;
         next_slot += 1;
@@ -970,6 +1019,8 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
     }
     let frame = FrameTimings {
         frames,
+        rendered_frames,
+        cached_frames,
         camera: Spread::of(camera_ms),
         record: Spread::of(record_ms),
         wait: Spread::of(wait_ms),

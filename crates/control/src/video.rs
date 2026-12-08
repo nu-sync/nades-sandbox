@@ -205,20 +205,25 @@ pub struct StageTime {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct FrameTimings {
     pub frames: u32,
+    /// Frames actually rendered on the GPU (excluding static-hold cache hits).
+    #[serde(default)]
+    pub rendered_frames: u32,
+    /// Static-hold frames served from the previous frame's encoded bytes without GPU work.
+    #[serde(default)]
+    pub cached_frames: u32,
     /// The camera for the frame (a shot's moves, its keeping clear of walls).
     pub camera: Spread,
-    /// Recording and submitting the frame's draws (each smoke sample) and its present and copy.
+    /// Recording and submitting the frame's draws (each smoke sample) and its present and copy, over `rendered_frames`.
     pub record: Spread,
-    /// Blocked until the frame was readable on the CPU: the GPU finishing it and its copy. The next frame is drawn
-    /// first, so this is the part of the GPU's time the CPU could not hide. (Metal's timestamp queries read stale or
-    /// uncalibrated here, S38.)
+    /// Blocked until the frame was readable on the CPU: the GPU finishing it and its copy, over `rendered_frames`.
+    /// The next frame is drawn first, so this is the part of the GPU's time the CPU could not hide.
     pub wait: Spread,
-    /// The frame made ready for the encoder: nothing for most, which go as the mapped rows; a copy for the crosshair,
-    /// a still or padded rows (S38).
+    /// The frame made ready for the encoder, over `rendered_frames`: nothing for most, which go as the mapped rows;
+    /// a copy for the crosshair, a still or padded rows (S38).
     pub convert: Spread,
-    /// Handing the frame's stills to the threads that write them as PNGs.
+    /// Handing the frame's stills to the threads that write them as PNGs, over `rendered_frames`.
     pub stills: Spread,
-    /// Blocked writing the frame into the encoder's pipe.
+    /// Blocked writing the frame into the encoder's pipe, over all `frames`.
     pub write: Spread,
 }
 
@@ -1588,5 +1593,31 @@ mod tests {
         // JSON schema exports time_scale and freeze
         let schema = serde_json::to_string(&schemars::schema_for!(VideoRequest)).unwrap();
         assert!(schema.contains("\"time_scale\"") && schema.contains("\"freeze\""));
+    }
+
+    #[test]
+    fn frame_timings_backward_compat_and_spread() {
+        // Older payloads without rendered_frames / cached_frames still deserialize cleanly
+        let legacy = serde_json::json!({
+            "frames": 100,
+            "camera": { "total_ms": 1.0, "median_ms": 0.01, "p95_ms": 0.02, "max_ms": 0.05 },
+            "record": { "total_ms": 50.0, "median_ms": 0.5, "p95_ms": 1.0, "max_ms": 2.0 },
+            "wait": { "total_ms": 200.0, "median_ms": 2.0, "p95_ms": 4.0, "max_ms": 8.0 },
+            "convert": { "total_ms": 0.0, "median_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0 },
+            "stills": { "total_ms": 0.0, "median_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0 },
+            "write": { "total_ms": 10.0, "median_ms": 0.1, "p95_ms": 0.2, "max_ms": 0.5 }
+        });
+        let parsed: FrameTimings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.frames, 100);
+        assert_eq!(parsed.rendered_frames, 0);
+        assert_eq!(parsed.cached_frames, 0);
+
+        let empty = Spread::of(&[]);
+        assert_eq!(empty, Spread::default());
+
+        let s = Spread::of(&[4.0, 1.0, 2.0, 3.0, 10.0]);
+        assert!((s.total_ms - 20.0).abs() < 1e-9);
+        assert_eq!(s.median_ms, 3.0);
+        assert_eq!(s.max_ms, 10.0);
     }
 }
