@@ -32,8 +32,17 @@ LINEUP = "setpos 1296.00 32.00 -167.97; setang -28.89 -166.00 0"
 STAGES = ["camera", "record", "wait", "convert", "stills", "write"]
 
 
+import os
+import sys
+
+
 def load() -> str:
-    return subprocess.run(["sysctl", "-n", "vm.loadavg"], capture_output=True, text=True).stdout.strip()
+    if sys.platform == "darwin":
+        return subprocess.run(["sysctl", "-n", "vm.loadavg"], capture_output=True, text=True).stdout.strip()
+    if hasattr(os, "getloadavg"):
+        a, b, c = os.getloadavg()
+        return f"{{ {a:.2f} {b:.2f} {c:.2f} }}"
+    return "n/a"
 
 
 class Session:

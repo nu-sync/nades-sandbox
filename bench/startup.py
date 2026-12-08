@@ -29,8 +29,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+import os
+
+
 def load() -> str:
-    return subprocess.run(["sysctl", "-n", "vm.loadavg"], capture_output=True, text=True).stdout.strip()
+    if sys.platform == "darwin":
+        return subprocess.run(["sysctl", "-n", "vm.loadavg"], capture_output=True, text=True).stdout.strip()
+    if hasattr(os, "getloadavg"):
+        a, b, c = os.getloadavg()
+        return f"{{ {a:.2f} {b:.2f} {c:.2f} }}"
+    return "n/a"
 
 
 # what the timed benches say when macOS keeps the window hidden or covered (main.rs, BENCH_PATIENCE)

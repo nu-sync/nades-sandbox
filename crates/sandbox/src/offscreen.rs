@@ -547,7 +547,35 @@ fn cpu_seconds() -> Option<f64> {
     Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn cpu_seconds() -> Option<f64> {
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    impl FileTime {
+        fn ticks(self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetProcessTimes(process: *mut core::ffi::c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+    let (mut creation, mut exit, mut kernel, mut user) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: valid out pointers for kernel32 GetProcessTimes
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &raw mut creation, &raw mut exit, &raw mut kernel, &raw mut user) };
+    if ok == 0 {
+        return None;
+    }
+    // FILETIME is in 100-nanosecond intervals
+    Some((kernel.ticks() + user.ticks()) as f64 / 1e7)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn cpu_seconds() -> Option<f64> {
     None
 }
