@@ -119,7 +119,41 @@ pub fn footprint() -> Option<Footprint> {
     Some(Footprint { now, peak, graphics: 0 })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+pub fn footprint() -> Option<Footprint> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(process: *mut core::ffi::c_void, ppsmem_counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+    }
+
+    let mut counters = ProcessMemoryCounters { cb: std::mem::size_of::<ProcessMemoryCounters>() as u32, ..Default::default() };
+    // SAFETY: GetCurrentProcess returns the pseudo-handle for this process; counters is validly sized for cb bytes
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) };
+    if ok == 0 {
+        return None;
+    }
+    let now = counters.working_set_size as u64;
+    let peak = (counters.peak_working_set_size as u64).max(now);
+    Some(Footprint { now, peak, graphics: 0 })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn footprint() -> Option<Footprint> {
     None
 }

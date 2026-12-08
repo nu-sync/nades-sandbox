@@ -95,7 +95,55 @@ fn pre_main_ms() -> Option<f64> {
     Some((now - started).max(0.0))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn pre_main_ms() -> Option<f64> {
+    let uptime_s: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // comm (field 2) may contain spaces or parentheses; locate its closing ')'
+    let after_comm = stat.rsplit_once(')')?.1;
+    // field 22 (starttime) is index 19 after field 2
+    let start_ticks: u64 = after_comm.split_whitespace().nth(19)?.parse().ok()?;
+    // SAFETY: sysconf(_SC_CLK_TCK) is a read-only POSIX query
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    let started_s = start_ticks as f64 / hz as f64;
+    Some(((uptime_s - started_s) * 1e3).max(0.0))
+}
+
+#[cfg(target_os = "windows")]
+fn pre_main_ms() -> Option<f64> {
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    impl FileTime {
+        fn ticks(self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetProcessTimes(process: *mut core::ffi::c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+        fn GetSystemTimeAsFileTime(out: *mut FileTime);
+    }
+    let (mut creation, mut exit, mut kernel, mut user, mut now) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: valid out pointers for kernel32 process/system time queries
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &raw mut creation, &raw mut exit, &raw mut kernel, &raw mut user) == 0 {
+            return None;
+        }
+        GetSystemTimeAsFileTime(&raw mut now);
+    }
+    // FILETIME is in 100-nanosecond intervals
+    Some(now.ticks().saturating_sub(creation.ticks()) as f64 / 1e4)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn pre_main_ms() -> Option<f64> {
     None
 }

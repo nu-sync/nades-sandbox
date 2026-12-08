@@ -1657,7 +1657,30 @@ impl View {
         }
         laps.lap("receive");
         let input = self.egui.take_egui_input(&self.window);
-        let timings = self.app.timings();
+        let mut timings = self.app.timings();
+        if shell::shown() {
+            let mut live = Vec::new();
+            if !self.frame_cpu_ms.is_empty() {
+                let mut ms: Vec<f64> = self.frame_cpu_ms.iter().copied().collect();
+                ms.sort_by(f64::total_cmp);
+                let med = ms[ms.len() / 2];
+                let p95 = ms[((ms.len() - 1) as f64 * 0.95).round() as usize];
+                live.push(format!("cpu {med:.1}/{p95:.1} ms"));
+            }
+            if let Some(gpu_ms) = self.gpu_timer.last_ms() {
+                live.push(format!("gpu {gpu_ms:.1} ms"));
+            }
+            if self.frames > 0 {
+                let s = self.map.last_frame_stats();
+                live.push(format!("{} draws ({} culled)", s.submitted_draws, s.culled_draws));
+            }
+            if let Some(mem) = nades_render::memory::footprint() {
+                live.push(format!("mem {:.0} MB", mem.now_mb()));
+            }
+            if !live.is_empty() {
+                timings = format!("{timings} · {}", live.join(" · "));
+            }
+        }
         let sandbox = &mut self.app;
         let output = self.egui.egui_ctx().run_ui(input, |ui| sandbox.ui(ui, timings.clone()));
         self.egui.handle_platform_output(&self.window, output.platform_output);
@@ -1800,7 +1823,7 @@ impl View {
         self.app.frame_parts = laps.parts;
         self.frames += 1;
         self.rendered_revision = self.revision;
-        if !first && self.collect_metrics {
+        if !first && (self.collect_metrics || shell::shown()) {
             if self.frame_cpu_ms.len() == 120 { self.frame_cpu_ms.pop_front(); }
             self.frame_cpu_ms.push_back(cpu_started.elapsed().as_secs_f64() * 1000.0);
         }
