@@ -447,6 +447,9 @@ pub struct VideoParams {
     /// Whether to apply sniper scope zoom FOV and circular scope mask in POV views (default true in POV; disabled in non-POV).
     #[serde(default)]
     pub pov_scope_overlay: Option<bool>,
+    /// Duration of fading 3D grenade flight trails in seconds (0–3; defaults to 0.5 s when `tactical` is true, 0.0 otherwise).
+    #[serde(default)]
+    pub trail_seconds: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -907,6 +910,7 @@ impl NadesMcp {
             show_roster: None,
             pov_flash_overlay: None,
             pov_scope_overlay: None,
+            trail_seconds: None,
         };
         let mut status = match self.backend.video_start(request, Some(output)).await {
             Ok(status) => status,
@@ -953,7 +957,7 @@ impl NadesMcp {
         success(LineupRenderResponse { summary, map, throw, technique, video: status, stills })
     }
 
-    #[tool(description = "Render a video of a scene to MP4, headlessly (no window): its throws simulated and played with the scene's clock. The camera is a `shot`, a list of moves played one after another: {\"move\":\"follow\",\"throw\":k,\"after_seconds\":s,\"time_scale\":1.0} trails the grenade until it goes off (plus s seconds); {\"move\":\"orbit\",\"throw\":k,\"radius\":350,\"height\":120,\"seconds\":8,\"degrees\":360,\"time_scale\":1.0} circles horizontally around what the throw left (its smoke, fire or burst), looking at it, starting from the camera's current bearing and easing in; {\"move\":\"orbit_point\",\"focus\":[x,y,z],\"radius\":550,\"height\":260,\"seconds\":8,\"degrees\":90,\"time_scale\":1.0} orbits a fixed world zone; {\"move\":\"overview\",\"throws\":[],\"include_players\":true,\"seconds\":8,\"degrees\":60,\"time_scale\":1.0} auto-frames multiple throws and alive players from an elevated vantage; {\"move\":\"thrower\",\"throw\":k,\"seconds\":2,\"time_scale\":1.0} is the thrower's eye; {\"move\":\"hold\",\"camera\":{…},\"seconds\":2,\"time_scale\":1.0} a fixed camera; {\"move\":\"freeze\",\"seconds\":2,…} freezes the scene clock (`time_scale` = 0.0) while holding the current/given camera or smoothly orbiting around `focus`, `throw`, or the previous orbit ring; {\"move\":\"player\",\"throw\":k,\"time_scale\":1.0} is the recorded player of a throw that has a `player` track (a scene file `nades-demo scene` wrote from a demo), from where the track begins until it ends, through their eye as the game shows it: their arms, gloves and what they hold (the grenade drawn, its pin pulled, thrown; their knife or gun before and after), the crosshair, and the keys they hold down on the frame. With \"until_aim\":true it ends as the grenade leaves the hand, and {\"move\":\"lineup\",\"throw\":k,\"after_player\":true} after it goes on from the player's eye: the close-up of what they aimed at, the grenade followed, what it leaves (the scene's other throws, a demo's other grenades of the round, are on the map throughout). Per-move `time_scale` supports `0.1`–`4.0` (slow-motion to fast-forward, default `1.0`) on timed moves and `0.0` (freeze) on fixed-duration moves; duration/frame caps (<= 60 s, <= 1800 frames) apply to output video duration. Set `tactical: true` (or override `flash_hold_seconds`, `show_players`, `xray_players`, `show_hud`) for mid-round game-state rendering with 3D players, bomb beacons, lingering flashes and round HUD. With a shot, end_seconds may be left out. Alternatively a fixed camera, camera_keyframes or a view of a throw for the whole clip (with optional top-level `time_scale` `0.1`–`4.0`). Give `output` (an absolute .mp4 path) to choose where it is written. Returns a job at once: poll video_status until completed for the path and what each throw did; video_cancel stops it.", output_schema = output_schema::<video::VideoStatus>(), annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
+    #[tool(description = "Render a video of a scene to MP4, headlessly (no window): its throws simulated and played with the scene's clock. The camera is a `shot`, a list of moves played one after another: {\"move\":\"follow\",\"throw\":k,\"after_seconds\":s,\"time_scale\":1.0} trails the grenade until it goes off (plus s seconds); {\"move\":\"orbit\",\"throw\":k,\"radius\":350,\"height\":120,\"seconds\":8,\"degrees\":360,\"time_scale\":1.0} circles horizontally around what the throw left (its smoke, fire or burst), looking at it, starting from the camera's current bearing and easing in; {\"move\":\"orbit_point\",\"focus\":[x,y,z],\"radius\":550,\"height\":260,\"seconds\":8,\"degrees\":90,\"time_scale\":1.0} orbits a fixed world zone; {\"move\":\"overview\",\"throws\":[],\"include_players\":true,\"seconds\":8,\"degrees\":60,\"time_scale\":1.0} auto-frames multiple throws and alive players from an elevated vantage; {\"move\":\"thrower\",\"throw\":k,\"seconds\":2,\"time_scale\":1.0} is the thrower's eye; {\"move\":\"hold\",\"camera\":{…},\"seconds\":2,\"time_scale\":1.0} a fixed camera; {\"move\":\"freeze\",\"seconds\":2,…} freezes the scene clock (`time_scale` = 0.0) while holding the current/given camera or smoothly orbiting around `focus`, `throw`, or the previous orbit ring; {\"move\":\"player\",\"throw\":k,\"time_scale\":1.0} is the recorded player of a throw that has a `player` track (a scene file `nades-demo scene` wrote from a demo), from where the track begins until it ends, through their eye as the game shows it: their arms, gloves and what they hold (the grenade drawn, its pin pulled, thrown; their knife or gun before and after), the crosshair, and the keys they hold down on the frame. With \"until_aim\":true it ends as the grenade leaves the hand, and {\"move\":\"lineup\",\"throw\":k,\"after_player\":true} after it goes on from the player's eye: the close-up of what they aimed at, the grenade followed, what it leaves (the scene's other throws, a demo's other grenades of the round, are on the map throughout). Per-move `time_scale` supports `0.1`–`4.0` (slow-motion to fast-forward, default `1.0`) on timed moves and `0.0` (freeze) on fixed-duration moves; duration/frame caps (<= 60 s, <= 1800 frames) apply to output video duration. Set `tactical: true` (or override `trail_seconds`, `flash_hold_seconds`, `show_players`, `xray_players`, `show_hud`) for mid-round game-state rendering with fading 3D flight trails, 3D players, bomb beacons, lingering flashes and round HUD. With a shot, end_seconds may be left out. Alternatively a fixed camera, camera_keyframes or a view of a throw for the whole clip (with optional top-level `time_scale` `0.1`–`4.0`). Give `output` (an absolute .mp4 path) to choose where it is written. Returns a job at once: poll video_status until completed for the path and what each throw did; video_cancel stops it.", output_schema = output_schema::<video::VideoStatus>(), annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
     pub async fn video_render(
         &self,
         Parameters(params): Parameters<VideoParams>,
@@ -992,6 +996,7 @@ impl NadesMcp {
             show_roster: params.show_roster,
             pov_flash_overlay: params.pov_flash_overlay,
             pov_scope_overlay: params.pov_scope_overlay,
+            trail_seconds: params.trail_seconds,
         };
         match self.backend.video_start(request, params.output.map(std::path::PathBuf::from)).await {
             Ok(v) => success(v),
@@ -1344,8 +1349,8 @@ mod tests {
         .unwrap();
         assert!(!legacy.tactical);
         assert_eq!(
-            (legacy.flash_hold_seconds, legacy.show_players, legacy.xray_players, legacy.show_hud, legacy.show_tracers, legacy.show_weapons, legacy.show_roster),
-            (None, None, None, None, None, None, None)
+            (legacy.flash_hold_seconds, legacy.trail_seconds, legacy.show_players, legacy.xray_players, legacy.show_hud, legacy.show_tracers, legacy.show_weapons, legacy.show_roster),
+            (None, None, None, None, None, None, None, None)
         );
 
         let tactical: VideoParams = serde_json::from_value(serde_json::json!({
@@ -1356,6 +1361,7 @@ mod tests {
             "shot": [{"move": "overview", "seconds": 6}],
             "tactical": true,
             "flash_hold_seconds": 2.5,
+            "trail_seconds": 0.75,
             "show_players": true,
             "xray_players": false,
             "show_hud": true,
@@ -1366,6 +1372,7 @@ mod tests {
         .unwrap();
         assert!(tactical.tactical);
         assert_eq!(tactical.flash_hold_seconds, Some(2.5));
+        assert_eq!(tactical.trail_seconds, Some(0.75));
         assert_eq!(
             (tactical.show_players, tactical.xray_players, tactical.show_hud, tactical.show_tracers, tactical.show_weapons, tactical.show_roster),
             (Some(true), Some(false), Some(true), Some(true), Some(false), Some(true))
@@ -1375,10 +1382,11 @@ mod tests {
             "scene": {"map": "de_nuke"},
             "time_seconds": 12.0,
             "tactical": true,
+            "trail_seconds": 0.6,
             "frame_active": true
         }))
         .unwrap();
-        assert!(shot.tactical && shot.frame_active);
+        assert!(shot.tactical && shot.frame_active && shot.trail_seconds == Some(0.6));
     }
 
     #[tokio::test]

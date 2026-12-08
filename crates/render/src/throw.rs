@@ -133,8 +133,59 @@ struct Meshes {
 
 impl Meshes {
     fn push(&mut self, p: [Vec3; 3], n: [Vec3; 3], color: [f32; 4], params: [f32; 2]) {
+        self.push_colored(p, n, [color; 3], params);
+    }
+
+    fn push_colored(&mut self, p: [Vec3; 3], n: [Vec3; 3], colors: [[f32; 4]; 3], params: [f32; 2]) {
         for k in 0..3 {
-            self.vertices.push(Vertex { position: p[k].into(), normal: n[k].into(), color, params });
+            self.vertices.push(Vertex { position: p[k].into(), normal: n[k].into(), color: colors[k], params });
+        }
+    }
+
+    /// A tapered, per-ring-radius and per-ring-alpha tube along `samples`, `sides` around, with a rounded comet cap
+    /// at the head (`samples.last()`) when its radius and alpha are non-zero.
+    fn tapered_tube(&mut self, samples: &[TrailSample], sides: usize, rgb: [f32; 3], radius_scale: f32, alpha_scale: f32, params: [f32; 2]) {
+        if samples.len() < 2 || sides < 3 || radius_scale <= 0.0 || alpha_scale <= 0.0 {
+            return;
+        }
+        let centres: Vec<Vec3> = samples.iter().map(|s| v3(s.pos)).collect();
+        let frames = transport_frames(&centres);
+        let ring = |i: usize| -> (Vec<(Vec3, Vec3)>, [f32; 4]) {
+            let (n, b) = frames[i];
+            let r = (samples[i].radius * radius_scale).max(0.0);
+            let a = (samples[i].alpha * alpha_scale).clamp(0.0, 1.0);
+            let pts = (0..=sides)
+                .map(|k| {
+                    let ang = (k % sides) as f32 / sides as f32 * std::f32::consts::TAU;
+                    let normal = n * ang.cos() + b * ang.sin();
+                    (centres[i] + normal * r, normal)
+                })
+                .collect();
+            (pts, [rgb[0], rgb[1], rgb[2], a])
+        };
+        let (mut prev_pts, mut prev_col) = ring(0);
+        for i in 1..samples.len() {
+            let (next_pts, next_col) = ring(i);
+            if prev_col[3] > 1e-4 || next_col[3] > 1e-4 {
+                for k in 0..sides {
+                    let (a, b, c, d) = (prev_pts[k], prev_pts[k + 1], next_pts[k + 1], next_pts[k]);
+                    self.push_colored([a.0, b.0, c.0], [a.1, b.1, c.1], [prev_col, prev_col, next_col], params);
+                    self.push_colored([a.0, c.0, d.0], [a.1, c.1, d.1], [prev_col, next_col, next_col], params);
+                }
+            }
+            prev_pts = next_pts;
+            prev_col = next_col;
+        }
+        // Close the leading comet head with a smooth forward tip so it never looks like an open hollow pipe.
+        let last = samples.len() - 1;
+        let head_r = (samples[last].radius * radius_scale).max(0.0);
+        if head_r > 0.05 && prev_col[3] > 1e-4 {
+            let fwd = (centres[last] - centres[last - 1]).normalize_or(Vec3::X);
+            let tip = centres[last] + fwd * (head_r * 1.25);
+            for k in 0..sides {
+                let (a, b) = (prev_pts[k], prev_pts[k + 1]);
+                self.push_colored([a.0, b.0, tip], [a.1, b.1, fwd], [prev_col; 3], params);
+            }
         }
     }
 
@@ -709,6 +760,28 @@ pub struct TacticalBomb {
     pub pulse: f32,
 }
 
+/// One sample along a dynamic grenade flight trail.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrailSample {
+    /// World position in Hammer units (z up).
+    pub pos: DVec3,
+    /// Tube radius in Hammer units at this sample (`0.0` at full age).
+    pub radius: f32,
+    /// Opacity factor in `0.0..=1.0` at this sample (`0.0` at full age).
+    pub alpha: f32,
+}
+
+/// A time-windowed fading 3D comet trail behind an active grenade.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlightTrail {
+    /// Ordered samples from oldest tail (`samples[0]`) to newest head (`samples[len - 1]`).
+    pub samples: Vec<TrailSample>,
+    /// Linear base RGB color (e.g. from `nade_color`).
+    pub color: [f64; 3],
+    /// Optional throwing side (`Some(true)` = CT cool tint, `Some(false)` = T warm tint, `None` = neutral).
+    pub is_ct: Option<bool>,
+}
+
 /// A recently detonated flashbang kept visible for `hold_seconds` in tactical stills/videos.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TacticalFlash {
@@ -1024,6 +1097,8 @@ pub struct ThrowLayer {
     /// The incendiaries: their own frame values and flipbooks, beside the molotovs the main group binds.
     second: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     second_sprites: Option<(wgpu::Buffer, u32)>,
+    /// Dynamic per-frame fading 3D grenade flight trails (depth-tested against map and smoke).
+    trails: Option<(wgpu::Buffer, u32)>,
     /// Tactical game-state geometry (players, flashed crowns, dead crosses, bomb beacon, lingering flash markers),
     /// kept separate from `set_moment`'s buffers so either can be updated independently.
     tactical_opaque: Option<(wgpu::Buffer, u32)>,
@@ -1095,6 +1170,7 @@ impl ThrowLayer {
             toward_sun: Vec3::Z,
             second: None,
             second_sprites: None,
+            trails: None,
             tactical_opaque: None,
             tactical_translucent: None,
             tactical_xray: None,
@@ -1429,6 +1505,20 @@ impl ThrowLayer {
         self.second_sprites = upload(device, queue, self.second_sprites.take(), "fire sprites (incendiary)", &incendiary);
     }
 
+    /// Uploads time-windowed fading 3D grenade flight trails for the current frame.
+    /// Passing an empty slice clears any previous trails with zero GPU allocations or draw overhead.
+    pub fn set_trails(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, trails: &[FlightTrail]) {
+        if trails.is_empty() {
+            if let Some((_, n)) = &mut self.trails {
+                *n = 0;
+            }
+            return;
+        }
+        let mut meshes = Meshes::default();
+        build_trail_geometry(trails, &mut meshes);
+        self.trails = upload(device, queue, self.trails.take(), "flight trails", &meshes.vertices);
+    }
+
     /// Uploads 3D tactical game-state markers: alive/dead players (with facing cones, flashed crowns, and optional
     /// wall/smoke X-ray silhouettes), planted/dropped bomb beacon, lingering tactical flash stars + shock-rings,
     /// short-lived gunfire bullet tracers, brief fading floor death markers, and 3D teaching annotations
@@ -1587,9 +1677,9 @@ impl ThrowLayer {
             || self.tactical_opaque.as_ref().is_some_and(|(_, n)| *n > 0)
     }
 
-    /// Whether the depth-reading effects pass (fire, tactical rings, tactical X-ray) has anything to draw.
+    /// Whether the depth-reading effects pass (fire, flight trails, tactical rings, tactical X-ray) has anything to draw.
     pub fn has_effects(&self) -> bool {
-        [&self.sprites, &self.patches, &self.second_sprites, &self.tactical_translucent, &self.tactical_xray]
+        [&self.sprites, &self.patches, &self.second_sprites, &self.trails, &self.tactical_translucent, &self.tactical_xray]
             .iter()
             .any(|b| b.as_ref().is_some_and(|(_, n)| *n > 0))
     }
@@ -1618,10 +1708,16 @@ impl ThrowLayer {
             pass.draw(0..6, 0..*count);
             rebound = true;
         }
+        let has_trails = self.trails.as_ref().is_some_and(|(_, n)| *n > 0);
         let has_trans = self.tactical_translucent.as_ref().is_some_and(|(_, n)| *n > 0);
         let has_xray = self.tactical_xray.as_ref().is_some_and(|(_, n)| *n > 0);
-        if rebound && (has_trans || has_xray) {
+        if rebound && (has_trails || has_trans || has_xray) {
             pass.set_bind_group(0, &self.group, &[]);
+        }
+        if let Some((buffer, count)) = self.trails.as_ref().filter(|(_, n)| *n > 0) {
+            pass.set_pipeline(&self.shared.mesh_depth_tested);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..*count, 0..1);
         }
         if let Some((buffer, count)) = self.tactical_translucent.as_ref().filter(|(_, n)| *n > 0) {
             pass.set_pipeline(&self.shared.mesh_depth_tested);
@@ -1633,6 +1729,33 @@ impl ThrowLayer {
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..*count, 0..1);
         }
+    }
+}
+
+/// Populates tapered, high-contrast 3D comet trail meshes for active flying grenades.
+/// Each trail draws a subtle dark contrast sheath followed by a luminous grenade-colored core so trails stay crisp
+/// against both bright sky/sandstone walls and dark interiors.
+fn build_trail_geometry(trails: &[FlightTrail], out: &mut Meshes) {
+    const CT_TINT: [f32; 3] = [0.20, 0.60, 1.0];
+    const T_TINT: [f32; 3] = [1.0, 0.70, 0.22];
+
+    for trail in trails {
+        if trail.samples.len() < 2 {
+            continue;
+        }
+        let base = [trail.color[0] as f32, trail.color[1] as f32, trail.color[2] as f32];
+        let chroma = base[0].max(base[1]).max(base[2]) - base[0].min(base[1]).min(base[2]);
+        // Stronger team tint on low-chroma smoke/decoy trails; subtle tint on saturated flash/HE/fire trails.
+        let tint_weight = if chroma < 0.25 { 0.24 } else { 0.06 };
+        let tinted = match trail.is_ct {
+            Some(true) => std::array::from_fn(|i| base[i] * (1.0 - tint_weight) + CT_TINT[i] * tint_weight),
+            Some(false) => std::array::from_fn(|i| base[i] * (1.0 - tint_weight) + T_TINT[i] * tint_weight),
+            None => base,
+        };
+        let sheath = [tinted[0] * 0.07, tinted[1] * 0.07, tinted[2] * 0.07];
+        let core = [tinted[0] * 1.48, tinted[1] * 1.48, tinted[2] * 1.48];
+        out.tapered_tube(&trail.samples, 8, sheath, 1.52, 0.64, [0.0, 0.0]);
+        out.tapered_tube(&trail.samples, 8, core, 1.0, 0.96, [0.0, 0.0]);
     }
 }
 
@@ -2084,6 +2207,69 @@ mod tests {
         assert!(layer.has_effects());
         layer.set_tactical(&gpu.device, &gpu.queue, &[], None, &[], &[], &[], &[]);
         assert!(!layer.writes_depth());
+        assert!(!layer.has_effects());
+    }
+
+    #[test]
+    fn tapered_tube_tapers_radius_and_alpha_and_caps_head() {
+        let samples = [
+            TrailSample { pos: DVec3::new(0.0, 0.0, 0.0), radius: 0.0, alpha: 0.0 },
+            TrailSample { pos: DVec3::new(100.0, 0.0, 0.0), radius: 1.5, alpha: 0.5 },
+            TrailSample { pos: DVec3::new(200.0, 0.0, 0.0), radius: 3.0, alpha: 1.0 },
+        ];
+        let mut meshes = Meshes::default();
+        meshes.tapered_tube(&samples, 8, [1.0, 0.5, 0.25], 1.0, 0.9, [0.0, 0.0]);
+        // 2 segments × 8 sides × 6 verts + 8 head-cap triangles × 3 verts = 96 + 24 = 120
+        assert_eq!(meshes.vertices.len(), 120);
+        // Tail vertices at x == 0 sit on the centreline (radius 0) with alpha 0
+        let tail_verts: Vec<&Vertex> = meshes.vertices.iter().filter(|v| v.position[0].abs() < 1e-4).collect();
+        assert!(!tail_verts.is_empty());
+        assert!(tail_verts.iter().all(|v| v.position[1].abs() < 1e-4 && v.position[2].abs() < 1e-4 && v.color[3] == 0.0));
+        // Head ring vertices at x == 200 sit at radius 3.0 with alpha 0.9
+        let head_verts: Vec<&Vertex> = meshes.vertices.iter().filter(|v| (v.position[0] - 200.0).abs() < 1e-4).collect();
+        assert!(!head_verts.is_empty());
+        assert!(head_verts.iter().all(|v| (Vec3::new(0.0, v.position[1], v.position[2]).length() - 3.0).abs() < 1e-3 && (v.color[3] - 0.9).abs() < 1e-4));
+        // Head cap extends slightly ahead of x == 200
+        assert!(meshes.vertices.iter().any(|v| v.position[0] > 203.0));
+
+        // build_trail_geometry emits sheath + core and skips single-sample trails
+        let mut built = Meshes::default();
+        build_trail_geometry(
+            &[
+                FlightTrail { samples: vec![samples[0]], color: [1.0, 1.0, 1.0], is_ct: None },
+                FlightTrail { samples: samples.to_vec(), color: [0.8, 0.2, 0.1], is_ct: Some(true) },
+            ],
+            &mut built,
+        );
+        assert_eq!(built.vertices.len(), 240, "sheath + core for the valid trail only");
+    }
+
+    #[test]
+    fn trail_layer_zero_cost_fast_path_and_clear() {
+        let Ok(gpu) = crate::Gpu::new(crate::instance(), None) else {
+            return;
+        };
+        let mut layer = ThrowLayer::new(&gpu.device, &gpu.queue, 1);
+        // Empty set_trails allocates no GPU buffer and keeps has_effects false
+        layer.set_trails(&gpu.device, &gpu.queue, &[]);
+        assert!(layer.trails.is_none());
+        assert!(!layer.has_effects());
+        assert!(!layer.writes_depth());
+
+        let trail = FlightTrail {
+            samples: vec![
+                TrailSample { pos: DVec3::new(0.0, 0.0, 50.0), radius: 0.0, alpha: 0.0 },
+                TrailSample { pos: DVec3::new(150.0, 0.0, 80.0), radius: 2.6, alpha: 1.0 },
+            ],
+            color: nade_color(nades_scene::stage::Grenade::Flash),
+            is_ct: Some(false),
+        };
+        layer.set_trails(&gpu.device, &gpu.queue, &[trail]);
+        assert!(layer.has_effects());
+        assert!(!layer.writes_depth(), "flight trails are depth-tested translucent, never writing depth");
+
+        // Disabling trails clears count to 0 and restores has_effects == false
+        layer.set_trails(&gpu.device, &gpu.queue, &[]);
         assert!(!layer.has_effects());
     }
 }

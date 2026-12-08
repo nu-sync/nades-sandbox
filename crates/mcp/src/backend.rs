@@ -76,6 +76,9 @@ pub struct SceneShot {
     /// How long flash detonation markers stay visible in seconds (0–10; defaults to 2.0 s when `tactical` is true).
     #[serde(default)]
     pub flash_hold_seconds: Option<f64>,
+    /// Duration of fading 3D grenade flight trails in seconds (0–3; defaults to 0.5 s when `tactical` is true, 0.0 otherwise).
+    #[serde(default)]
+    pub trail_seconds: Option<f64>,
     /// Whether to draw 3D scene players (defaults to true when `scene.players` is non-empty).
     #[serde(default)]
     pub show_players: Option<bool>,
@@ -874,6 +877,9 @@ impl Backend {
             if shot.flash_hold_seconds.is_some_and(|s| !s.is_finite() || !(0.0..=10.0).contains(&s)) {
                 return Err(error("invalid_render", "flash_hold_seconds must be finite and 0–10.", false));
             }
+            if shot.trail_seconds.is_some_and(|s| !s.is_finite() || !(0.0..=nades_control::video::MAX_TRAIL_SECONDS).contains(&s)) {
+                return Err(error("invalid_render", "trail_seconds must be finite and 0–3.", false));
+            }
             if camera.is_none() && shot.frame_active {
                 if scene.throws.is_empty() && scene.players.is_empty() {
                     return Err(error("invalid_render", "frame_active needs at least one throw or player in the scene.", false));
@@ -956,6 +962,9 @@ impl Backend {
             }
             if let Some(fh) = shot.flash_hold_seconds {
                 command.args(["--flash-hold", &fh.to_string()]);
+            }
+            if let Some(ts) = shot.trail_seconds {
+                command.args(["--trail-seconds", &ts.to_string()]);
             }
             match shot.show_players {
                 Some(true) => {
@@ -1809,11 +1818,17 @@ for line in sys.stdin:
         let shot = |map: &str, throws: usize, throw: Option<usize>| {
             let throw_input = nades_control::scene::ThrowInput::from(nades_control::scene::SceneThrow::new(nades_control::scene::Grenade::Smoke, [0.0; 3], 0.0, 0.0));
             let scene = nades_control::scene::SceneInput { format: None, version: None, map: map.into(), throws: vec![throw_input; throws], players: Vec::new(), bomb: Vec::new(), round: None, kills: Vec::new(), shots: Vec::new(), annotations: Vec::new() };
-            Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, spectate: None, arcs: false, tactical: false, flash_hold_seconds: None, show_players: None, xray_players: None, show_hud: None, show_tracers: None, show_weapons: None, show_roster: None, pov_flash_overlay: None, pov_scope_overlay: None, frame_active: false })
+            Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, spectate: None, arcs: false, tactical: false, flash_hold_seconds: None, trail_seconds: None, show_players: None, xray_players: None, show_hud: None, show_tracers: None, show_weapons: None, show_roster: None, pov_flash_overlay: None, pov_scope_overlay: None, frame_active: false })
         };
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_mirage", 1, None), None).await.unwrap_err().code, "invalid_render");
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_cache", 0, None), None).await.unwrap_err().code, "invalid_render");
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_cache", 1, Some(1)), None).await.unwrap_err().code, "invalid_throw");
+        let mut bad_trail = shot("de_cache", 1, None);
+        bad_trail.as_mut().unwrap().trail_seconds = Some(3.5);
+        assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, bad_trail, None).await.unwrap_err().code, "invalid_render");
+        let mut neg_trail = shot("de_cache", 1, None);
+        neg_trail.as_mut().unwrap().trail_seconds = Some(-0.2);
+        assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, neg_trail, None).await.unwrap_err().code, "invalid_render");
         assert!(!root.path().join("runs").exists());
         assert_eq!(backend.status().await.lifecycle, "stopped");
     }

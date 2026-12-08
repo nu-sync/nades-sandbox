@@ -59,6 +59,8 @@ pub struct TacticalOptions {
     pub tactical: bool,
     /// Seconds to keep recent flash detonations visible as 3D tactical markers (0 = disabled).
     pub flash_hold_seconds: f64,
+    /// Duration of fading 3D grenade flight trails in seconds (`0.0` disables with zero overhead).
+    pub trail_seconds: f64,
     /// Draw 3D tactical players from `scene.players`.
     pub show_players: bool,
     /// Draw occluded-only X-ray silhouettes behind walls and smoke (`X` hotkey).
@@ -87,6 +89,7 @@ pub struct SceneLaunchOptions {
     pub arcs: bool,
     pub tactical: bool,
     pub flash_hold_seconds: Option<f64>,
+    pub trail_seconds: Option<f64>,
     pub show_players: Option<bool>,
     pub xray_players: Option<bool>,
     pub show_hud: Option<bool>,
@@ -465,6 +468,7 @@ impl Sandbox {
         self.tactical = TacticalOptions {
             tactical: opts.tactical,
             flash_hold_seconds: opts.flash_hold_seconds.unwrap_or(if opts.tactical { nades_control::video::TACTICAL_FLASH_HOLD_SECONDS } else { 0.0 }),
+            trail_seconds: opts.trail_seconds.unwrap_or(if opts.tactical { nades_control::video::TACTICAL_TRAIL_SECONDS } else { 0.0 }),
             show_players: opts.show_players.unwrap_or(opts.tactical || has_players),
             // Honest sightlines by default when launching straight into `--spectate` (`--xray` still overrides).
             xray_players: opts.xray_players.unwrap_or(opts.tactical && opts.spectate.is_none()),
@@ -541,6 +545,9 @@ impl Sandbox {
             if self.tactical.flash_hold_seconds <= 0.0 {
                 self.tactical.flash_hold_seconds = nades_control::video::TACTICAL_FLASH_HOLD_SECONDS;
             }
+            if self.tactical.trail_seconds <= 0.0 {
+                self.tactical.trail_seconds = nades_control::video::TACTICAL_TRAIL_SECONDS;
+            }
             self.tactical.show_players = true;
             self.tactical.show_hud = true;
             if self.free || self.scene.view != ViewName::Spectate {
@@ -548,6 +555,7 @@ impl Sandbox {
             }
         } else {
             self.tactical.flash_hold_seconds = 0.0;
+            self.tactical.trail_seconds = 0.0;
             self.tactical.xray_players = false;
             self.tactical.show_hud = false;
         }
@@ -853,6 +861,7 @@ impl Sandbox {
             | (u64::from(self.tactical.xray_players) << 2)
             | (u64::from(self.tactical.show_hud) << 3)
             | (u64::from(self.tactical.flash_hold_seconds > 0.0) << 4)
+            | (u64::from(self.tactical.trail_seconds > 0.0) << 5)
             | match pov {
                 None => 0u64,
                 Some(sim::PovTarget::Throw(k)) => (1u64 << 8) | (((k as u64) & 0xff) << 10),
@@ -888,6 +897,7 @@ impl Sandbox {
                 pov,
                 tactical: self.tactical.tactical,
                 flash_hold_seconds: self.tactical.flash_hold_seconds,
+                trail_seconds: self.tactical.trail_seconds,
                 show_players: self.tactical.show_players,
                 xray_players: self.tactical.xray_players,
                 show_hud: self.tactical.show_hud,
