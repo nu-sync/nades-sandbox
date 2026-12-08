@@ -100,6 +100,8 @@ def summarize(runs: list[dict]) -> dict:
     return {
         "runs": len(runs),
         "frames": runs[0]["frames"],
+        "rendered_frames": med([x["frame"].get("rendered_frames") for x in t if x["frame"].get("rendered_frames") is not None]),
+        "cached_frames": med([x["frame"].get("cached_frames") for x in t if x["frame"].get("cached_frames") is not None]),
         "call_s": med([r["call_seconds"] for r in runs]),
         "call_range_s": [min(r["call_seconds"] for r in runs), max(r["call_seconds"] for r in runs)],
         "total_s": med([x["total_seconds"] for x in t]),
@@ -127,7 +129,8 @@ def report(results: dict, args: argparse.Namespace) -> str:
              "| | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
     lines += [f"| {label} | " + " | ".join(fmt(results[n][key]) for n in names) + " |" for label, key in rows]
     lines += [f"| {s}, s (median ms/frame) | " + " | ".join(f"{fmt(results[n]['stage_total_s'][s])} ({fmt(results[n]['stage_median_ms'][s])})" for n in names) + " |" for s in STAGES]
-    lines += [f"| renderer CPU, s (cores) | " + " | ".join(f"{fmt(results[n]['renderer_cpu_s'], 1)} ({fmt(results[n]['renderer_cores'], 1)})" for n in names) + " |",
+    lines += [f"| rendered / cached frames | " + " | ".join(f"{fmt(results[n]['rendered_frames'], 0)} / {fmt(results[n]['cached_frames'], 0)}" for n in names) + " |",
+              f"| renderer CPU, s (cores) | " + " | ".join(f"{fmt(results[n]['renderer_cpu_s'], 1)} ({fmt(results[n]['renderer_cores'], 1)})" for n in names) + " |",
               f"| encoder CPU, s (cores) | " + " | ".join(f"{fmt(results[n]['encoder_cpu_s'], 1)} ({fmt(results[n]['encoder_cores'], 1)})" for n in names) + " |",
               f"| renderer peak footprint, MB | " + " | ".join(fmt(results[n]['renderer_peak_mb'], 0) for n in names) + " |",
               f"| MP4, MB | " + " | ".join(fmt(results[n]['megabytes'], 1) for n in names) + " |", ""]
