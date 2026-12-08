@@ -442,14 +442,52 @@ fn run_gui(args: Args, cli_or_env_quality: Option<nades_render::Quality>) -> Res
     let opened = match &args.scene {
         Some(path) => {
             let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-            Some(nades_control::scene::Scene::parse(&text).map_err(|e| anyhow!("{}: {}", path.display(), e.message))?)
+            let scene = nades_control::scene::Scene::parse(&text).map_err(|e| anyhow!("{}: {}", path.display(), e.message))?;
+            let spectate = offscreen::resolve_cli_spectate(&scene, args.view, args.spectate.as_deref())?;
+            let setpos = args.setpos.zip(args.setang).map(|(p, a)| (p, a, args.eye.unwrap_or(64.0)));
+            let launch = app::SceneLaunchOptions {
+                time: args.time,
+                view: args.view,
+                throw: args.throw,
+                spectate,
+                arcs: args.arcs,
+                tactical: args.tactical,
+                flash_hold_seconds: args.flash_hold_seconds,
+                show_players: args.show_players,
+                xray_players: args.xray_players,
+                show_hud: args.show_hud,
+                show_tracers: args.show_tracers,
+                show_weapons: args.show_weapons,
+                show_roster: args.show_roster,
+                pov_flash_overlay: args.pov_flash_overlay,
+                pov_scope_overlay: args.pov_scope_overlay,
+                frame_active: args.frame_active,
+                setpos,
+                fov: args.fov,
+            };
+            Some((scene, launch))
         }
         None => None,
     };
-    let map = args.map.clone().or_else(|| opened.as_ref().map(|s| s.map.clone())).or_else(|| remembered.as_ref().map(|r| r.map.clone())).unwrap_or_else(|| "de_cache".into());
+    let map = args.map.clone().or_else(|| opened.as_ref().map(|(s, _)| s.map.clone())).or_else(|| remembered.as_ref().map(|r| r.map.clone())).unwrap_or_else(|| "de_cache".into());
     let instance = nades_render::instance();
     // the loader warms the map up from the camera the first frame is drawn from
-    let eye = remembered.as_ref().and_then(|r| r.camera_on(&map)).map(|(eye, pitch, yaw, fov)| Eye::from_cs(eye.map(|v| v as f32), pitch as f32, yaw as f32, fov as f32));
+    let eye = opened
+        .as_ref()
+        .and_then(|(scene, launch)| {
+            if let Some((pos, [pitch, yaw], height)) = launch.setpos {
+                let mut e = Eye::from_setpos(pos, pitch, yaw, height);
+                if let Some(fov) = launch.fov {
+                    e.fov_y = fov.to_radians();
+                }
+                return Some(e);
+            }
+            if let Some(idx) = launch.spectate {
+                return sim::views::spectate_with_scope(&scene.players, idx, launch.time.unwrap_or(0.0), launch.pov_scope_overlay.unwrap_or(true)).map(|c| views::of(&c));
+            }
+            None
+        })
+        .or_else(|| remembered.as_ref().and_then(|r| r.camera_on(&map)).map(|(eye, pitch, yaw, fov)| Eye::from_cs(eye.map(|v| v as f32), pitch as f32, yaw as f32, fov as f32)));
     let loader = std::thread::Builder::new().name("loader".into()).spawn({
         let instance = instance.clone();
         let path = pack_path(Some(&map));
@@ -468,9 +506,10 @@ fn run_gui(args: Args, cli_or_env_quality: Option<nades_render::Quality>) -> Res
         let _ = proxy.send_event(UserEvent::Wake);
     });
     let mut sandbox = app::Sandbox::new(&map, quality, remembered, bench, egui::Rect::NOTHING);
-    if let Some(scene) = opened {
+    if let Some((scene, launch)) = opened {
         sandbox.scene.file = args.scene.as_ref().expect("a scene file").display().to_string();
         sandbox.set_scene(scene);
+        sandbox.apply_launch_options(&launch);
     }
     // the other maps open in the background after the first frame, except in runs that time one map
     // (NADES_SANDBOX_PRELOAD: 0 never, 1 always)
@@ -1025,6 +1064,7 @@ impl App {
                 view.camera.set_pose(&camera);
                 // the camera is the controller's until a view is picked
                 view.app.free = true;
+                view.app.pending_frame_active = false;
                 view.fly = Fly::default();
                 let _ = view.window.set_cursor_grab(CursorGrabMode::None);
                 view.window.set_cursor_visible(true);
@@ -1050,9 +1090,16 @@ impl App {
                 view.changed(instance)
             }
             AppCommand::SetView { view: shown, throw } => {
-                let throws = view.app.scene.scene.throws.len();
-                if shown != nades_control::scene::ViewName::Free && throw.map_or(throws == 0, |k| k >= throws) {
-                    return Err(ControlError::new("invalid_throw", format!("The scene has {throws} throws; name one by its index."), false));
+                if shown == nades_control::scene::ViewName::Spectate {
+                    let players = view.app.scene.scene.players.len();
+                    if throw.map_or(players == 0, |k| k >= players) {
+                        return Err(ControlError::new("invalid_player", format!("The scene has {players} players; name one by its index."), false));
+                    }
+                } else {
+                    let throws = view.app.scene.scene.throws.len();
+                    if shown != nades_control::scene::ViewName::Free && throw.map_or(throws == 0, |k| k >= throws) {
+                        return Err(ControlError::new("invalid_throw", format!("The scene has {throws} throws; name one by its index."), false));
+                    }
                 }
                 view.app.set_view(shown, throw);
                 view.changed(instance)
@@ -1209,6 +1256,7 @@ impl ApplicationHandler<UserEvent> for App {
         {
             view.fly.look(&mut view.camera, dx, dy);
             view.app.free = true;
+            view.app.pending_frame_active = false;
             view.revision += 1;
             view.window.request_redraw();
         }
@@ -1264,6 +1312,8 @@ struct View {
     started: Instant,
     egui: egui_winit::State,
     painter: egui_wgpu::Renderer,
+    /// Lazily initialized 2D HUD renderer for tactical round overlays, nameplates, spectate badges, and crosshairs.
+    hud: Option<nades_render::hud::Hud>,
     camera: Camera,
     fly: Fly,
     modifiers: winit::keyboard::ModifiersState,
@@ -1344,7 +1394,7 @@ impl View {
         let egui = egui_winit::State::new(context, egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, Some(max_texture));
         clock::mark("egui");
         let targets_map = map.id;
-        Ok(Self { window, surface, config, targets, gpu, map, name, started: Instant::now(), egui, painter, camera: Camera::bench(), fly: Fly::default(), modifiers: Default::default(), frames: 0, last_frame: Instant::now(), readback: None, readback_size: (0, 0), capture_include_ui: true, revision: 0, rendered_revision: 0, rendered_time: 0.0, frame_cpu_ms: VecDeque::new(), window_visible: false, collect_metrics: args.control_stdio, observed: None, targets_map, app, finish_frames: args.bench_maps.is_some() })
+        Ok(Self { window, surface, config, targets, gpu, map, name, started: Instant::now(), egui, painter, hud: None, camera: Camera::bench(), fly: Fly::default(), modifiers: Default::default(), frames: 0, last_frame: Instant::now(), readback: None, readback_size: (0, 0), capture_include_ui: true, revision: 0, rendered_revision: 0, rendered_time: 0.0, frame_cpu_ms: VecDeque::new(), window_visible: false, collect_metrics: args.control_stdio, observed: None, targets_map, app, finish_frames: args.bench_maps.is_some() })
     }
 
     /// After an app-control change: the change drawn (the next frame applies the shell's queue), and the state.
@@ -1423,13 +1473,22 @@ impl View {
         match event {
             WindowEvent::KeyboardInput { event, .. } if !response.consumed && !self.egui.egui_ctx().egui_wants_keyboard_input() => {
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    let shortcut_mods = self.modifiers.super_key() || self.modifiers.control_key() || self.modifiers.alt_key();
+                    if event.state.is_pressed() && !shortcut_mods && self.app.handle_key(code, event.repeat, self.modifiers.shift_key()) {
+                        self.revision += 1;
+                        self.window.request_redraw();
+                        return;
+                    }
                     // the fly keys take the camera from the view shown
                     let fly = matches!(code, winit::keyboard::KeyCode::KeyW | winit::keyboard::KeyCode::KeyA | winit::keyboard::KeyCode::KeyS | winit::keyboard::KeyCode::KeyD | winit::keyboard::KeyCode::KeyE | winit::keyboard::KeyCode::KeyQ);
-                    if fly && event.state.is_pressed() && !self.app.free {
-                        if let Some(shown) = self.app.camera() {
-                            self.camera.set_pose(&app::pose_of(&shown));
+                    if fly && event.state.is_pressed() {
+                        if !self.app.free {
+                            if let Some(shown) = self.app.camera() {
+                                self.camera.set_pose(&app::pose_of(&shown));
+                            }
+                            self.app.free = true;
                         }
-                        self.app.free = true;
+                        self.app.pending_frame_active = false;
                     }
                     self.fly.key(code, event.state.is_pressed());
                 }
@@ -1517,6 +1576,13 @@ impl View {
             }
         }
 
+        let hud_rects = if show_map { self.app.hud_rects(&eye, size) } else { Vec::new() };
+        let hud_verts = if !hud_rects.is_empty() {
+            let hud = self.hud.get_or_insert_with(|| nades_render::hud::Hud::new(&self.gpu.device, SURFACE_FORMAT));
+            hud.prepare(&self.gpu.device, &self.gpu.queue, size, &hud_rects)
+        } else {
+            None
+        };
         let target = frame.texture().create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let callbacks = self.painter.update_buffers(&self.gpu.device, &self.gpu.queue, &mut encoder, &jobs, &screen);
@@ -1542,6 +1608,9 @@ impl View {
             if show_map && w >= 1.0 && h >= 1.0 {
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
                 self.map.present(&mut pass, &self.targets);
+                if let (Some(hud), Some(verts)) = (&self.hud, hud_verts) {
+                    hud.draw_in_pass(&mut pass, verts);
+                }
                 pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
             }
             if !capture || self.capture_include_ui { self.painter.render(&mut pass, &jobs, &screen); }

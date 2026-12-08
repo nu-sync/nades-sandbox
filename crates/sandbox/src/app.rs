@@ -51,6 +51,55 @@ pub fn pose_of(v: &CsView) -> nades_control::CameraPose {
 /// A map being loaded for the map selector: its name, and the thread's answer.
 type MapLoad = (String, std::sync::mpsc::Receiver<anyhow::Result<Map>>);
 
+/// Interactive tactical visualization flags for the live window (plumbed from CLI flags and toggled via
+/// keyboard hotkeys or the `--ui` developer shell).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TacticalOptions {
+    /// Mid-round tactical mode (enables lingering flash markers and suppresses throw-tool preview clutter).
+    pub tactical: bool,
+    /// Seconds to keep recent flash detonations visible as 3D tactical markers (0 = disabled).
+    pub flash_hold_seconds: f64,
+    /// Draw 3D tactical players from `scene.players`.
+    pub show_players: bool,
+    /// Draw occluded-only X-ray silhouettes behind walls and smoke (`X` hotkey).
+    pub xray_players: bool,
+    /// Draw tactical HUD overlays: round pill, projected nameplates, spectate badge, and caption (`H` hotkey).
+    pub show_hud: bool,
+    /// Draw short-lived 3D gunfire bullet tracer lines.
+    pub show_tracers: bool,
+    /// Display short weapon tags on projected player nameplates.
+    pub show_weapons: bool,
+    /// Draw left/right team roster strips when HUD is visible.
+    pub show_roster: bool,
+    /// Composite first-person flash-blind whiteout overlay in POV views.
+    pub pov_flash_overlay: bool,
+    /// Apply sniper scope zoom FOV and circular scope mask in POV views.
+    pub pov_scope_overlay: bool,
+}
+
+/// CLI options applied when opening a scene file in the interactive window.
+#[derive(Debug, Clone, Default)]
+pub struct SceneLaunchOptions {
+    pub time: Option<f64>,
+    pub view: Option<ViewName>,
+    pub throw: Option<usize>,
+    pub spectate: Option<usize>,
+    pub arcs: bool,
+    pub tactical: bool,
+    pub flash_hold_seconds: Option<f64>,
+    pub show_players: Option<bool>,
+    pub xray_players: Option<bool>,
+    pub show_hud: Option<bool>,
+    pub show_tracers: Option<bool>,
+    pub show_weapons: Option<bool>,
+    pub show_roster: Option<bool>,
+    pub pov_flash_overlay: Option<bool>,
+    pub pov_scope_overlay: Option<bool>,
+    pub frame_active: bool,
+    pub setpos: Option<([f32; 3], [f32; 2], f32)>,
+    pub fov: Option<f32>,
+}
+
 /// What the window adds to the map: the maps kept on the GPU, a map being loaded, the game's effect files, the shell's
 /// state, and the 3D view's place between the shell's panels.
 pub struct Sandbox {
@@ -96,6 +145,10 @@ pub struct Sandbox {
     copied_at: Option<Instant>,
     /// The scene on the shown map, and the other maps' kept.
     pub scene: SceneState,
+    /// Active tactical visualization options (default all off until `--tactical`, `--spectate`, or a toggle turns them on).
+    pub tactical: TacticalOptions,
+    /// True when `--frame-active` (or the shell `Frame` button) is waiting for the collider and throws to finish before positioning the tactical vantage.
+    pub pending_frame_active: bool,
     /// A camera to jump to once (standing on a picked spot).
     jump: Option<CsView>,
     /// The cursor over the window (points), and the orbit's drag from where.
@@ -141,6 +194,8 @@ impl Sandbox {
             wake: None,
             copied_at: None,
             scene: SceneState::new(map, scenes),
+            tactical: TacticalOptions::default(),
+            pending_frame_active: false,
             jump: None,
             cursor: None,
             dragging: None,
@@ -331,6 +386,8 @@ impl Sandbox {
         self.jump = self.remembered;
         self.build_collider();
         self.scene.switch_map(name);
+        self.pending_frame_active = false;
+        self.tactical.show_players = self.tactical.tactical || !self.scene.scene.players.is_empty();
         self.arcs_key = None;
     }
 
@@ -389,8 +446,212 @@ impl Sandbox {
     pub fn set_scene(&mut self, scene: Scene) {
         let map = scene.map.clone();
         self.scene.set(scene);
-        if map != self.map {
+        self.pending_frame_active = false;
+        if map == self.map {
+            self.tactical.show_players = self.tactical.tactical || !self.scene.scene.players.is_empty();
+            if self.scene.view == ViewName::Free {
+                self.free = true;
+            }
+        } else {
             self.actions.push(Action::Map(map));
+        }
+    }
+
+    /// Applies interactive CLI options for a scene opened with `--scene`.
+    pub fn apply_launch_options(&mut self, opts: &SceneLaunchOptions) {
+        self.scene.arcs = opts.arcs;
+        let has_players = !self.scene.scene.players.is_empty();
+        let show_hud = opts.show_hud.unwrap_or(opts.tactical || opts.spectate.is_some());
+        self.tactical = TacticalOptions {
+            tactical: opts.tactical,
+            flash_hold_seconds: opts.flash_hold_seconds.unwrap_or(if opts.tactical { nades_control::video::TACTICAL_FLASH_HOLD_SECONDS } else { 0.0 }),
+            show_players: opts.show_players.unwrap_or(opts.tactical || has_players),
+            // Honest sightlines by default when launching straight into `--spectate` (`--xray` still overrides).
+            xray_players: opts.xray_players.unwrap_or(opts.tactical && opts.spectate.is_none()),
+            show_hud,
+            show_tracers: opts.show_tracers.unwrap_or(opts.tactical || !self.scene.scene.shots.is_empty()),
+            show_weapons: opts.show_weapons.unwrap_or(true),
+            show_roster: opts.show_roster.unwrap_or(show_hud && opts.spectate.is_none()),
+            pov_flash_overlay: opts.pov_flash_overlay.unwrap_or(true),
+            pov_scope_overlay: opts.pov_scope_overlay.unwrap_or(true),
+        };
+        if let Some(t) = opts.time {
+            self.set_time(Some(t), Some(false));
+        }
+        if let Some((pos, [pitch, yaw], eye_h)) = opts.setpos {
+            let mut cam = CsView {
+                eye: DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]) + f64::from(eye_h)),
+                pitch: f64::from(pitch).clamp(-89.0, 89.0),
+                yaw: f64::from(yaw),
+                fov: opts.fov.map_or_else(nades_scene::camera::vertical_fov, f64::from),
+            };
+            if let Some(fov) = opts.fov {
+                cam.fov = f64::from(fov);
+            }
+            self.jump = Some(cam);
+            self.remembered = Some(cam);
+            self.free = true;
+            self.pending_frame_active = false;
+        } else if let Some(idx) = opts.spectate {
+            self.spectate_player(idx);
+        } else if opts.frame_active {
+            self.free = true;
+            self.pending_frame_active = true;
+            if has_players {
+                let mut cam = crate::shot::frame_active_camera(&[], &self.scene.scene.players, self.scene.time, None);
+                if let Some(fov) = opts.fov {
+                    cam.fov = f64::from(fov);
+                }
+                self.jump = Some(cam);
+                self.remembered = Some(cam);
+            }
+        } else if let Some(view) = opts.view {
+            self.set_view(view, opts.throw);
+        } else if let Some(k) = opts.throw
+            && k < self.scene.scene.throws.len()
+        {
+            self.scene.selected = Some(k);
+        }
+    }
+
+    /// Jumps into first-person spectate POV for `scene.players[idx]`, preserving the current timeline clock.
+    pub fn spectate_player(&mut self, idx: usize) -> bool {
+        if self.scene.show_spectate(idx) {
+            self.free = false;
+            self.pending_frame_active = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns to free-cam from spectate or throw views, keeping the current camera pose.
+    pub fn exit_to_free(&mut self) {
+        self.scene.view = ViewName::Free;
+        self.scene.spectate = None;
+        self.scene.orbit = None;
+        self.free = true;
+        self.pending_frame_active = false;
+    }
+
+    /// Toggles tactical mode from the `--ui` shell, updating its dependent defaults cohesively.
+    pub fn toggle_tactical(&mut self, on: bool) {
+        self.tactical.tactical = on;
+        if on {
+            if self.tactical.flash_hold_seconds <= 0.0 {
+                self.tactical.flash_hold_seconds = nades_control::video::TACTICAL_FLASH_HOLD_SECONDS;
+            }
+            self.tactical.show_players = true;
+            self.tactical.show_hud = true;
+            if self.free || self.scene.view != ViewName::Spectate {
+                self.tactical.xray_players = true;
+            }
+        } else {
+            self.tactical.flash_hold_seconds = 0.0;
+            self.tactical.xray_players = false;
+            self.tactical.show_hud = false;
+        }
+    }
+
+    /// Auto-frames active throws and alive players now (or defers until the collider and throws finish simulating).
+    pub fn frame_active_now(&mut self) {
+        self.exit_to_free();
+        if self.collider.built() && self.scene.ready() {
+            let placed = self.scene.placed();
+            let colliders = self.collider.get();
+            let sight = colliders.as_deref().map(|c| &c.sight);
+            let cam = crate::shot::frame_active_camera(&placed, &self.scene.scene.players, self.scene.time, sight);
+            self.jump = Some(cam);
+            self.remembered = Some(cam);
+        } else {
+            self.pending_frame_active = true;
+            if !self.scene.scene.players.is_empty() {
+                let cam = crate::shot::frame_active_camera(&[], &self.scene.scene.players, self.scene.time, None);
+                self.jump = Some(cam);
+                self.remembered = Some(cam);
+            }
+        }
+    }
+
+    /// Handles interactive keyboard hotkeys for Scene v3 rounds (works with or without `--ui`).
+    /// Returns `true` when the key was handled and the window should redraw.
+    pub fn handle_key(&mut self, code: winit::keyboard::KeyCode, repeat: bool, shift: bool) -> bool {
+        use winit::keyboard::KeyCode;
+        if !self.scene.is_round() {
+            return false;
+        }
+        match code {
+            KeyCode::Space if !repeat => {
+                self.scene.play(!self.scene.playing);
+                true
+            }
+            KeyCode::ArrowLeft => {
+                self.scene.step(if shift { -5.0 } else { -1.0 });
+                true
+            }
+            KeyCode::ArrowRight => {
+                self.scene.step(if shift { 5.0 } else { 1.0 });
+                true
+            }
+            KeyCode::Comma => {
+                self.scene.step(if shift { -0.05 } else { -0.25 });
+                true
+            }
+            KeyCode::Period => {
+                self.scene.step(if shift { 0.05 } else { 0.25 });
+                true
+            }
+            KeyCode::KeyX if !repeat => {
+                self.tactical.xray_players = !self.tactical.xray_players;
+                true
+            }
+            KeyCode::KeyH if !repeat => {
+                self.tactical.show_hud = !self.tactical.show_hud;
+                true
+            }
+            KeyCode::KeyF | KeyCode::Escape if !repeat => {
+                self.exit_to_free();
+                true
+            }
+            KeyCode::Digit1
+            | KeyCode::Digit2
+            | KeyCode::Digit3
+            | KeyCode::Digit4
+            | KeyCode::Digit5
+            | KeyCode::Digit6
+            | KeyCode::Digit7
+            | KeyCode::Digit8
+            | KeyCode::Digit9
+                if !repeat && !self.scene.scene.players.is_empty() =>
+            {
+                let idx = match code {
+                    KeyCode::Digit1 => 0,
+                    KeyCode::Digit2 => 1,
+                    KeyCode::Digit3 => 2,
+                    KeyCode::Digit4 => 3,
+                    KeyCode::Digit5 => 4,
+                    KeyCode::Digit6 => 5,
+                    KeyCode::Digit7 => 6,
+                    KeyCode::Digit8 => 7,
+                    KeyCode::Digit9 => 8,
+                    _ => unreachable!(),
+                };
+                if idx < self.scene.scene.players.len() {
+                    self.spectate_player(idx)
+                } else {
+                    false
+                }
+            }
+            KeyCode::Digit0 if !repeat && !self.scene.scene.players.is_empty() => {
+                let on_tenth = !self.free && self.scene.view == ViewName::Spectate && self.scene.spectate == Some(9);
+                if self.scene.scene.players.len() >= 10 && !on_tenth {
+                    self.spectate_player(9)
+                } else {
+                    self.exit_to_free();
+                    true
+                }
+            }
+            _ => false,
         }
     }
 
@@ -406,14 +667,17 @@ impl Sandbox {
         }
     }
 
-    /// Shows a view of a throw, or the free camera.
+    /// Shows a view of a throw, a spectated player, or the free camera.
     pub fn set_view(&mut self, view: ViewName, throw: Option<usize>) {
         if view == ViewName::Free {
-            self.scene.view = ViewName::Free;
-            self.free = true;
+            self.exit_to_free();
+        } else if view == ViewName::Spectate {
+            let idx = throw.or(self.scene.spectate).unwrap_or(0);
+            self.spectate_player(idx);
         } else {
             self.scene.show_view(view, throw);
             self.free = false;
+            self.pending_frame_active = false;
         }
     }
 
@@ -443,6 +707,7 @@ impl Sandbox {
             scene: Some(&mut self.scene),
             practice,
             free: self.free,
+            tactical: self.tactical,
         };
         let (actions, rect) = shell::show(ui, status);
         self.actions.extend(actions);
@@ -495,8 +760,18 @@ impl Sandbox {
                 Action::Delete(k) => s.delete(k),
                 Action::View(view) => self.set_view(view, None),
                 Action::Time(t) => self.set_time(Some(t), None),
+                Action::StepTime(delta) => s.step(delta),
                 Action::Play(on) => s.play(on),
                 Action::Arcs(on) => s.arcs = on,
+                Action::Tactical(on) => self.toggle_tactical(on),
+                Action::ShowPlayers(on) => self.tactical.show_players = on,
+                Action::XrayPlayers(on) => self.tactical.xray_players = on,
+                Action::ShowHud(on) => self.tactical.show_hud = on,
+                Action::Spectate(Some(idx)) => {
+                    self.spectate_player(idx);
+                }
+                Action::Spectate(None) => self.exit_to_free(),
+                Action::FrameActive => self.frame_active_now(),
                 Action::Save => s.save(),
                 Action::Open => {
                     if let Some(scene) = s.read(None) {
@@ -511,13 +786,24 @@ impl Sandbox {
         }
         if self.free && self.scene.view != ViewName::Free {
             self.scene.view = ViewName::Free;
+            self.scene.spectate = None;
             self.scene.orbit = None;
         }
         if self.wake.is_some() {
             self.scene.simulate(&self.collider, self.toward_sun, self.wake.clone());
         }
-        // the throw tool is the shell's: without it nothing is being aimed
-        if let Some(camera) = self.remembered.filter(|_| self.free && shell::shown()) {
+        if self.pending_frame_active && self.collider.built() && self.scene.ready() {
+            let placed = self.scene.placed();
+            let colliders = self.collider.get();
+            let sight = colliders.as_deref().map(|c| &c.sight);
+            let cam = crate::shot::frame_active_camera(&placed, &self.scene.scene.players, self.scene.time, sight);
+            self.jump = Some(cam);
+            self.remembered = Some(cam);
+            self.free = true;
+            self.pending_frame_active = false;
+        }
+        // the throw tool is the shell's: without it (or in tactical replay mode) nothing is being aimed
+        if let Some(camera) = self.remembered.filter(|_| self.free && shell::shown() && !self.tactical.tactical) {
             self.scene.aim(&camera, &self.collider);
         } else {
             self.scene.preview = None;
@@ -553,10 +839,29 @@ impl Sandbox {
         }
         let placed = self.scene.placed();
         let t = self.scene.time;
-        // a still picture averages its smokes' jittered frames; anything that moves starts it over
+        let pov = if self.free {
+            None
+        } else {
+            match self.scene.view {
+                ViewName::Player => Some(sim::PovTarget::Throw(self.scene.selected.unwrap_or(0))),
+                ViewName::Spectate => self.scene.spectate.map(sim::PovTarget::Spectate),
+                _ => None,
+            }
+        };
+        let tactical_bits = u64::from(self.tactical.tactical)
+            | (u64::from(self.tactical.show_players) << 1)
+            | (u64::from(self.tactical.xray_players) << 2)
+            | (u64::from(self.tactical.show_hud) << 3)
+            | (u64::from(self.tactical.flash_hold_seconds > 0.0) << 4)
+            | match pov {
+                None => 0u64,
+                Some(sim::PovTarget::Throw(k)) => (1u64 << 8) | (((k as u64) & 0xff) << 10),
+                Some(sim::PovTarget::Spectate(idx)) => (2u64 << 8) | (((idx as u64) & 0xff) << 10),
+            };
+        // a still picture averages its smokes' jittered frames; anything that moves or toggles starts it over
         let q = eye.rotation;
         let camera = [eye.eye.x, eye.eye.y, eye.eye.z, q.x, q.y, q.z, eye.fov_y].iter().fold(0u64, |h, v| h.rotate_left(7) ^ u64::from(v.to_bits()));
-        let shown = [camera, t.to_bits(), u64::from(size.0) << 32 | u64::from(size.1), self.scene.revision ^ (placed.len() as u64) << 48 ^ map.id << 56];
+        let shown = [camera, t.to_bits(), u64::from(size.0) << 32 | u64::from(size.1), self.scene.revision ^ (tactical_bits << 24) ^ ((placed.len() as u64) << 48) ^ (map.id << 56)];
         self.accumulated = if self.last_key == Some(shown) { (self.accumulated + 1).min(nades_render::smoke::ACCUMULATE) } else { 0 };
         self.last_key = Some(shown);
         if !force && self.accumulated >= nades_render::smoke::ACCUMULATE && sim::smoking(&placed, t) {
@@ -564,8 +869,6 @@ impl Sandbox {
         }
         let colliders = self.collider.get();
         let sight = colliders.as_deref().map(|c| &c.sight);
-        let show_players = !self.scene.scene.players.is_empty();
-        let show_tracers = !self.scene.scene.shots.is_empty();
         Some(sim::show(
             gpu,
             map,
@@ -581,16 +884,85 @@ impl Sandbox {
             sim::FrameOptions {
                 accumulated: self.accumulated,
                 lineup_flash: None,
-                pov: (!self.free && self.scene.view == ViewName::Player).then(|| sim::PovTarget::Throw(self.scene.selected.unwrap_or(0))),
-                tactical: false,
-                flash_hold_seconds: 0.0,
-                show_players,
-                xray_players: false,
-                show_hud: false,
-                show_tracers,
-                pov_scope_overlay: true,
+                pov,
+                tactical: self.tactical.tactical,
+                flash_hold_seconds: self.tactical.flash_hold_seconds,
+                show_players: self.tactical.show_players,
+                xray_players: self.tactical.xray_players,
+                show_hud: self.tactical.show_hud,
+                show_tracers: self.tactical.show_tracers,
+                pov_scope_overlay: self.tactical.pov_scope_overlay,
             },
         ))
+    }
+
+    /// 2D HUD rectangles (tactical round pill, projected nameplates, spectate POV badge, crosshair, or throw input keys)
+    /// to paint over the 3D scene viewport of `size` pixels. Returns empty when no HUD overlay is active.
+    pub fn hud_rects(&self, eye: &nades_render::View, size: (u32, u32)) -> Vec<nades_render::hud::Rect> {
+        let t = self.scene.time;
+        let colliders = self.collider.get();
+        let sight = colliders.as_deref().map(|c| &c.sight);
+        if !self.free && self.scene.view == ViewName::Player {
+            let placed = self.scene.placed();
+            let mut r = sim::player_hud(
+                &placed,
+                &self.scene.scene.players,
+                self.scene.selected.unwrap_or(0),
+                t,
+                size,
+                true,
+                self.tactical.pov_flash_overlay,
+                self.tactical.pov_scope_overlay,
+            );
+            if self.tactical.show_hud && !self.scene.scene.kills.is_empty() {
+                crate::hud::killfeed(&mut r, &self.scene.scene.kills, t, size);
+            }
+            return r;
+        }
+        if !self.free
+            && self.scene.view == ViewName::Spectate
+            && let Some(idx) = self.scene.spectate
+        {
+            return sim::tactical_hud(
+                &self.scene.scene,
+                t,
+                eye,
+                size,
+                sight,
+                sim::TacticalHudOptions {
+                    show_players: self.tactical.show_players && self.tactical.show_hud,
+                    show_hud: self.tactical.show_hud,
+                    xray_players: self.tactical.xray_players,
+                    show_weapons: self.tactical.show_weapons,
+                    show_roster: self.tactical.show_hud && self.tactical.show_roster,
+                    spectate_player: Some(idx),
+                    crosshair: true,
+                    pov_flash_overlay: self.tactical.pov_flash_overlay,
+                    pov_scope_overlay: self.tactical.pov_scope_overlay,
+                },
+            );
+        }
+        if self.tactical.show_hud && (self.scene.scene.round.is_some() || !self.scene.scene.players.is_empty() || !self.scene.scene.kills.is_empty()) {
+            return sim::tactical_hud(
+                &self.scene.scene,
+                t,
+                eye,
+                size,
+                sight,
+                sim::TacticalHudOptions {
+                    show_players: self.tactical.show_players,
+                    show_hud: true,
+                    xray_players: self.tactical.xray_players,
+                    show_weapons: self.tactical.show_weapons,
+                    show_roster: self.tactical.show_roster,
+                    spectate_player: None,
+                    crosshair: false,
+                    pov_flash_overlay: false,
+                    pov_scope_overlay: false,
+                },
+            );
+        }
+        Vec::new()
     }
 
     /// Whether frames must keep coming: the clock playing, a smoke still averaging, throws being simulated, a copy note
@@ -690,5 +1062,193 @@ impl Sandbox {
         }
         parts.push(format!("{maps} map{} on the GPU, {:.1} of {:.1} GB", if maps == 1 { "" } else { "s" }, held as f64 / 1e9, self.resident.budget as f64 / 1e9));
         parts.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nades_control::scene::{PlayerUtility, RoundMeta, ScenePlayer, Side, WorldPlayerSample};
+    use winit::keyboard::KeyCode;
+
+    fn sample_round(player_count: usize) -> Scene {
+        let mut scene = Scene::new("de_mirage");
+        scene.round = Some(RoundMeta {
+            number: Some(5),
+            t_score: Some(0),
+            ct_score: Some(4),
+            t_team: Some("The One".into()),
+            ct_team: Some("Team Falcons".into()),
+            label: Some("Mirage R5".into()),
+            ..RoundMeta::default()
+        });
+        scene.players = (0..player_count)
+            .map(|i| ScenePlayer {
+                name: format!("player_{i}"),
+                side: if i < 5 { Side::T } else { Side::Ct },
+                samples: (0..=20)
+                    .map(|sec| WorldPlayerSample {
+                        t: sec as f64,
+                        feet: [i as f64 * 100.0 + sec as f64 * 5.0, 200.0, 0.0],
+                        eye: 64.0,
+                        pitch: -5.0,
+                        yaw: 45.0,
+                        alive: true,
+                        health: 100,
+                        flashed: 0.0,
+                        weapon: Some(if i < 5 { "ak47" } else { "awp" }.into()),
+                        primary_weapon: None,
+                        utility: PlayerUtility::default(),
+                        scoped: false,
+                        fov: None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        scene
+    }
+
+    #[test]
+    fn default_sandbox_keeps_tactical_off_and_ignores_round_hotkeys() {
+        let mut sb = Sandbox::new("de_mirage", nades_render::Quality::default(), None, false, egui::Rect::NOTHING);
+        assert_eq!(sb.tactical, TacticalOptions::default());
+        assert!(!sb.pending_frame_active);
+        assert!(!sb.handle_key(KeyCode::Space, false, false));
+        assert!(!sb.handle_key(KeyCode::KeyX, false, false));
+        assert!(!sb.handle_key(KeyCode::KeyH, false, false));
+        assert!(!sb.handle_key(KeyCode::Digit1, false, false));
+        let eye = crate::views::of(&CsView { eye: DVec3::new(0.0, 0.0, 64.0), pitch: 0.0, yaw: 0.0, fov: 73.7 });
+        assert!(sb.hud_rects(&eye, (1280, 720)).is_empty());
+    }
+
+    #[test]
+    fn launch_options_plumb_tactical_flags_frame_active_and_spectate_defaults() {
+        let mut sb = Sandbox::new("de_mirage", nades_render::Quality::default(), None, false, egui::Rect::NOTHING);
+        sb.set_scene(sample_round(10));
+        sb.apply_launch_options(&SceneLaunchOptions {
+            time: Some(8.0),
+            tactical: true,
+            frame_active: true,
+            ..SceneLaunchOptions::default()
+        });
+        assert!(sb.tactical.tactical);
+        assert!(sb.tactical.show_players);
+        assert!(sb.tactical.xray_players);
+        assert!(sb.tactical.show_hud);
+        assert!((sb.tactical.flash_hold_seconds - nades_control::video::TACTICAL_FLASH_HOLD_SECONDS).abs() < 1e-9);
+        assert_eq!(sb.scene.time, 8.0);
+        assert!(sb.pending_frame_active);
+        assert!(sb.camera().is_some(), "initial frame_active jump positioned over players");
+
+        // Explicit --no-xray / --no-hud / --no-players / --flash-hold overrides
+        sb.apply_launch_options(&SceneLaunchOptions {
+            tactical: true,
+            flash_hold_seconds: Some(3.0),
+            show_players: Some(false),
+            xray_players: Some(false),
+            show_hud: Some(false),
+            ..SceneLaunchOptions::default()
+        });
+        assert_eq!(sb.tactical.flash_hold_seconds, 3.0);
+        assert!(!sb.tactical.show_players);
+        assert!(!sb.tactical.xray_players);
+        assert!(!sb.tactical.show_hud);
+
+        // Launching directly into --spectate defaults to honest sightlines (xray off) and HUD on
+        sb.apply_launch_options(&SceneLaunchOptions {
+            time: Some(5.0),
+            tactical: true,
+            spectate: Some(7),
+            ..SceneLaunchOptions::default()
+        });
+        assert!(!sb.free);
+        assert_eq!((sb.scene.view, sb.scene.spectate), (ViewName::Spectate, Some(7)));
+        assert!(!sb.tactical.xray_players, "honest sightlines by default in --spectate");
+        assert!(sb.tactical.show_hud);
+        assert!(!sb.pending_frame_active);
+        let cam = sb.camera().expect("spectate eye");
+        assert!((cam.eye.x - 725.0).abs() < 1e-6);
+
+        // Explicit --xray overrides honest-sightline default in --spectate
+        sb.apply_launch_options(&SceneLaunchOptions {
+            tactical: true,
+            spectate: Some(7),
+            xray_players: Some(true),
+            ..SceneLaunchOptions::default()
+        });
+        assert!(sb.tactical.xray_players);
+    }
+
+    #[test]
+    fn interactive_round_hotkeys_control_playback_toggles_spectate_and_hud() {
+        let mut sb = Sandbox::new("de_mirage", nades_render::Quality::default(), None, false, egui::Rect::NOTHING);
+        sb.set_scene(sample_round(10));
+        sb.apply_launch_options(&SceneLaunchOptions { time: Some(10.0), tactical: true, ..SceneLaunchOptions::default() });
+
+        // Space toggles play/pause (repeats ignored)
+        assert!(sb.handle_key(KeyCode::Space, false, false));
+        assert!(sb.scene.playing);
+        assert!(!sb.handle_key(KeyCode::Space, true, false));
+        assert!(sb.scene.playing);
+        assert!(sb.handle_key(KeyCode::Space, false, false));
+        assert!(!sb.scene.playing);
+
+        // Arrow & ,/. stepping pauses and clamps cleanly
+        assert!(sb.handle_key(KeyCode::ArrowRight, false, false));
+        assert!((sb.scene.time - 11.0).abs() < 1e-9);
+        assert!(sb.handle_key(KeyCode::ArrowLeft, true, true));
+        assert!((sb.scene.time - 6.0).abs() < 1e-9);
+        assert!(sb.handle_key(KeyCode::Period, false, false));
+        assert!((sb.scene.time - 6.25).abs() < 1e-9);
+        assert!(sb.handle_key(KeyCode::Comma, false, true));
+        assert!((sb.scene.time - 6.20).abs() < 1e-9);
+
+        // X and H toggle X-ray and HUD overlays
+        assert!(sb.tactical.xray_players && sb.tactical.show_hud);
+        assert!(sb.handle_key(KeyCode::KeyX, false, false));
+        assert!(!sb.tactical.xray_players);
+        assert!(sb.handle_key(KeyCode::KeyH, false, false));
+        assert!(!sb.tactical.show_hud);
+        let overview_eye = crate::views::of(&CsView { eye: DVec3::new(0.0, 0.0, 300.0), pitch: 30.0, yaw: 0.0, fov: 73.7 });
+        assert!(sb.hud_rects(&overview_eye, (1280, 720)).is_empty(), "H off hides overview HUD");
+        assert!(sb.handle_key(KeyCode::KeyH, false, false));
+        assert!(!sb.hud_rects(&overview_eye, (1280, 720)).is_empty(), "H on restores overview HUD");
+
+        // 1..9 spectate players 0..8, 0 spectates player 10 (idx 9) then exits on second press
+        assert!(sb.handle_key(KeyCode::Digit8, false, false));
+        assert!(!sb.free && sb.scene.view == ViewName::Spectate && sb.scene.spectate == Some(7));
+        let pov_eye = crate::views::of(&sb.camera().unwrap());
+        let pov_hud = sb.hud_rects(&pov_eye, (1280, 720));
+        assert!(pov_hud.iter().any(|r| r.color == [50, 250, 50]), "spectate draws crosshair");
+        assert!(pov_hud.iter().any(|r| r.color == crate::hud::CT_COLOR), "spectate draws HUD pill/badge");
+
+        // H off while spectating keeps crosshair visible while hiding HUD pills
+        assert!(sb.handle_key(KeyCode::KeyH, false, false));
+        let hud_off_pov = sb.hud_rects(&pov_eye, (1280, 720));
+        assert!(hud_off_pov.iter().any(|r| r.color == [50, 250, 50]), "crosshair stays visible");
+        assert!(!hud_off_pov.iter().any(|r| r.color == crate::hud::CT_COLOR), "pills hidden when H is off");
+
+        // 0 switches to player 10 (idx 9), pressing 0 again exits to free-cam
+        assert!(sb.handle_key(KeyCode::Digit0, false, false));
+        assert!(!sb.free && sb.scene.spectate == Some(9));
+        assert!(sb.handle_key(KeyCode::Digit0, false, false));
+        assert!(sb.free && sb.scene.view == ViewName::Free && sb.scene.spectate.is_none());
+
+        // F and Escape return to free-cam from any spectated player
+        assert!(sb.handle_key(KeyCode::Digit2, false, false));
+        assert!(!sb.free && sb.scene.spectate == Some(1));
+        assert!(sb.handle_key(KeyCode::KeyF, false, false));
+        assert!(sb.free && sb.scene.view == ViewName::Free && sb.scene.spectate.is_none());
+
+        assert!(sb.handle_key(KeyCode::Digit3, false, false));
+        assert!(sb.handle_key(KeyCode::Escape, false, false));
+        assert!(sb.free && sb.scene.view == ViewName::Free && sb.scene.spectate.is_none());
+
+        // On rounds with < 10 players, 0 directly returns to free-cam
+        sb.set_scene(sample_round(6));
+        assert!(sb.handle_key(KeyCode::Digit1, false, false));
+        assert!(!sb.free && sb.scene.spectate == Some(0));
+        assert!(sb.handle_key(KeyCode::Digit0, false, false));
+        assert!(sb.free && sb.scene.view == ViewName::Free && sb.scene.spectate.is_none());
     }
 }
