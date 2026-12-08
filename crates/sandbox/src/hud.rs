@@ -43,6 +43,129 @@ const KILLFEED_FADE_SECONDS: f64 = 0.7;
 /// Maximum simultaneous rows in the top-right killfeed stack.
 const MAX_KILLFEED_ROWS: usize = 5;
 
+/// Remaining blind seconds below which CS2's flash-blind whiteout fades smoothly out to clear.
+pub const FLASH_FADE_SECONDS: f32 = 1.8;
+
+/// Computes the linear-space alpha (`0.0..=1.0`) for a full-screen CS2 flash-blind whiteout overlay
+/// from remaining blind duration `flashed` (seconds).
+///
+/// Matches CS2's blind curve: fully opaque white (`1.0`) while remaining blind time is high
+/// (`>= FLASH_FADE_SECONDS`), smoothly fading out over the final ~1.8 s. Uses a quadratic curve (`u²`)
+/// because HUD quads blend in linear light onto an sRGB render target, producing a perceptually
+/// smooth fade-out across mid-fade frames.
+pub fn flash_blind_alpha(flashed: f32) -> f32 {
+    if !flashed.is_finite() || flashed <= 0.0 {
+        return 0.0;
+    }
+    if flashed >= FLASH_FADE_SECONDS {
+        return 1.0;
+    }
+    let u = (flashed / FLASH_FADE_SECONDS).clamp(0.0, 1.0);
+    u * u
+}
+
+/// Composites a full-screen white flash-blind overlay in first-person POV when `flashed > 0.0`.
+/// Returns the applied alpha (`0.0` when nothing was emitted).
+pub fn flash_whiteout(out: &mut Vec<Rect>, flashed: f32, size: (u32, u32)) -> f32 {
+    let alpha = flash_blind_alpha(flashed);
+    if alpha <= 0.001 || size.0 == 0 || size.1 == 0 {
+        return 0.0;
+    }
+    out.push(Rect { at: [0.0, 0.0, size.0 as f32, size.1 as f32], color: [255, 255, 255], alpha });
+    alpha
+}
+
+/// Geometry summary of the 2D circular sniper scope aperture for a frame of `size` pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopeGeometry {
+    pub cx: f32,
+    pub cy: f32,
+    pub radius: f32,
+    pub crosshair_thickness: f32,
+}
+
+/// Computes the centered circular aperture radius and hairline thickness for a sniper scope on `size`.
+pub fn scope_geometry(size: (u32, u32)) -> ScopeGeometry {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let min_dim = w.min(h);
+    let radius = (min_dim * 0.48).max(1.0);
+    let u = unit(size);
+    let crosshair_thickness = (1.25 * u).round().max(1.0);
+    ScopeGeometry { cx: w * 0.5, cy: h * 0.5, radius, crosshair_thickness }
+}
+
+/// Draws CS2's 2D black circular sniper scope mask (full black surround, smooth anti-aliased inner lens rim,
+/// and crisp thin black center crosshairs across the aperture) for `awp`, `ssg08`, `g3sg1`, and `scar20`.
+pub fn sniper_scope(out: &mut Vec<Rect>, size: (u32, u32)) {
+    if size.0 == 0 || size.1 == 0 {
+        return;
+    }
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let g = scope_geometry(size);
+    let (cx, cy, r) = (g.cx, g.cy, g.radius);
+    let black = [0, 0, 0];
+
+    // Thin black center crosshairs spanning the circular aperture (drawn before rim mask so edges stay clean).
+    let half_t = g.crosshair_thickness * 0.5;
+    let hx0 = (cx - r).max(0.0);
+    let hx1 = (cx + r).min(w);
+    let hy0 = (cy - half_t).max(0.0);
+    let hy1 = (cy + half_t).min(h);
+    out.push(Rect { at: [hx0, hy0, hx1, hy1], color: black, alpha: 0.96 });
+
+    let vx0 = (cx - half_t).max(0.0);
+    let vx1 = (cx + half_t).min(w);
+    let vy0 = (cy - r).max(0.0);
+    let vy1 = (cy + r).min(h);
+    out.push(Rect { at: [vx0, vy0, vx1, vy1], color: black, alpha: 0.96 });
+
+    // Top and bottom solid black bars outside the circle's vertical span.
+    let top_end = (cy - r).floor().clamp(0.0, h);
+    let bot_start = (cy + r).ceil().clamp(0.0, h);
+    if top_end > 0.0 {
+        out.push(Rect { at: [0.0, 0.0, w, top_end], color: black, alpha: 1.0 });
+    }
+    if bot_start < h {
+        out.push(Rect { at: [0.0, bot_start, w, h], color: black, alpha: 1.0 });
+    }
+
+    // 1-px scanline circular mask with a subtle dark inner lens vignette ring for a crisp, smooth aperture.
+    let rim_w = (r * 0.025).clamp(2.0, 8.0);
+    let r_inner = (r - rim_w).max(0.0);
+    let r2 = r * r;
+    let r_inner2 = r_inner * r_inner;
+    let y0 = top_end as u32;
+    let y1 = (bot_start as u32).min(size.1);
+    for y in y0..y1 {
+        let yf = y as f32;
+        let dy = (yf + 0.5) - cy;
+        let dy2 = dy * dy;
+        if dy2 >= r2 {
+            out.push(Rect { at: [0.0, yf, w, yf + 1.0], color: black, alpha: 1.0 });
+            continue;
+        }
+        let dx = (r2 - dy2).sqrt();
+        let left_x = (cx - dx).clamp(0.0, w);
+        let right_x = (cx + dx).clamp(0.0, w);
+        if left_x > 0.0 {
+            out.push(Rect { at: [0.0, yf, left_x, yf + 1.0], color: black, alpha: 1.0 });
+        }
+        if right_x < w {
+            out.push(Rect { at: [right_x, yf, w, yf + 1.0], color: black, alpha: 1.0 });
+        }
+        // Subtle inner shadow ring along the scope bevel.
+        let inner_dx = (r_inner2 - dy2).max(0.0).sqrt();
+        let inner_left = (cx - inner_dx).clamp(left_x, w);
+        let inner_right = (cx + inner_dx).clamp(0.0, right_x);
+        if inner_left > left_x + 0.25 {
+            out.push(Rect { at: [left_x, yf, inner_left, yf + 1.0], color: black, alpha: 0.42 });
+        }
+        if right_x > inner_right + 0.25 {
+            out.push(Rect { at: [inner_right, yf, right_x, yf + 1.0], color: black, alpha: 0.42 });
+        }
+    }
+}
+
 /// The keys' cells, in key widths from the block's left and rows from its top, and how wide each is.
 const KEYS: [(Input, &str, f32, f32, f32); 9] = [
     (Input::Forward, "W", 1.0, 0.0, 1.0),
@@ -1022,7 +1145,6 @@ mod tests {
         assert!(badge.iter().any(|r| r.color == BLIND_BG));
         assert!(badge.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
     }
-
     #[test]
     fn round_pill_reflects_defused_and_exploded_bomb_states() {
         let size = (1280, 720);
@@ -1272,6 +1394,8 @@ mod tests {
                 weapon: Some(prim.into()),
                 primary_weapon: Some(prim.into()),
                 utility: util,
+                scoped: false,
+                fov: None,
             }],
         };
         let full_util = PlayerUtility { smokes: 1, flashes: 2, hes: 1, mollies: 1, decoys: 0, has_kit: false };
@@ -1343,5 +1467,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn flash_blind_curve_holds_opaque_then_fades_smoothly_to_clear() {
+        assert_eq!(flash_blind_alpha(0.0), 0.0);
+        assert_eq!(flash_blind_alpha(-1.0), 0.0);
+        assert_eq!(flash_blind_alpha(f32::NAN), 0.0);
+        assert_eq!(flash_blind_alpha(FLASH_FADE_SECONDS), 1.0);
+        assert_eq!(flash_blind_alpha(3.75), 1.0);
+        let mid = flash_blind_alpha(FLASH_FADE_SECONDS * 0.5);
+        assert!((mid - 0.25).abs() < 1e-5, "mid={mid}");
+        assert!(flash_blind_alpha(0.4) < flash_blind_alpha(0.9));
+        assert!(flash_blind_alpha(0.9) < flash_blind_alpha(1.5));
+
+        let mut rects = Vec::new();
+        assert_eq!(flash_whiteout(&mut rects, 0.0, (1280, 720)), 0.0);
+        assert!(rects.is_empty());
+        let alpha = flash_whiteout(&mut rects, 2.8, (1280, 720));
+        assert_eq!(alpha, 1.0);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].color, [255, 255, 255]);
+        assert_eq!(rects[0].at, [0.0, 0.0, 1280.0, 720.0]);
+    }
+
+    #[test]
+    fn sniper_scope_masks_corners_preserves_aperture_and_draws_center_crosshairs() {
+        let size = (1280, 720);
+        let g = scope_geometry(size);
+        assert_eq!((g.cx, g.cy), (640.0, 360.0));
+        assert!((g.radius - 720.0 * 0.48).abs() < 1e-3);
+
+        let mut rects = Vec::new();
+        sniper_scope(&mut rects, size);
+        assert!(!rects.is_empty());
+        assert!(rects.iter().all(|r| r.color == [0, 0, 0]));
+        assert!(rects.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
+
+        let covered_opaque = |x: f32, y: f32| rects.iter().any(|r| r.alpha >= 0.99 && x >= r.at[0] && x <= r.at[2] && y >= r.at[1] && y <= r.at[3]);
+        // All four corners and far-left/right letterbox areas are fully masked black
+        assert!(covered_opaque(10.0, 10.0));
+        assert!(covered_opaque(1270.0, 710.0));
+        assert!(covered_opaque(100.0, 360.0));
+        assert!(covered_opaque(1180.0, 360.0));
+        // Inside the circular aperture off the crosshair axes stays clear
+        assert!(!covered_opaque(700.0, 420.0));
+        assert!(!covered_opaque(580.0, 300.0));
+        // Center crosshairs pass cleanly through (cx, cy)
+        assert!(rects.iter().any(|r| r.alpha >= 0.9 && r.at[0] <= 400.0 && r.at[2] >= 880.0 && r.at[1] <= 360.0 && r.at[3] >= 360.0));
+        assert!(rects.iter().any(|r| r.alpha >= 0.9 && r.at[1] <= 100.0 && r.at[3] >= 620.0 && r.at[0] <= 640.0 && r.at[2] >= 640.0));
     }
 }

@@ -151,6 +151,8 @@ struct Args {
     show_tracers: Option<bool>,
     show_weapons: Option<bool>,
     show_roster: Option<bool>,
+    pov_flash_overlay: Option<bool>,
+    pov_scope_overlay: Option<bool>,
     frame_active: bool,
 }
 
@@ -237,6 +239,10 @@ fn args() -> Result<Args> {
             "--no-weapons" => args.show_weapons = Some(false),
             "--roster" => args.show_roster = Some(true),
             "--no-roster" => args.show_roster = Some(false),
+            "--pov-flash" => args.pov_flash_overlay = Some(true),
+            "--no-pov-flash" => args.pov_flash_overlay = Some(false),
+            "--pov-scope" => args.pov_scope_overlay = Some(true),
+            "--no-pov-scope" => args.pov_scope_overlay = Some(false),
             "--frame-active" => args.frame_active = true,
             "--ui" => {
                 #[cfg(feature = "gui")]
@@ -360,6 +366,8 @@ fn run() -> Result<()> {
                 show_tracers: args.show_tracers,
                 show_weapons: args.show_weapons,
                 show_roster: args.show_roster,
+                pov_flash_overlay: args.pov_flash_overlay,
+                pov_scope_overlay: args.pov_scope_overlay,
                 frame_active: args.frame_active,
                 out: Path::new(""),
             },
@@ -389,6 +397,8 @@ fn run() -> Result<()> {
             show_tracers: args.show_tracers,
             show_weapons: args.show_weapons,
             show_roster: args.show_roster,
+            pov_flash_overlay: args.pov_flash_overlay,
+            pov_scope_overlay: args.pov_scope_overlay,
             frame_active: args.frame_active,
             out,
         });

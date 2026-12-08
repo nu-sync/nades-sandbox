@@ -375,14 +375,31 @@ pub mod views {
         CsView { eye: DVec3::from_array(p.feet) + DVec3::Z * p.eye, pitch: p.pitch.clamp(-89.0, 89.0), yaw: p.yaw, fov: vertical_fov() }
     }
 
-    /// A world player's first-person eye camera at `sample`.
-    pub fn world_eye(sample: &WorldPlayerSample) -> CsView {
-        CsView { eye: DVec3::from_array(sample.feet) + DVec3::Z * sample.eye, pitch: sample.pitch.clamp(-89.0, 89.0), yaw: sample.yaw, fov: vertical_fov() }
+    /// A world player's first-person eye camera at `sample`, applying scoped zoom FOV when `apply_scope_fov` is true.
+    pub fn world_eye_with_scope(sample: &WorldPlayerSample, apply_scope_fov: bool) -> CsView {
+        CsView {
+            eye: DVec3::from_array(sample.feet) + DVec3::Z * sample.eye,
+            pitch: sample.pitch.clamp(-89.0, 89.0),
+            yaw: sample.yaw,
+            fov: pov_fov(sample, apply_scope_fov),
+        }
     }
 
-    /// First-person spectator camera for `players[idx]` at scene time `t`.
+    /// A world player's first-person eye camera at `sample` (applies zoomed FOV when scoped).
+    #[allow(dead_code)]
+    pub fn world_eye(sample: &WorldPlayerSample) -> CsView {
+        world_eye_with_scope(sample, true)
+    }
+
+    /// First-person spectator camera for `players[idx]` at scene time `t`, optionally applying scoped zoom FOV.
+    pub fn spectate_with_scope(players: &[ScenePlayer], idx: usize, t: f64, apply_scope_fov: bool) -> Option<CsView> {
+        players.get(idx)?.at(t).map(|s| world_eye_with_scope(&s, apply_scope_fov))
+    }
+
+    /// First-person spectator camera for `players[idx]` at scene time `t` (applies zoomed FOV when scoped).
+    #[allow(dead_code)]
     pub fn spectate(players: &[ScenePlayer], idx: usize, t: f64) -> Option<CsView> {
-        players.get(idx)?.at(t).map(|s| world_eye(&s))
+        spectate_with_scope(players, idx, t, true)
     }
 
     /// `view` of `b` at its local time, `orbit` once it moves.
@@ -435,6 +452,8 @@ pub struct FrameOptions {
     pub show_hud: bool,
     /// Draw short-lived 3D gunfire bullet tracer lines.
     pub show_tracers: bool,
+    /// Apply sniper scope FOV & hide hip-fire rifle viewmodel while scoped in POV mode.
+    pub pov_scope_overlay: bool,
 }
 
 /// Lifetime of standard gunfire tracers (seconds).
@@ -544,6 +563,74 @@ pub fn active_death_markers(players: &[ScenePlayer], kills: &[KillEvent], t: f64
         }
     }
     out
+}
+
+/// Default single-zoom vertical FOV in degrees for sniper rifles (`awp`, `ssg08`, `g3sg1`, `scar20`)
+/// when `WorldPlayerSample.scoped` is true and no explicit `fov` was recorded.
+/// Matches CS2's 40° 4:3 horizontal 1× sniper zoom: `2·atan(tan(20°)·3/4) ≈ 30.54°`.
+pub const DEFAULT_SNIPER_ZOOM_FOV: f64 = 30.54;
+
+/// Returns whether `weapon` (normalized item ID, `weapon_*`, or CS2 display name) is a scoped sniper rifle
+/// (`awp`, `ssg08`, `g3sg1`, `scar20`) that renders CS2's full-screen circular scope mask when scoped.
+pub fn is_sniper_rifle(weapon: Option<&str>) -> bool {
+    let Some(w) = weapon.and_then(|w| normalize_weapon_item(w, Side::Ct)) else {
+        return false;
+    };
+    matches!(w.as_str(), "awp" | "ssg08" | "g3sg1" | "scar20")
+}
+
+/// Returns whether `sample` is alive and scoped with a sniper rifle (`awp`, `ssg08`, `g3sg1`, `scar20`).
+pub fn is_sniper_scoped(sample: &WorldPlayerSample) -> bool {
+    sample.alive && sample.scoped && is_sniper_rifle(sample.weapon.as_deref())
+}
+
+/// Resolves the first-person vertical FOV in degrees for a world player sample:
+/// unzoomed `73.74°` unless `scope_enabled` is true and the player is alive and scoped, in which case
+/// it uses the recorded `sample.fov` (clamped to `5–120°`) or falls back to [`DEFAULT_SNIPER_ZOOM_FOV`]
+/// for sniper rifles.
+pub fn pov_fov(sample: &WorldPlayerSample, scope_enabled: bool) -> f64 {
+    if !scope_enabled || !sample.alive || !sample.scoped {
+        return vertical_fov();
+    }
+    if let Some(fov) = sample.fov
+        && fov.is_finite()
+    {
+        return f64::from(fov).clamp(5.0, 120.0);
+    }
+    if is_sniper_rifle(sample.weapon.as_deref()) {
+        DEFAULT_SNIPER_ZOOM_FOV
+    } else {
+        vertical_fov()
+    }
+}
+
+/// Finds the matching [`WorldPlayerSample`] in `players` at scene time `t` for an active [`PovTarget`]:
+/// direct lookup for [`PovTarget::Spectate`], and name/side or eye-proximity match for [`PovTarget::Throw`].
+pub fn pov_world_sample<'a>(pov: PovTarget, throws: &[Placed], players: &'a [ScenePlayer], t: f64) -> Option<(usize, &'a ScenePlayer, WorldPlayerSample)> {
+    match pov {
+        PovTarget::Spectate(idx) => {
+            let p = players.get(idx)?;
+            Some((idx, p, p.at(t)?))
+        }
+        PovTarget::Throw(k) => {
+            let (b, start) = throws.get(k)?;
+            let track = b.throw.player.as_ref()?;
+            let pov_eye = b.player_at(*start, t).map(|s| DVec3::from_array(s.feet) + DVec3::Z * s.eye);
+            for (idx, player) in players.iter().enumerate() {
+                let Some(sample) = player.at(t) else { continue };
+                let name_match = track
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n == player.name && track.side.is_none_or(|s| s == player.side));
+                let p_eye = DVec3::from_array(sample.feet) + DVec3::Z * sample.eye;
+                let near_eye = pov_eye.is_some_and(|e| e.distance(p_eye) < 16.0);
+                if name_match || near_eye {
+                    return Some((idx, player, sample));
+                }
+            }
+            None
+        }
+    }
 }
 
 /// Normalizes a `WorldPlayerSample.weapon` string (canonical `viewmodel.pack` item ID, `weapon_*` class name,
@@ -701,6 +788,15 @@ pub fn spectate_held(player: &ScenePlayer, t: f64) -> Option<nades_render::viewm
         fov: view.fov as f32,
         offset: view.offset.map(|o| o as f32),
     })
+}
+
+/// Resolves the held viewmodel pose for any active [`PovTarget`], hiding the hip-fire rifle viewmodel
+/// while the POV player is scoped with a sniper rifle and `pov_scope_overlay` is enabled.
+pub fn pov_held_for_frame(pov: PovTarget, throws: &[Placed], players: &[ScenePlayer], t: f64, pov_scope_overlay: bool) -> Option<nades_render::viewmodel::Pose> {
+    if pov_scope_overlay && pov_world_sample(pov, throws, players, t).is_some_and(|(_, _, s)| is_sniper_scoped(&s)) {
+        return None;
+    }
+    pov_held(pov, throws, players, t)
 }
 
 /// Resolves the held viewmodel pose for any active [`PovTarget`] (throw POV or world-player spectate POV).
@@ -994,7 +1090,7 @@ pub fn show(
     {
         map.throw.set_view_models(models);
     }
-    map.throw.set_held(options.pov.and_then(|pov| pov_held(pov, throws, players, t)));
+    map.throw.set_held(options.pov.and_then(|pov| pov_held_for_frame(pov, throws, players, t, options.pov_scope_overlay)));
     map.throw.set_moment(&gpu.device, &gpu.queue, &marker_moment, eye, size);
 
     // 3D tactical players, bomb beacon, and lingering flash markers
@@ -1156,17 +1252,39 @@ pub fn end(throws: &[Placed]) -> f64 {
 }
 
 /// What the frame carries over the picture for throw `k`'s tracked player at `t` on the scene's clock, for a frame
-/// `size` pixels across: who they are, what they hold down, and (through their eye) the crosshair.
-pub fn hud(throws: &[Placed], k: usize, t: f64, size: (u32, u32), crosshair: bool) -> Vec<nades_render::hud::Rect> {
+/// `size` pixels across: optional sniper scope mask, optional flash whiteout (when matched in `players`), who they
+/// are, what they hold down, and (through their eye) the crosshair.
+#[allow(clippy::too_many_arguments)]
+pub fn player_hud(
+    throws: &[Placed],
+    players: &[ScenePlayer],
+    k: usize,
+    t: f64,
+    size: (u32, u32),
+    crosshair: bool,
+    pov_flash_overlay: bool,
+    pov_scope_overlay: bool,
+) -> Vec<nades_render::hud::Rect> {
     let Some((b, start)) = throws.get(k) else { return Vec::new() };
     let (Some(track), Some(p)) = (b.throw.player.as_ref(), b.player_at(*start, t)) else { return Vec::new() };
-    let mut rects = crate::hud::keys(&p.inputs, size);
+    let matched = pov_world_sample(PovTarget::Throw(k), throws, players, t).map(|(_, _, s)| s);
+    let scoped = pov_scope_overlay && matched.as_ref().is_some_and(is_sniper_scoped);
+    let mut rects = Vec::new();
+    if scoped {
+        crate::hud::sniper_scope(&mut rects, size);
+    } else if crosshair {
+        rects.extend(crate::offscreen::crosshair_paints(size.0, size.1).map(|(at, color)| nades_render::hud::Rect { at: at.map(|v| v as f32), color, alpha: 1.0 }));
+    }
+    if pov_flash_overlay
+        && let Some(sample) = &matched
+        && sample.alive
+    {
+        crate::hud::flash_whiteout(&mut rects, sample.flashed, size);
+    }
+    rects.extend(crate::hud::keys(&p.inputs, size));
     let since = t - b.releases_at(*start);
     let label = format!("{}{}  {}{:.1}S", track.name.as_deref().map(|n| format!("{n}  ")).unwrap_or_default(), b.throw.grenade.name(), if since < 0.0 { "-" } else { "+" }, since.abs());
     crate::hud::label(&mut rects, &label, size);
-    if crosshair {
-        rects.extend(crate::offscreen::crosshair_paints(size.0, size.1).map(|(at, color)| nades_render::hud::Rect { at: at.map(|v| v as f32), color, alpha: 1.0 }));
-    }
     rects
 }
 
@@ -1182,15 +1300,19 @@ pub struct TacticalHudOptions {
     /// in `round_pill` alive totals, draws a compact POV badge (when `show_hud`), and hides wall-occluded
     /// nameplates when `!xray_players` for honest sightline checks.
     pub spectate_player: Option<usize>,
-    /// Draws the centered CS2 crosshair (standard for first-person spectator POV).
+    /// Draws the centered CS2 crosshair (standard for first-person spectator POV; suppressed while sniper-scoped).
     pub crosshair: bool,
+    /// Composites CS2's full-screen flash-blind whiteout overlay in spectator POV (ignored when `spectate_player` is `None`).
+    pub pov_flash_overlay: bool,
+    /// Draws CS2's 2D black circular sniper scope mask + crosshairs when scoped in spectator POV (ignored when `spectate_player` is `None`).
+    pub pov_scope_overlay: bool,
 }
 
 /// Tactical mid-round and spectator POV HUD overlay for `scene` at `t` seen through `eye` into a frame
-/// `size` pixels across: top-center round/bomb/score/alive pill, active defuse progress bar, optional
-/// top-left spectator POV badge, top-right killfeed, left/right team roster strips, projected 3D player
-/// nameplates (self-culled for the spectated player, with optional weapon tags and `BLIND` badges),
-/// optional crosshair, and bottom-left scenario caption.
+/// `size` pixels across: projected 3D player nameplates (self-culled for the spectated player, with optional
+/// weapon tags and `BLIND` badges), first-person sniper scope mask or crosshair, flash-blind whiteout fade,
+/// and top/side/bottom tactical/spectator chrome (`round_pill`, `defuse_bar`, `killfeed`, `spectate_badge`,
+/// `team_rosters`, `caption`) kept legible on top.
 pub fn tactical_hud(
     scene: &Scene,
     t: f64,
@@ -1200,30 +1322,40 @@ pub fn tactical_hud(
     opts: TacticalHudOptions,
 ) -> Vec<nades_render::hud::Rect> {
     let mut rects = Vec::new();
+    let mut chrome = Vec::new();
     let mut avoid_rects = Vec::new();
     let spectate_sample = opts.spectate_player.and_then(|idx| scene.players.get(idx).and_then(|p| p.at(t).map(|s| (idx, p, s))));
     let spectate_eye = spectate_sample.as_ref().map(|(_, _, s)| DVec3::from_array(s.feet) + DVec3::Z * s.eye);
 
+    // Build Layer 4 broadcast/tactical chrome up front so defuse bar and roster boxes inform nameplate de-overlap,
+    // then append it after the POV scope mask & flash whiteout so chrome stays legible on top.
     if opts.show_hud && (scene.round.is_some() || !scene.players.is_empty() || !scene.bomb.is_empty()) {
-        crate::hud::round_pill(&mut rects, scene.round.as_ref(), &scene.players, &scene.bomb, t, size);
+        crate::hud::round_pill(&mut chrome, scene.round.as_ref(), &scene.players, &scene.bomb, t, size);
     }
     if opts.show_hud && !scene.bomb.is_empty()
-        && let Some(defuse_rect) = crate::hud::defuse_bar(&mut rects, scene.round.as_ref(), &scene.bomb, t, size)
+        && let Some(defuse_rect) = crate::hud::defuse_bar(&mut chrome, scene.round.as_ref(), &scene.bomb, t, size)
     {
         avoid_rects.push(defuse_rect);
     }
     if opts.show_hud && !scene.kills.is_empty() {
-        crate::hud::killfeed(&mut rects, &scene.kills, t, size);
+        crate::hud::killfeed(&mut chrome, &scene.kills, t, size);
     }
     if opts.show_hud
         && let Some((_, player, sample)) = &spectate_sample
     {
         let weapon = sample.weapon.as_deref().map(weapon_display_name);
-        crate::hud::spectate_badge(&mut rects, &player.name, player.side, sample.alive, sample.health, weapon.as_deref(), sample.flashed, size);
+        crate::hud::spectate_badge(&mut chrome, &player.name, player.side, sample.alive, sample.health, weapon.as_deref(), sample.flashed, size);
     }
     if opts.show_roster && !scene.players.is_empty() {
-        avoid_rects.extend(crate::hud::team_rosters(&mut rects, &scene.players, t, size));
+        avoid_rects.extend(crate::hud::team_rosters(&mut chrome, &scene.players, t, size));
     }
+    if opts.show_hud
+        && let Some(label) = scene.round.as_ref().and_then(|r| r.label.as_deref())
+    {
+        crate::hud::caption(&mut chrome, label, size);
+    }
+
+    // Layer 1: projected 3D player nameplates (drawn underneath POV scope mask & flash whiteout for honest sightlines).
     if opts.show_players && !scene.players.is_empty() {
         let aspect = size.0 as f32 / size.1.max(1) as f32;
         let vp = eye.view_proj(aspect) * nades_render::throw::source_to_scene();
@@ -1277,14 +1409,25 @@ pub fn tactical_hud(
         }
         crate::hud::nameplates(&mut rects, plates, size, opts.show_weapons, &avoid_rects);
     }
-    if opts.show_hud
-        && let Some(label) = scene.round.as_ref().and_then(|r| r.label.as_deref())
-    {
-        crate::hud::caption(&mut rects, label, size);
-    }
-    if opts.crosshair && spectate_sample.as_ref().is_none_or(|(_, _, s)| s.alive) {
+
+    // Layer 2: first-person optic — sniper scope circular mask + crosshairs, or standard hip-fire crosshair.
+    let sniper_scoped = opts.pov_scope_overlay && spectate_sample.as_ref().is_some_and(|(_, _, s)| is_sniper_scoped(s));
+    if sniper_scoped {
+        crate::hud::sniper_scope(&mut rects, size);
+    } else if opts.crosshair && spectate_sample.as_ref().is_none_or(|(_, _, s)| s.alive) {
         rects.extend(crate::offscreen::crosshair_paints(size.0, size.1).map(|(at, color)| nades_render::hud::Rect { at: at.map(|v| v as f32), color, alpha: 1.0 }));
     }
+
+    // Layer 3: first-person flash-blind whiteout (only in active POV; covers world, nameplates, and optics).
+    if opts.pov_flash_overlay
+        && let Some((_, _, sample)) = &spectate_sample
+        && sample.alive
+    {
+        crate::hud::flash_whiteout(&mut rects, sample.flashed, size);
+    }
+
+    // Layer 4: spectator/tactical HUD chrome stays readable on top of scope mask and flash whiteout.
+    rects.extend(chrome);
     rects
 }
 
@@ -1657,6 +1800,8 @@ mod tests {
             weapon: None,
             primary_weapon: None,
             utility: PlayerUtility::default(),
+            scoped: false,
+            fov: None,
         };
         let players = vec![
             ScenePlayer { name: "NiKo".into(), side: Side::Ct, samples: vec![wp(9.0, true), wp(10.0, false)] },
@@ -1694,6 +1839,8 @@ mod tests {
             weapon: weapon.map(str::to_string),
             primary_weapon: None,
             utility: PlayerUtility::default(),
+            scoped: false,
+            fov: None,
         };
         let player = ScenePlayer {
             name: "m0NESY".into(),
@@ -1738,11 +1885,119 @@ mod tests {
             &eye,
             (1280, 720),
             None,
-            TacticalHudOptions { show_players: true, show_hud: true, xray_players: false, show_weapons: true, show_roster: false, spectate_player: Some(0), crosshair: true },
+            TacticalHudOptions { show_players: true, show_hud: true, xray_players: false, show_weapons: true, show_roster: false, spectate_player: Some(0), crosshair: true, pov_flash_overlay: true, pov_scope_overlay: true },
         );
         // Green crosshair arms present
         assert!(hud_spectate.iter().any(|r| r.color == [50, 250, 50]));
         // CT accent bar present (round pill + spectate badge)
         assert!(hud_spectate.iter().any(|r| r.color == crate::hud::CT_COLOR));
+    }
+
+    #[test]
+    fn pov_scope_fov_viewmodel_hiding_and_flash_whiteout_respect_toggles_and_non_pov() {
+        assert!(is_sniper_rifle(Some("awp")));
+        assert!(is_sniper_rifle(Some("SSG 08")));
+        assert!(is_sniper_rifle(Some("weapon_g3sg1")));
+        assert!(is_sniper_rifle(Some("SCAR-20")));
+        assert!(!is_sniper_rifle(Some("ak47")));
+        assert!(!is_sniper_rifle(Some("aug")));
+        assert!(!is_sniper_rifle(None));
+
+        use nades_control::scene::PlayerUtility;
+        let mk_sample = |t: f64, weapon: &str, scoped: bool, fov: Option<f32>, flashed: f32| WorldPlayerSample {
+            t,
+            feet: [0.0; 3],
+            eye: 64.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            alive: true,
+            health: 100,
+            flashed,
+            weapon: Some(weapon.into()),
+            primary_weapon: None,
+            utility: PlayerUtility::default(),
+            scoped,
+            fov,
+        };
+        let unscoped = mk_sample(0.0, "awp", false, None, 0.0);
+        let scoped_default = mk_sample(1.0, "awp", true, None, 0.0);
+        let scoped_2x = mk_sample(2.0, "awp", true, Some(7.51), 2.8);
+        let scoped_aug = mk_sample(3.0, "aug", true, Some(34.51), 0.0);
+
+        assert!((pov_fov(&unscoped, true) - vertical_fov()).abs() < 1e-6);
+        assert!((pov_fov(&scoped_default, true) - DEFAULT_SNIPER_ZOOM_FOV).abs() < 1e-6);
+        assert!((pov_fov(&scoped_default, false) - vertical_fov()).abs() < 1e-6);
+        assert!((pov_fov(&scoped_2x, true) - 7.51).abs() < 1e-3);
+        assert!((pov_fov(&scoped_aug, true) - 34.51).abs() < 1e-3);
+        assert!(is_sniper_scoped(&scoped_2x) && !is_sniper_scoped(&scoped_aug));
+
+        let sniper = ScenePlayer { name: "ZywOo".into(), side: Side::Ct, samples: vec![unscoped, scoped_default, scoped_2x] };
+        let players = vec![sniper.clone()];
+        // Unscoped draws hip-fire AWP viewmodel; scoped hides it when pov_scope_overlay is on, keeps it when off.
+        assert!(pov_held_for_frame(PovTarget::Spectate(0), &[], &players, 0.0, true).is_some());
+        assert!(pov_held_for_frame(PovTarget::Spectate(0), &[], &players, 1.0, true).is_none());
+        assert!(pov_held_for_frame(PovTarget::Spectate(0), &[], &players, 1.0, false).is_some());
+
+        // Spectate camera zooms FOV when scoped and stays unzoomed when disabled.
+        let cam_zoom = views::spectate_with_scope(&players, 0, 2.0, true).unwrap();
+        let cam_wide = views::spectate_with_scope(&players, 0, 2.0, false).unwrap();
+        assert!((cam_zoom.fov - 7.51).abs() < 1e-3);
+        assert!((cam_wide.fov - vertical_fov()).abs() < 1e-6);
+
+        // Tactical HUD at t=2.0 (scoped + flashed): draws scope mask, suppresses green hip-fire crosshair, draws full whiteout.
+        let mut scene = Scene::new("de_mirage");
+        scene.players = players.clone();
+        let eye = crate::views::of(&cam_zoom);
+        let rects_on = tactical_hud(
+            &scene,
+            2.0,
+            &eye,
+            (1280, 720),
+            None,
+            TacticalHudOptions { show_players: true, show_hud: true, xray_players: false, show_weapons: true, show_roster: false, spectate_player: Some(0), crosshair: true, pov_flash_overlay: true, pov_scope_overlay: true },
+        );
+        assert!(!rects_on.iter().any(|r| r.color == [50, 250, 50]), "hip-fire crosshair must hide while sniper-scoped");
+        assert!(rects_on.iter().any(|r| r.color == [255, 255, 255] && r.alpha >= 0.99 && r.at == [0.0, 0.0, 1280.0, 720.0]));
+        assert!(rects_on.iter().any(|r| r.color == [0, 0, 0] && r.alpha >= 0.99 && r.at[0] == 0.0 && r.at[2] > 100.0));
+
+        // Toggles off: hip-fire crosshair returns, no whiteout quad, no scope letterbox.
+        let rects_off = tactical_hud(
+            &scene,
+            2.0,
+            &eye,
+            (1280, 720),
+            None,
+            TacticalHudOptions { show_players: true, show_hud: true, xray_players: false, show_weapons: true, show_roster: false, spectate_player: Some(0), crosshair: true, pov_flash_overlay: false, pov_scope_overlay: false },
+        );
+        assert!(rects_off.iter().any(|r| r.color == [50, 250, 50]));
+        assert!(!rects_off.iter().any(|r| r.color == [255, 255, 255] && r.at == [0.0, 0.0, 1280.0, 720.0]));
+
+        // Non-POV (spectate_player: None): NEVER emits flash whiteout or sniper scope even when flags are true.
+        let rects_free = tactical_hud(
+            &scene,
+            2.0,
+            &eye,
+            (1280, 720),
+            None,
+            TacticalHudOptions { show_players: true, show_hud: true, xray_players: true, show_weapons: true, show_roster: false, spectate_player: None, crosshair: false, pov_flash_overlay: true, pov_scope_overlay: true },
+        );
+        assert!(!rects_free.iter().any(|r| r.color == [255, 255, 255] && r.at == [0.0, 0.0, 1280.0, 720.0]));
+
+        // ShotMove::Player (`player_hud`) matches ZywOo in `scene.players` and renders both scope + flash whiteout.
+        use nades_control::scene::{PlayerSample, PlayerTrack};
+        let track = PlayerTrack {
+            name: Some("ZywOo".into()),
+            side: Some(Side::Ct),
+            flight: Vec::new(),
+            held: Vec::new(),
+            gloves: None,
+            viewmodel: None,
+            samples: vec![PlayerSample { t: 0.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, inputs: Vec::new() }],
+        };
+        let throw = SceneThrow { start: 2.0, player: Some(track), ..SceneThrow::new(Grenade::Flash, [0.0; 3], 0.0, 0.0) };
+        let placed = vec![(Arc::new(simulate(&throw, None, DVec3::Z)), 2.0)];
+        let phud = player_hud(&placed, &players, 0, 2.0, (1280, 720), true, true, true);
+        assert!(phud.iter().any(|r| r.color == [255, 255, 255] && r.alpha >= 0.99 && r.at == [0.0, 0.0, 1280.0, 720.0]));
+        assert!(!phud.iter().any(|r| r.color == [50, 250, 50]));
     }
 }

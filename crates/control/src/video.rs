@@ -110,6 +110,12 @@ pub struct VideoRequest {
     /// Whether to draw the left/right team roster strips with HP, weapon, utility dots, and defuse kit (defaults to `show_hud`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_roster: Option<bool>,
+    /// Whether to composite the first-person flash-blind whiteout overlay in POV views (default true in POV; disabled in non-POV).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pov_flash_overlay: Option<bool>,
+    /// Whether to apply sniper scope zoom FOV and circular scope mask in POV views (default true in POV; disabled in non-POV).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pov_scope_overlay: Option<bool>,
 }
 
 /// Default flash marker linger duration when `tactical` is true and `flash_hold_seconds` is omitted.
@@ -500,6 +506,16 @@ impl VideoRequest {
         self.show_roster.unwrap_or_else(|| self.show_hud_enabled())
     }
 
+    /// Whether the first-person flash-blind whiteout overlay is enabled in POV views (default true).
+    pub fn pov_flash_overlay_enabled(&self) -> bool {
+        self.pov_flash_overlay.unwrap_or(true)
+    }
+
+    /// Whether sniper scope zoom FOV and circular scope mask are enabled in POV views (default true).
+    pub fn pov_scope_overlay_enabled(&self) -> bool {
+        self.pov_scope_overlay.unwrap_or(true)
+    }
+
     pub fn validated(mut self) -> Result<Self, ControlError> {
         let invalid = |message: &str| ControlError::new("invalid_video", message, false);
         self.scene = self.scene.validated()?;
@@ -777,6 +793,8 @@ mod tests {
             show_tracers: None,
             show_weapons: None,
             show_roster: None,
+            pov_flash_overlay: None,
+            pov_scope_overlay: None,
         }
         .validated()
         .unwrap();
