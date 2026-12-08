@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec3;
-use nades_control::scene::{BombSample, BombState, Click, Grenade, KillEvent, Movement, PlayerSample, Scene, ScenePlayer, SceneThrow, ShotEvent, Side, ViewModel, WorldPlayerSample};
+use nades_control::scene::{Annotation, BombSample, BombState, Click, Grenade, KillEvent, Movement, PlayerSample, Scene, ScenePlayer, SceneThrow, ShotEvent, Side, ViewModel, WorldPlayerSample};
 use nades_render::Gpu;
 use nades_render::map::{FrameEffects, MAX_THROW_LIGHTS, Map, PointLight};
 use nades_render::smoke::{SmokeBlast, SmokeFrame, TINT_CT, TINT_NEUTRAL, TINT_T};
-use nades_render::throw::{Arc as ArcMesh, TacticalBomb, TacticalDeathMarker, TacticalFlash, TacticalPlayer, TacticalTracer};
+use nades_render::throw::{Arc as ArcMesh, TacticalAnnotation, TacticalBomb, TacticalDeathMarker, TacticalFlash, TacticalPlayer, TacticalTracer};
 use nades_scene::camera::{ShotCamera, View as CsView, angles_to, vertical_fov};
 use nades_scene::collider::Collider;
 
@@ -1053,11 +1053,11 @@ fn resolved_stage<'a>(b: &'a Built, start: f64, throws: &[Placed], collider: Opt
     }
 }
 
-/// What `throws`, `players`, `bomb`, `kills` and `shots` show at `t` on the scene's clock, readied on `map` for a frame
-/// from `eye` into targets of `size`: each grenade in flight, its burst, its fire (dynamically extinguished by
-/// overlapping smokes), its team-tinted smoke (with active HE smoke-break cavities), tactical 3D markers (players,
-/// fading floor death markers, gunfire bullet tracers, bomb beacon, lingering flashes), and up to [`MAX_THROW_LIGHTS`]
-/// dynamic effect point lights.
+/// What `throws`, `players`, `bomb`, `kills`, `shots` and `annotations` show at `t` on the scene's clock, readied on
+/// `map` for a frame from `eye` into targets of `size`: each grenade in flight, its burst, its fire (dynamically
+/// extinguished by overlapping smokes), its team-tinted smoke (with active HE smoke-break cavities), tactical 3D
+/// markers (players, fading floor death markers, gunfire bullet tracers, bomb beacon, lingering flashes, 3D teaching
+/// annotations), and up to [`MAX_THROW_LIGHTS`] dynamic effect point lights.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     gpu: &Gpu,
@@ -1067,6 +1067,7 @@ pub fn show(
     bomb: &[BombSample],
     kills: &[KillEvent],
     shots: &[ShotEvent],
+    annotations: &[Annotation],
     collider: Option<&Collider>,
     t: f64,
     eye: &nades_render::View,
@@ -1164,7 +1165,28 @@ pub fn show(
             }
         }
     }
-    map.throw.set_tactical(&gpu.device, &gpu.queue, &tactical_players, tactical_bomb, &tactical_flashes, &tactical_tracers, &tactical_deaths);
+    let tactical_annotations: Vec<TacticalAnnotation> = annotations
+        .iter()
+        .filter(|a| a.visible_at(t))
+        .filter_map(|a| match *a {
+            Annotation::Line { from, to, arrow_head, xray, color, .. }
+            | Annotation::Arrow { from, to, arrow_head, xray, color, .. } => Some(TacticalAnnotation::Line {
+                from: DVec3::from_array(from),
+                to: DVec3::from_array(to),
+                arrow_head,
+                color,
+                xray,
+            }),
+            Annotation::Ring { center, radius, xray, color, .. } => Some(TacticalAnnotation::Ring {
+                center: DVec3::from_array(center),
+                radius,
+                color,
+                xray,
+            }),
+            Annotation::Label { .. } => None,
+        })
+        .collect();
+    map.throw.set_tactical(&gpu.device, &gpu.queue, &tactical_players, tactical_bomb, &tactical_flashes, &tactical_tracers, &tactical_deaths, &tactical_annotations);
 
     let mut pending_masks: Vec<(u64, u64, &Cloud, Vec<BlastSource>)> = Vec::new();
     let clouds: Vec<(u64, &Cloud, &[u8], Option<SmokeFrame>)> = throws
@@ -1288,6 +1310,54 @@ pub fn player_hud(
     rects
 }
 
+/// Projects visible 3D annotation labels at `t` through `eye` into screen-space pills, avoiding `obstacles`.
+pub fn annotation_hud(
+    out: &mut Vec<nades_render::hud::Rect>,
+    annotations: &[Annotation],
+    t: f64,
+    eye: &nades_render::View,
+    size: (u32, u32),
+    obstacles: &[[f32; 4]],
+) {
+    if annotations.is_empty() {
+        return;
+    }
+    let aspect = size.0 as f32 / size.1.max(1) as f32;
+    let vp = eye.view_proj(aspect) * nades_render::throw::source_to_scene();
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let u = (h / 720.0).max(0.5);
+    let margin_x = (12.0 * u).min(w * 0.2);
+    let margin_y = (12.0 * u).min(h * 0.2);
+    let mut labels = Vec::new();
+    for ann in annotations {
+        if !ann.visible_at(t) {
+            continue;
+        }
+        let Some((pos, text, color)) = ann.label_anchor() else { continue };
+        let world = glam::Vec4::new(pos[0] as f32, pos[1] as f32, pos[2] as f32, 1.0);
+        let clip = vp * world;
+        if clip.w <= 0.4 {
+            continue;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !(0.0..1.0).contains(&ndc.z) {
+            continue;
+        }
+        let sx = (ndc.x * 0.5 + 0.5) * w;
+        let sy = (0.5 - ndc.y * 0.5) * h;
+        if sx >= margin_x && sx <= w - margin_x && sy >= margin_y && sy <= h - margin_y {
+            labels.push(crate::hud::AnnotationLabel {
+                text: text.to_string(),
+                color,
+                screen_x: sx,
+                screen_y: sy,
+                depth: clip.w,
+            });
+        }
+    }
+    crate::hud::annotation_labels(out, labels, obstacles, size);
+}
+
 /// Options controlling what [`tactical_hud`] draws on top of a tactical or spectator POV frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TacticalHudOptions {
@@ -1310,9 +1380,9 @@ pub struct TacticalHudOptions {
 
 /// Tactical mid-round and spectator POV HUD overlay for `scene` at `t` seen through `eye` into a frame
 /// `size` pixels across: projected 3D player nameplates (self-culled for the spectated player, with optional
-/// weapon tags and `BLIND` badges), first-person sniper scope mask or crosshair, flash-blind whiteout fade,
-/// and top/side/bottom tactical/spectator chrome (`round_pill`, `defuse_bar`, `killfeed`, `spectate_badge`,
-/// `team_rosters`, `caption`) kept legible on top.
+/// weapon tags and `BLIND` badges), projected 3D teaching annotation labels, first-person sniper scope mask
+/// or crosshair, flash-blind whiteout fade, and top/side/bottom tactical/spectator chrome (`round_pill`,
+/// `defuse_bar`, `killfeed`, `spectate_badge`, `team_rosters`, `caption`) kept legible on top.
 pub fn tactical_hud(
     scene: &Scene,
     t: f64,
@@ -1327,10 +1397,12 @@ pub fn tactical_hud(
     let spectate_sample = opts.spectate_player.and_then(|idx| scene.players.get(idx).and_then(|p| p.at(t).map(|s| (idx, p, s))));
     let spectate_eye = spectate_sample.as_ref().map(|(_, _, s)| DVec3::from_array(s.feet) + DVec3::Z * s.eye);
 
-    // Build Layer 4 broadcast/tactical chrome up front so defuse bar and roster boxes inform nameplate de-overlap,
-    // then append it after the POV scope mask & flash whiteout so chrome stays legible on top.
-    if opts.show_hud && (scene.round.is_some() || !scene.players.is_empty() || !scene.bomb.is_empty()) {
-        crate::hud::round_pill(&mut chrome, scene.round.as_ref(), &scene.players, &scene.bomb, t, size);
+    // Build Layer 4 broadcast/tactical chrome up front so round pill, defuse bar, roster boxes, and caption
+    // inform nameplate and 3D annotation label de-overlap, then append it after POV scope mask & flash whiteout.
+    if opts.show_hud && (scene.round.is_some() || !scene.players.is_empty() || !scene.bomb.is_empty())
+        && let Some(pill_rect) = crate::hud::round_pill(&mut chrome, scene.round.as_ref(), &scene.players, &scene.bomb, t, size)
+    {
+        avoid_rects.push(pill_rect);
     }
     if opts.show_hud && !scene.bomb.is_empty()
         && let Some(defuse_rect) = crate::hud::defuse_bar(&mut chrome, scene.round.as_ref(), &scene.bomb, t, size)
@@ -1351,8 +1423,9 @@ pub fn tactical_hud(
     }
     if opts.show_hud
         && let Some(label) = scene.round.as_ref().and_then(|r| r.label.as_deref())
+        && let Some(cap_rect) = crate::hud::caption(&mut chrome, label, size)
     {
-        crate::hud::caption(&mut chrome, label, size);
+        avoid_rects.push(cap_rect);
     }
 
     // Layer 1: projected 3D player nameplates (drawn underneath POV scope mask & flash whiteout for honest sightlines).
@@ -1407,7 +1480,10 @@ pub fn tactical_hud(
                 });
             }
         }
-        crate::hud::nameplates(&mut rects, plates, size, opts.show_weapons, &avoid_rects);
+        avoid_rects.extend(crate::hud::nameplates(&mut rects, plates, size, opts.show_weapons, &avoid_rects));
+    }
+    if !scene.annotations.is_empty() {
+        annotation_hud(&mut rects, &scene.annotations, t, eye, size, &avoid_rects);
     }
 
     // Layer 2: first-person optic — sniper scope circular mask + crosshairs, or standard hip-fire crosshair.
@@ -1999,5 +2075,41 @@ mod tests {
         let phud = player_hud(&placed, &players, 0, 2.0, (1280, 720), true, true, true);
         assert!(phud.iter().any(|r| r.color == [255, 255, 255] && r.alpha >= 0.99 && r.at == [0.0, 0.0, 1280.0, 720.0]));
         assert!(!phud.iter().any(|r| r.color == [50, 250, 50]));
+    }
+
+    #[test]
+    fn tactical_hud_projects_annotations_only_inside_timing_window() {
+        let mut scene = Scene::new("de_mirage");
+        scene.annotations = vec![
+            Annotation::Label {
+                pos: [200.0, 0.0, 64.0],
+                text: "Timed Callout".into(),
+                start: Some(5.0),
+                end: Some(8.0),
+                color: [80, 235, 255],
+            },
+            Annotation::Line {
+                from: [200.0, -50.0, 40.0],
+                to: [200.0, 50.0, 40.0],
+                arrow_head: false,
+                label: Some("100 u".into()),
+                xray: false,
+                start: None,
+                end: None,
+                color: [255, 215, 65],
+            },
+        ];
+        // Camera at origin looking straight down +X toward the annotations
+        let eye = nades_render::View::from_setpos([0.0, 0.0, 64.0], 0.0, 0.0, 0.0);
+        let size = (1280, 720);
+
+        let before = tactical_hud(&scene, 4.0, &eye, size, None, TacticalHudOptions::default());
+        let during = tactical_hud(&scene, 6.0, &eye, size, None, TacticalHudOptions::default());
+        let after = tactical_hud(&scene, 9.0, &eye, size, None, TacticalHudOptions::default());
+
+        // Inside [5, 8], both pills are drawn (more rects than before/after where only the always-on line label shows)
+        assert!(!before.is_empty(), "always-on line label should render at t=4");
+        assert!(during.len() > before.len(), "timed callout should appear at t=6");
+        assert_eq!(before.len(), after.len(), "timed callout should disappear again at t=9");
     }
 }

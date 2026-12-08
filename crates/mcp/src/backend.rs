@@ -1808,7 +1808,7 @@ for line in sys.stdin:
         assert_eq!(failure.code, "invalid_render");
         let shot = |map: &str, throws: usize, throw: Option<usize>| {
             let throw_input = nades_control::scene::ThrowInput::from(nades_control::scene::SceneThrow::new(nades_control::scene::Grenade::Smoke, [0.0; 3], 0.0, 0.0));
-            let scene = nades_control::scene::SceneInput { format: None, version: None, map: map.into(), throws: vec![throw_input; throws], players: Vec::new(), bomb: Vec::new(), round: None, kills: Vec::new(), shots: Vec::new() };
+            let scene = nades_control::scene::SceneInput { format: None, version: None, map: map.into(), throws: vec![throw_input; throws], players: Vec::new(), bomb: Vec::new(), round: None, kills: Vec::new(), shots: Vec::new(), annotations: Vec::new() };
             Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, spectate: None, arcs: false, tactical: false, flash_hold_seconds: None, show_players: None, xray_players: None, show_hud: None, show_tracers: None, show_weapons: None, show_roster: None, pov_flash_overlay: None, pov_scope_overlay: None, frame_active: false })
         };
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_mirage", 1, None), None).await.unwrap_err().code, "invalid_render");
