@@ -120,6 +120,7 @@ struct Args {
     bench_frames: Option<usize>,
     render: Option<PathBuf>,
     bench_offscreen: Option<usize>,
+    gpu_timings: bool,
     setpos: Option<[f32; 3]>,
     setang: Option<[f32; 2]>,
     eye: Option<f32>,
@@ -287,6 +288,7 @@ fn args() -> Result<Args> {
             "--bench-frames" => args.bench_frames = Some(it.next().and_then(|n| n.parse().ok()).filter(|&n| n > WARM_UP_FRAMES).context("--bench-frames needs a count above 30")?),
             "--render" => args.render = Some(it.next().context("--render needs a file")?.into()),
             "--bench-offscreen" => args.bench_offscreen = Some(it.next().and_then(|n| n.parse().ok()).filter(|&n| n > WARM_UP_FRAMES).context("--bench-offscreen needs a count above 30")?),
+            "--gpu-timings" => args.gpu_timings = true,
             "--setpos" => args.setpos = Some(numbers::<3>(it.next(), "--setpos")?),
             "--setang" => args.setang = Some(numbers::<2>(it.next(), "--setang")?),
             "--eye" => args.eye = Some(numbers::<1>(it.next(), "--eye")?[0]),
@@ -383,6 +385,7 @@ fn run() -> Result<()> {
             },
             frames,
             WARM_UP_FRAMES,
+            args.gpu_timings,
         );
     }
     if let (Some(out), Some(scene)) = (&args.render, &args.scene) {
@@ -699,13 +702,98 @@ fn bench_offscreen(args: &Args, quality: nades_render::Quality, frames: usize) -
     ms.sort_by(f64::total_cmp);
     let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
     let gpu_mb = (map.gpu_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0;
-    println!(
-        "{{\"frames\":{frames},\"width\":{width},\"height\":{height},\"quality\":\"{}\",\"gpu_mb\":{gpu_mb:.1},\"median_ms\":{:.3},\"p95_ms\":{:.3}}}",
-        quality.name(),
-        at(0.5),
-        at(0.95)
-    );
+    let stats = map.last_frame_stats();
+    let mut out = serde_json::json!({
+        "frames": frames,
+        "width": width,
+        "height": height,
+        "quality": quality.name(),
+        "gpu_mb": gpu_mb,
+        "median_ms": (at(0.5) * 1000.0).round() / 1000.0,
+        "p95_ms": (at(0.95) * 1000.0).round() / 1000.0,
+        "render_stats": {
+            "submitted_draws": stats.submitted_draws,
+            "submitted_triangles": stats.submitted_triangles,
+            "culled_draws": stats.culled_draws,
+            "prepass_draws": stats.prepass_draws,
+            "smoke_samples": stats.smoke_samples,
+        }
+    });
+    if args.gpu_timings {
+        let stages = measure_gpu_stages(&gpu, &map, &targets, &output, &base_view, 0.0, &FrameEffects::default(), 0);
+        out["gpu_timing_method"] = serde_json::json!(stages.0);
+        out["gpu_stages_ms"] = serde_json::json!(stages.1);
+    }
+    println!("{out}");
     Ok(())
+}
+
+/// Measures per-stage GPU time (`scene`, `composite`, `post`, `present`) over 11 post-warmup frames (medians in ms)
+/// using per-stage queue fences (works identically on Metal, Vulkan, and DX12).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn measure_gpu_stages(
+    gpu: &Gpu,
+    map: &Map,
+    targets: &nades_render::map::Targets,
+    output: &wgpu::TextureView,
+    base_view: &Eye,
+    material_seconds: f32,
+    effects: &FrameEffects,
+    smoke_samples: u32,
+) -> (&'static str, serde_json::Value) {
+    const SAMPLES: usize = 11;
+    let method = "stage_fence";
+    let mut scene_ms = Vec::with_capacity(SAMPLES);
+    let mut composite_ms = Vec::with_capacity(SAMPLES);
+    let mut post_ms = Vec::with_capacity(SAMPLES);
+    let mut present_ms = Vec::with_capacity(SAMPLES);
+    let run_stage = |encode: &mut dyn FnMut(&mut wgpu::CommandEncoder)| -> f64 {
+        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu stage timing") });
+        encode(&mut enc);
+        let t = Instant::now();
+        gpu.queue.submit([enc.finish()]);
+        gpu.wait_idle();
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    for k in 0..SAMPLES {
+        let mut view = *base_view;
+        view.eye.x += (k % 2) as f32 * 0.01;
+        scene_ms.push(run_stage(&mut |enc| map.render_scene(&gpu.queue, enc, targets, &view, material_seconds, effects)));
+        composite_ms.push(if smoke_samples > 0 {
+            run_stage(&mut |enc| map.render_composite_samples(&gpu.queue, enc, targets, &view, 0, smoke_samples))
+        } else {
+            0.0
+        });
+        post_ms.push(run_stage(&mut |enc| map.render_post(enc, targets)));
+        present_ms.push(run_stage(&mut |enc| {
+            map.present(
+                &mut enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("present"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: output,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(CLEAR), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                }),
+                targets,
+            );
+        }));
+    }
+    let med = |mut v: Vec<f64>| -> f64 {
+        v.sort_by(f64::total_cmp);
+        ((v[v.len() / 2]) * 1000.0).round() / 1000.0
+    };
+    (
+        method,
+        serde_json::json!({
+            "scene": med(scene_ms),
+            "composite": med(composite_ms),
+            "post": med(post_ms),
+            "present": med(present_ms),
+        }),
+    )
 }
 
 /// Writes a copied frame (rows padded to 256 bytes, four bytes a texel) as an 8-bit RGB PNG; `order` picks red, green
@@ -1340,6 +1428,7 @@ struct View {
     rendered_revision: u64,
     rendered_time: f64,
     frame_cpu_ms: VecDeque<f64>,
+    gpu_timer: nades_render::timing::FrameGpuTimer,
     window_visible: bool,
     collect_metrics: bool,
     observed: Option<ViewSignature>,
@@ -1406,7 +1495,7 @@ impl View {
         let egui = egui_winit::State::new(context, egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, Some(max_texture));
         clock::mark("egui");
         let targets_map = map.id;
-        Ok(Self { window, surface, config, targets, gpu, map, name, started: Instant::now(), egui, painter, hud: None, camera: Camera::bench(), fly: Fly::default(), modifiers: Default::default(), frames: 0, last_frame: Instant::now(), readback: None, readback_size: (0, 0), capture_include_ui: true, revision: 0, rendered_revision: 0, rendered_time: 0.0, frame_cpu_ms: VecDeque::new(), window_visible: false, collect_metrics: args.control_stdio, observed: None, targets_map, app, finish_frames: args.bench_maps.is_some() })
+        Ok(Self { window, surface, config, targets, gpu, map, name, started: Instant::now(), egui, painter, hud: None, camera: Camera::bench(), fly: Fly::default(), modifiers: Default::default(), frames: 0, last_frame: Instant::now(), readback: None, readback_size: (0, 0), capture_include_ui: true, revision: 0, rendered_revision: 0, rendered_time: 0.0, frame_cpu_ms: VecDeque::new(), gpu_timer: nades_render::timing::FrameGpuTimer::new(), window_visible: false, collect_metrics: args.control_stdio, observed: None, targets_map, app, finish_frames: args.bench_maps.is_some() })
     }
 
     /// After an app-control change: the change drawn (the next frame applies the shell's queue), and the state.
@@ -1454,7 +1543,7 @@ impl View {
             startup_marks: clock::marks().into_iter().map(|(name, ms)| (name.into(), ms)).collect(),
             pre_main_ms: pre_main.is_finite().then_some(pre_main),
             metrics: FrameMetrics {
-                last_cpu_ms: self.frame_cpu_ms.back().copied(), median_cpu_ms: at(0.5), p95_cpu_ms: at(0.95), samples: ms.len(), gpu_ms: None,
+                last_cpu_ms: self.frame_cpu_ms.back().copied(), median_cpu_ms: at(0.5), p95_cpu_ms: at(0.95), samples: ms.len(), gpu_ms: self.gpu_timer.last_ms(),
                 memory: nades_render::memory::footprint().map(|value| nades_control::MemoryUsage {
                     physical_footprint_bytes: value.now, peak_physical_footprint_bytes: value.peak, graphics_ledger_bytes: value.graphics,
                 }),
@@ -1668,7 +1757,11 @@ impl View {
             self.painter.free_texture(id);
         }
         laps.lap("encode");
+        let submitted_at = Instant::now();
         self.gpu.queue.submit(callbacks.into_iter().chain([encoder.finish()]));
+        if !first {
+            self.gpu_timer.record_submission(&self.gpu.queue, submitted_at);
+        }
         laps.lap("submit");
         if first {
             clock::mark("frame:submitted");

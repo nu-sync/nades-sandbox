@@ -11,6 +11,7 @@ pub mod post;
 pub mod quality;
 pub mod smoke;
 pub mod throw;
+pub mod timing;
 pub mod upload;
 pub mod view;
 pub mod yuv;

@@ -424,28 +424,33 @@ impl Effects {
             return;
         }
         let idx = usize::from(use_hdr);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("post"), timestamp_writes: None });
-        let mut run = |pipeline: &wgpu::ComputePipeline, work: &Work| {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &work.step.group, &[work.step.offset]);
-            pass.dispatch_workgroups(work.groups.0, work.groups.1, 1);
-        };
-        if let (Some(lum), Some(red)) = (&targets.luminance_step, &targets.reduce_step) {
-            run(&self.shared.luminance, &lum[idx]);
-            run(&self.shared.reduce, red);
-        }
-        let Some(threshold) = &targets.threshold_step else { return };
-        run(&self.shared.threshold, &threshold[idx]);
-        for (copy, across, down) in &targets.level_steps {
-            if let Some(copy) = copy {
-                run(&self.shared.copy, copy);
+        encoder.push_debug_group("post");
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("post"), timestamp_writes: None });
+            let mut run = |pipeline: &wgpu::ComputePipeline, work: &Work| {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &work.step.group, &[work.step.offset]);
+                pass.dispatch_workgroups(work.groups.0, work.groups.1, 1);
+            };
+            if let (Some(lum), Some(red)) = (&targets.luminance_step, &targets.reduce_step) {
+                run(&self.shared.luminance, &lum[idx]);
+                run(&self.shared.reduce, red);
             }
-            run(&self.shared.blur, across);
-            run(&self.shared.blur, down);
+            if let Some(threshold) = &targets.threshold_step {
+                run(&self.shared.threshold, &threshold[idx]);
+                for (copy, across, down) in &targets.level_steps {
+                    if let Some(copy) = copy {
+                        run(&self.shared.copy, copy);
+                    }
+                    run(&self.shared.blur, across);
+                    run(&self.shared.blur, down);
+                }
+                for combine in &targets.combine_steps {
+                    run(&self.shared.combine, combine);
+                }
+            }
         }
-        for combine in &targets.combine_steps {
-            run(&self.shared.combine, combine);
-        }
+        encoder.pop_debug_group();
     }
 
     /// The present pass's one draw, into a pass on the output (which egui or HUD may draw into after it).
