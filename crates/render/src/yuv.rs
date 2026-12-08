@@ -115,6 +115,7 @@ impl Nv12 {
     /// The conversion's compute pass, after the source's own, and the buffer copy into `readback`
     /// (of [`Nv12::rows`]' size); `overlay` paints the rectangles given at creation over the frame first.
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, readback: &wgpu::Buffer, overlay: bool) {
+        encoder.push_debug_group("nv12");
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("nv12"), timestamp_writes: None });
             pass.set_pipeline(&self.pipeline);
@@ -123,6 +124,7 @@ impl Nv12 {
         }
         let (row, rows) = self.rows();
         encoder.copy_buffer_to_buffer(&self.output, 0, readback, 0, u64::from(row) * u64::from(rows));
+        encoder.pop_debug_group();
     }
 }
 

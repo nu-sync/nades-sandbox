@@ -1929,6 +1929,7 @@ impl Map {
         let draw_tris = |d: &DrawItem| (d.indices.len() as u64 / 3) * (d.slots.len() as u64);
 
         // Pass 1: Sky & 3D Skybox into HDR target (matching active MSAA sample count).
+        encoder.push_debug_group("sky");
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sky"),
@@ -2004,9 +2005,11 @@ impl Map {
                 submitted_triangles += draw_tris(d);
             }
         }
+        encoder.pop_debug_group();
 
         // Pass 2 & 3: Depth + Octahedral View-Normal Prepass -> Compute Resolve -> XeGTAO (Medium/High/Ultra).
         if let (Some(shared_ao), Some(ao)) = (&self.shared.ao, &targets.ao) {
+            encoder.push_debug_group("prepass+gtao");
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("prepass"),
@@ -2058,9 +2061,11 @@ impl Map {
                 cpass.set_bind_group(0, &ao.gtao_denoise_group, &[]);
                 cpass.dispatch_workgroups(ao.ao_size.0.div_ceil(8), ao.ao_size.1.div_ceil(8), 1);
             }
+            encoder.pop_debug_group();
         }
 
         // Pass 4: Forward PBR Map + Throw Scene (Equal-Z when prepass ran; hardware MSAA resolve into scene_resolved).
+        encoder.push_debug_group("map+throw");
         {
             let depth_load = if uses_ao { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2106,6 +2111,7 @@ impl Map {
                 self.throw.draw_scene(&mut pass);
             }
         }
+        encoder.pop_debug_group();
 
         // Sync single-sample resolved_depth if Low skipped prepass OR throw overlays (grenade/viewmodel/flash) wrote depth.
         let any_refract = debug == DebugView::Shaded && self.water_glass_draws.iter().any(|d| frustum.intersects(d.center, d.half));
@@ -2125,6 +2131,7 @@ impl Map {
         // max(scene_depth, smoke_depth) so fire in front of smoke stays visible and fire behind smoke is occluded.
         let draw_throw_effects_now = throw_effects && !smoke_active;
         if any_refract || any_effects || draw_throw_effects_now {
+            encoder.push_debug_group("transparent");
             if any_refract
                 && let Some(scene_copy) = &targets.scene_copy
             {
@@ -2171,6 +2178,8 @@ impl Map {
             if draw_throw_effects_now {
                 self.throw.draw_effects(&mut pass, &targets.throw);
             }
+            drop(pass);
+            encoder.pop_debug_group();
         } else if debug == DebugView::Shaded {
             culled_draws += (self.water_glass_draws.len() + self.effect_draws.len()) as u32;
         }
@@ -2194,6 +2203,7 @@ impl Map {
         let size = targets.size();
         let samples = samples.clamp(1, crate::smoke::ACCUMULATE);
         self.frame_stats.store_smoke_samples(samples);
+        encoder.push_debug_group("smoke+effects");
         self.composite.prepare_samples(queue, view, size, samples);
         for k in 0..samples {
             self.composite.encode_sample(
@@ -2228,10 +2238,12 @@ impl Map {
                 ..Default::default()
             });
             self.throw.draw_effects(&mut pass, &targets.throw_with_smoke);
+            drop(pass);
             targets.use_hdr.set(false);
         } else {
             targets.use_hdr.set(true);
         }
+        encoder.pop_debug_group();
     }
 
     /// The exposure and the bloom, from `post.hdr_view` (when smoke ran) or `scene_resolved_view` directly.

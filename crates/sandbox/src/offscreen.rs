@@ -388,7 +388,7 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
 /// names at its size, as the window draws a moving view (one sample of a smoke a frame, the present pass included), each
 /// finished on the GPU before the next, so a frame's time is its whole cost. One JSON line: the median and the 95th
 /// percentile after the warm-up, and what showed.
-pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize) -> Result<()> {
+pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize, gpu_timings: bool) -> Result<()> {
     let text = std::fs::read_to_string(shot.scene).with_context(|| format!("reading {}", shot.scene.display()))?;
     let scene = Scene::parse(&text).map_err(|e| anyhow!("{}: {}", shot.scene.display(), e.message))?;
     let spectate_idx = resolve_cli_spectate(&scene, shot.view, shot.spectate)?;
@@ -466,26 +466,33 @@ pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize) -> Result<()> {
     ms.sort_by(f64::total_cmp);
     let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
     let stats = s.map.last_frame_stats();
-    println!(
-        "{}",
-        serde_json::json!({
-            "frames": frames,
-            "width": width,
-            "height": height,
-            "time": shot.time,
-            "showing": sim::active(&s.placed, shot.time),
-            "median_ms": at(0.5),
-            "p95_ms": at(0.95),
-            "max_ms": at(1.0),
-            "render_stats": {
-                "submitted_draws": stats.submitted_draws,
-                "submitted_triangles": stats.submitted_triangles,
-                "culled_draws": stats.culled_draws,
-                "prepass_draws": stats.prepass_draws,
-                "smoke_samples": stats.smoke_samples,
-            }
-        })
-    );
+    let mut out = serde_json::json!({
+        "frames": frames,
+        "width": width,
+        "height": height,
+        "time": shot.time,
+        "showing": sim::active(&s.placed, shot.time),
+        "median_ms": at(0.5),
+        "p95_ms": at(0.95),
+        "max_ms": at(1.0),
+        "render_stats": {
+            "submitted_draws": stats.submitted_draws,
+            "submitted_triangles": stats.submitted_triangles,
+            "culled_draws": stats.culled_draws,
+            "prepass_draws": stats.prepass_draws,
+            "smoke_samples": stats.smoke_samples,
+        }
+    });
+    if gpu_timings {
+        let options = sim::FrameOptions { accumulated: 0, lineup_flash: None, pov: s.pov, ..s.frame_options };
+        let effects = sim::show(&s.gpu, &mut s.map, &s.placed, &s.players, &s.bomb, &s.kills, &s.shots, &s.annotations, s.collider.as_ref(), shot.time, &eye, (width, height), options);
+        s.map.ready_clouds(&s.gpu.device, &mut s.targets);
+        let smoke_samples = u32::from(sim::smoking(&s.placed, shot.time));
+        let (method, stages) = crate::measure_gpu_stages(&s.gpu, &s.map, &s.targets, &output, &eye, 0.0, &effects, smoke_samples);
+        out["gpu_timing_method"] = serde_json::json!(method);
+        out["gpu_stages_ms"] = stages;
+    }
+    println!("{out}");
     Ok(())
 }
 
