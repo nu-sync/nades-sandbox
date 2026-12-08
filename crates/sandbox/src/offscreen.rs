@@ -55,12 +55,14 @@ pub fn stage_timed(scene: &Scene, (width, height): (u32, u32), arcs: Option<Opti
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let colliders = crate::assets::colliders(&map).map_err(|e| eprintln!("collider: {e:#} (grenades fly through walls, no smoke or fire)")).ok();
+            crate::trace::span("stage", "colliders_load", t0, t0.elapsed());
             let colliders_ms = ms(t0);
             // no sun: the pack did not open, and the staging has failed already
             let (built, sim_ms) = match lit.recv() {
                 Ok(sun) => {
                     let t1 = Instant::now();
                     let built: Vec<sim::Built> = throws.par_iter().map(|t| sim::simulate(t, colliders.as_ref(), sun)).collect();
+                    crate::trace::span("stage", "throws_simulate", t1, t1.elapsed());
                     (built, ms(t1))
                 }
                 Err(_) => (Vec::new(), 0.0),
@@ -74,16 +76,19 @@ pub fn stage_timed(scene: &Scene, (width, height): (u32, u32), arcs: Option<Opti
     let effects = std::thread::spawn(move || {
         let t0 = Instant::now();
         let (noise, _, books) = crate::assets::effects();
+        crate::trace::span("stage", "effects_load", t0, t0.elapsed());
         let load_ms = ms(t0);
         let (device, queue) = devised.recv().ok()?;
         let t1 = Instant::now();
         let uploaded = (nades_render::smoke::noise_texture(&device, &queue, &noise), books.map(|b| b.upload(&device, &queue)));
+        crate::trace::span("stage", "effects_upload", t1, t1.elapsed());
         let upload_ms = ms(t1);
         Some((uploaded, load_ms, upload_ms))
     });
     let t_pack = Instant::now();
     let (pack, data) = resident::open_cached(&crate::pack_path(Some(&scene.map)))?;
     let _ = sun.send(nades_render::smoke::SmokeLight::of(data.sun.as_ref()).toward_sun.as_dvec3());
+    crate::trace::span("stage", "pack_open", t_pack, t_pack.elapsed());
     stages.push(StageTime { stage: "stage:pack_open".into(), ms: ms(t_pack) });
 
     let t_gpu = Instant::now();
@@ -93,6 +98,7 @@ pub fn stage_timed(scene: &Scene, (width, height): (u32, u32), arcs: Option<Opti
         bail!("{width}×{height} is more than the GPU draws");
     }
     let _ = device.send((gpu.device.clone(), gpu.queue.clone()));
+    crate::trace::span("stage", "gpu_init", t_gpu, t_gpu.elapsed());
     stages.push(StageTime { stage: "stage:gpu_init".into(), ms: ms(t_gpu) });
 
     let t_map = Instant::now();
@@ -102,10 +108,12 @@ pub fn stage_timed(scene: &Scene, (width, height): (u32, u32), arcs: Option<Opti
     }
     let mut map = Map::new_with_quality(&gpu.device, &gpu.queue, pack, &data, shared_tex, crate::OFFSCREEN_FORMAT, quality.config(), &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
+    crate::trace::span("stage", "map_upload", t_map, t_map.elapsed());
     stages.push(StageTime { stage: "stage:map_upload".into(), ms: ms(t_map) });
 
     let t_wait_fx = Instant::now();
     let ((noise, books), fx_load_ms, fx_upload_ms) = effects.join().map_err(|_| anyhow!("the effects' thread panicked"))?.context("the effects' thread had no device")?;
+    crate::trace::span("stage", "wait_effects", t_wait_fx, t_wait_fx.elapsed());
     stages.push(StageTime { stage: "stage:wait_effects".into(), ms: ms(t_wait_fx) });
     stages.push(StageTime { stage: "stage:effects_load (bg)".into(), ms: fx_load_ms });
     stages.push(StageTime { stage: "stage:effects_upload (bg)".into(), ms: fx_upload_ms });
@@ -116,6 +124,7 @@ pub fn stage_timed(scene: &Scene, (width, height): (u32, u32), arcs: Option<Opti
 
     let t_wait_sim = Instant::now();
     let (colliders, built, colliders_ms, sim_ms) = simulated.join().map_err(|_| anyhow!("the colliders' thread panicked"))?;
+    crate::trace::span("stage", "wait_sim", t_wait_sim, t_wait_sim.elapsed());
     stages.push(StageTime { stage: "stage:wait_sim".into(), ms: ms(t_wait_sim) });
     stages.push(StageTime { stage: "stage:colliders_load (bg)".into(), ms: colliders_ms });
     stages.push(StageTime { stage: "stage:throws_simulate (bg)".into(), ms: sim_ms });
@@ -764,6 +773,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         if let Some((_, _, mapped)) = still {
             mapped.recv_timeout(std::time::Duration::from_secs(1)).context("still mapping timed out")??;
         }
+        crate::trace::span("video", "wait", waiting, waiting.elapsed());
         wait_ms.push(ms(waiting));
         let converting = Instant::now();
         let rows = buffer.slice(..).get_mapped_range()?;
@@ -790,6 +800,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
             (None, _) => ((aiming || !here.is_empty() || format == Frames::Png || row != packed).then(|| rgba_of(&rows)), None),
         };
         let bytes: &[u8] = copy.as_deref().unwrap_or(&rows);
+        crate::trace::span("video", "convert", converting, converting.elapsed());
         convert_ms.push(ms(converting));
         let stilling = Instant::now();
         // PNG encoding is a third of a second a still: off this thread, so the frames keep flowing
@@ -811,6 +822,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
                 std::fs::write(&still, bytes).with_context(|| format!("writing {still}"))
             }));
         }
+        crate::trace::span("video", "stills", stilling, stilling.elapsed());
         stills_ms.push(ms(stilling));
         let writing = Instant::now();
         if format == Frames::Png {
@@ -826,6 +838,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
                 cached_bytes.extend_from_slice(bytes);
             }
         }
+        crate::trace::span("video", "write", writing, writing.elapsed());
         write_ms.push(ms(writing));
         drop(rows);
         buffer.unmap();
@@ -970,8 +983,10 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
                 drain_one(&s.gpu.device, item, save, &mut cached_bytes, &mut stream, &mut writing_stills, wait_ms, convert_ms, stills_ms, write_ms)?;
             }
             cached_frames += 1;
+            crate::trace::instant("video", "frame:cached", Instant::now());
             let writing = Instant::now();
             stream.write_all(&cached_bytes)?;
+            crate::trace::span("video", "write_cached", writing, writing.elapsed());
             write_ms.push(ms(writing));
             eprintln!("{}", serde_json::json!({"event":"video_progress", "frames":frame + 1, "total":frames}));
             continue;
@@ -987,6 +1002,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
             for _ in 0..WARM_UP {
                 draw_with(&mut s, &eye, t, mat_seconds, 1, lineup_flash);
             }
+            crate::trace::span("video", "warmup", warming, warming.elapsed());
             setup.push(StageTime { stage: "warmup: GPU pipeline warm-up draws".into(), ms: ms(warming) });
         }
         let recording = Instant::now();
@@ -1025,6 +1041,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
             let mapped = mapped.clone();
             buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| { let _ = mapped.send(result); });
         }
+        crate::trace::span("video", "record", recording, recording.elapsed());
         record_ms.push(ms(recording));
         pending.push_back((frame, slot, submitted, aiming));
         if pending.len() >= AHEAD

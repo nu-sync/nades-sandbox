@@ -40,6 +40,7 @@ mod bench;
 mod camera;
 mod clock;
 mod offscreen;
+mod trace;
 mod collider;
 #[cfg(feature = "gui")]
 mod control;
@@ -121,6 +122,7 @@ struct Args {
     render: Option<PathBuf>,
     bench_offscreen: Option<usize>,
     gpu_timings: bool,
+    trace: Option<PathBuf>,
     setpos: Option<[f32; 3]>,
     setang: Option<[f32; 2]>,
     eye: Option<f32>,
@@ -289,6 +291,7 @@ fn args() -> Result<Args> {
             "--render" => args.render = Some(it.next().context("--render needs a file")?.into()),
             "--bench-offscreen" => args.bench_offscreen = Some(it.next().and_then(|n| n.parse().ok()).filter(|&n| n > WARM_UP_FRAMES).context("--bench-offscreen needs a count above 30")?),
             "--gpu-timings" => args.gpu_timings = true,
+            "--trace" => args.trace = Some(it.next().context("--trace needs an output .json file")?.into()),
             "--setpos" => args.setpos = Some(numbers::<3>(it.next(), "--setpos")?),
             "--setang" => args.setang = Some(numbers::<2>(it.next(), "--setang")?),
             "--eye" => args.eye = Some(numbers::<1>(it.next(), "--eye")?[0]),
@@ -320,6 +323,9 @@ fn main() {
     let ran = run();
     // the trees this run built are kept on disk for the next (assets::cached)
     assets::finish_writes();
+    if let Err(err) = trace::flush() {
+        eprintln!("nades-sandbox: {err:#}");
+    }
     if let Err(failure) = ran {
         eprintln!("nades-sandbox: {failure:#}");
         std::process::exit(1);
@@ -330,6 +336,9 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = args()?;
+    if let Some(path) = &args.trace {
+        trace::init(path.clone(), Instant::now());
+    }
     if args.software {
         nades_render::set_force_software(true);
     }
@@ -1838,6 +1847,7 @@ impl Laps {
 
     fn lap(&mut self, part: &'static str) {
         let now = Instant::now();
+        crate::trace::span("frame", part, self.last, now.saturating_duration_since(self.last));
         self.parts.push((part, (now - self.last).as_secs_f64() * 1e3));
         self.last = now;
     }
