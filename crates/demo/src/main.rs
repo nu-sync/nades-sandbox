@@ -11,14 +11,14 @@ const USAGE: &str = "usage:
   nades-demo list <demo.dem> [--player <name>] [--grenade <kind>] [--round <n>] [--json]
   nades-demo scene <demo.dem> --throw <n> [--before <seconds>] [--after <seconds>] [--out <scene.json>]
   nades-demo rounds <demo.dem> [--json]
-  nades-demo round <demo.dem> --round <n> [--at <sec> [--before <sec>] [--after <sec>]] [--from <sec> --to <sec>] [--out <scene.json>]
+  nades-demo round <demo.dem> --round <n> [--at <sec> [--before <sec>] [--after <sec>]] [--from <sec> --to <sec>] [--spectate <player>] [--out <scene.json>]
 
 list prints every grenade thrown: its number, round and time, who threw it, and where it went off.
 scene writes throw <n> as a scene file (to standard output without --out): the throw, and its player's track from
 --before seconds (5) before the grenade leaves the hand until --after seconds (5) after it goes off.
 rounds lists every round's duration, score, winner/reason, utility counts, kills, and bomb plant time.
 round writes round <n> (or a time window inside it, in seconds since freeze-end) as a Scene v3 file with all
-overlapping throws, all 10 players' tracks, the bomb timeline, and round metadata.";
+overlapping throws, all 10 players' tracks (16 Hz, or 64 Hz for --spectate <player>), the bomb timeline, and round metadata.";
 
 fn format_mmss(seconds: f64) -> String {
     let neg = seconds < 0.0;
@@ -47,6 +47,7 @@ fn main() -> Result<()> {
     let mut at: Option<f64> = None;
     let mut from: Option<f64> = None;
     let mut to: Option<f64> = None;
+    let mut spectate: Option<String> = None;
     let mut out = None::<PathBuf>;
 
     while let Some(flag) = args.next() {
@@ -62,6 +63,7 @@ fn main() -> Result<()> {
             "--at" => at = Some(value()?.parse::<f64>().ok().filter(|s| s.is_finite() && (-30.0..=200.0).contains(s)).context("--at needs a round time in seconds (-30 to 200)")?),
             "--from" => from = Some(value()?.parse::<f64>().ok().filter(|s| s.is_finite() && (-30.0..=200.0).contains(s)).context("--from needs a round time in seconds (-30 to 200)")?),
             "--to" => to = Some(value()?.parse::<f64>().ok().filter(|s| s.is_finite() && (-30.0..=200.0).contains(s)).context("--to needs a round time in seconds (-30 to 200)")?),
+            "--spectate" => spectate = Some(value()?),
             "--out" => out = Some(value()?.into()),
             _ => bail!("unknown argument {flag}\n{USAGE}"),
         }
@@ -196,7 +198,7 @@ fn main() -> Result<()> {
                 (None, None, None) => RoundWindow::Full,
                 _ => bail!("--from and --to must be given together\n{USAGE}"),
             };
-            let (scene, report) = demo.round_scene(round_num, window)?;
+            let (scene, report) = demo.round_scene_with_spectate(round_num, window, spectate.as_deref())?;
             let text = scene_text(&scene);
             let meta = scene.round.as_ref();
             let score_info = meta
@@ -217,6 +219,9 @@ fn main() -> Result<()> {
                 scene.kills.len(),
                 scene.shots.len()
             );
+            if let (Some(name), Some(count)) = (&report.spectate_player, report.spectate_samples) {
+                eprintln!("spectate: {name} ({count} samples at high rate)");
+            }
             let peak = report.peak_scene_t.map(|p| format!(", peak at scene t={p:.2} s")).unwrap_or_default();
             eprintln!(
                 "window: scene t={:.2}..{:.2} s (round {}..{}){}",

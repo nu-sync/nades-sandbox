@@ -1348,9 +1348,143 @@ impl Scene {
     pub fn last_start(&self) -> f64 {
         self.throws.iter().map(|t| t.start).fold(0.0, f64::max)
     }
+
+    /// Resolves `target` (zero-based index or player name) to an index in [`Scene::players`].
+    pub fn resolve_player(&self, target: &PlayerRef) -> Result<usize, ControlError> {
+        resolve_player_in(&self.players, target)
+    }
+
+    /// Resolves a CLI / user-facing player string (`<name|idx>`) to an index in [`Scene::players`].
+    /// Checks exact name match (including numeric names like `"910"`) before numeric index parsing,
+    /// then falls back to unique case-insensitive substring match.
+    pub fn resolve_player_str(&self, raw: &str) -> Result<usize, ControlError> {
+        resolve_player_str_in(&self.players, raw)
+    }
+
+    /// Convenience lookup returning `Some(idx)` when `target` resolves cleanly in [`Scene::players`].
+    pub fn find_player(&self, target: &PlayerRef) -> Option<usize> {
+        self.resolve_player(target).ok()
+    }
 }
 
-/// The views of a throw the app can show, beside the free camera.
+/// Identifies a player in [`Scene::players`] either by zero-based index or by player name
+/// (exact match, case-insensitive exact match, or unique case-insensitive substring match).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PlayerRef {
+    Index(usize),
+    Name(String),
+}
+
+impl std::fmt::Display for PlayerRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlayerRef::Index(i) => write!(f, "{i}"),
+            PlayerRef::Name(s) => f.write_str(s),
+        }
+    }
+}
+
+fn format_available_players(players: &[ScenePlayer]) -> String {
+    if players.is_empty() {
+        return "none".to_string();
+    }
+    players
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("{i}:{}", p.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolves `target` against `players` to a zero-based index.
+pub fn resolve_player_in(players: &[ScenePlayer], target: &PlayerRef) -> Result<usize, ControlError> {
+    let invalid = |message: String| ControlError::new("invalid_player", message, false);
+    if players.is_empty() {
+        return Err(invalid("The scene has no `players` to spectate.".into()));
+    }
+    match target {
+        PlayerRef::Index(idx) => {
+            if *idx < players.len() {
+                Ok(*idx)
+            } else {
+                Err(invalid(format!(
+                    "Player index {idx} is out of range (scene has {} players: {}).",
+                    players.len(),
+                    format_available_players(players)
+                )))
+            }
+        }
+        PlayerRef::Name(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 64 {
+                return Err(invalid("A spectated player's name must be 1–64 non-whitespace characters.".into()));
+            }
+            if let Some(idx) = players.iter().position(|p| p.name == trimmed) {
+                return Ok(idx);
+            }
+            let exact_ci: Vec<usize> = players
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| p.name.eq_ignore_ascii_case(trimmed).then_some(i))
+                .collect();
+            if exact_ci.len() == 1 {
+                return Ok(exact_ci[0]);
+            }
+            let needle = trimmed.to_lowercase();
+            let substr: Vec<usize> = players
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| p.name.to_lowercase().contains(&needle).then_some(i))
+                .collect();
+            match substr.as_slice() {
+                [only] => Ok(*only),
+                [] => Err(invalid(format!(
+                    "No player matching {trimmed:?} in scene (available: {}).",
+                    format_available_players(players)
+                ))),
+                many => {
+                    let names: Vec<&str> = many.iter().map(|&i| players[i].name.as_str()).collect();
+                    Err(invalid(format!(
+                        "Player {trimmed:?} is ambiguous (matches: {}); use a more specific name or index.",
+                        names.join(", ")
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a CLI string (`<name|idx>`) against `players`: checks exact name match first (supporting
+/// numeric player tags such as `"910"`), then numeric index parsing (so `"1"` does not accidentally
+/// substring-match `"s1mple"`), then unique case-insensitive substring match.
+pub fn resolve_player_str_in(players: &[ScenePlayer], raw: &str) -> Result<usize, ControlError> {
+    let invalid = |message: String| ControlError::new("invalid_player", message, false);
+    if players.is_empty() {
+        return Err(invalid("The scene has no `players` to spectate.".into()));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("A spectated player's name or index cannot be empty.".into()));
+    }
+    if let Some(idx) = players.iter().position(|p| p.name == trimmed) {
+        return Ok(idx);
+    }
+    let exact_ci: Vec<usize> = players
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.name.eq_ignore_ascii_case(trimmed).then_some(i))
+        .collect();
+    if exact_ci.len() == 1 {
+        return Ok(exact_ci[0]);
+    }
+    if let Ok(idx) = trimmed.parse::<usize>() {
+        return resolve_player_in(players, &PlayerRef::Index(idx));
+    }
+    resolve_player_in(players, &PlayerRef::Name(trimmed.to_string()))
+}
+
+/// The views of a throw or player the app can show, beside the free camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewName {
@@ -1365,10 +1499,12 @@ pub enum ViewName {
     Orbit,
     /// The tracked player's eye, moving as they did; the thrower's where the throw has no track.
     Player,
+    /// First-person spectator POV of a world player in `scene.players`.
+    Spectate,
 }
 
 impl ViewName {
-    pub const ALL: [ViewName; 5] = [ViewName::Free, ViewName::Thrower, ViewName::Follow, ViewName::Orbit, ViewName::Player];
+    pub const ALL: [ViewName; 6] = [ViewName::Free, ViewName::Thrower, ViewName::Follow, ViewName::Orbit, ViewName::Player, ViewName::Spectate];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -1377,6 +1513,7 @@ impl ViewName {
             ViewName::Follow => "follow",
             ViewName::Orbit => "orbit",
             ViewName::Player => "player",
+            ViewName::Spectate => "spectate",
         }
     }
 
@@ -1710,7 +1847,6 @@ mod tests {
         };
         assert_eq!(bad_round.validated().unwrap_err().code, "invalid_scene");
     }
-
     #[test]
     fn scene_v3_kills_and_shots_validate_and_roundtrip() {
         let mut scene = Scene::new("de_mirage");
@@ -1968,5 +2104,51 @@ mod tests {
             ..Scene::new("de_inferno")
         };
         assert_eq!(bad_defuse_rem.validated().unwrap_err().code, "invalid_scene");
+    }
+
+    #[test]
+    fn player_ref_resolves_by_index_exact_name_numeric_tag_and_substring() {
+        let mk = |name: &str, side: Side| ScenePlayer {
+            name: name.into(),
+            side,
+            samples: vec![WorldPlayerSample { t: 0.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, alive: true, health: 100, flashed: 0.0, weapon: None, primary_weapon: None, utility: PlayerUtility::default() }],
+        };
+        let scene = Scene {
+            players: vec![
+                mk("s1mple", Side::T),
+                mk("donk", Side::T),
+                mk("910", Side::Ct),
+                mk("m0NESY", Side::Ct),
+                mk("NiKo", Side::Ct),
+                mk("niKolas", Side::T),
+            ],
+            ..Scene::new("de_mirage")
+        };
+        // Serde untagged round-trip for Index and Name
+        assert_eq!(serde_json::from_str::<PlayerRef>("2").unwrap(), PlayerRef::Index(2));
+        assert_eq!(serde_json::from_str::<PlayerRef>("\"m0NESY\"").unwrap(), PlayerRef::Name("m0NESY".into()));
+        assert_eq!(serde_json::from_str::<PlayerRef>("\"910\"").unwrap(), PlayerRef::Name("910".into()));
+        assert_eq!(ViewName::parse("spectate"), Some(ViewName::Spectate));
+        assert_eq!(ViewName::Spectate.name(), "spectate");
+
+        // PlayerRef resolution
+        assert_eq!(scene.resolve_player(&PlayerRef::Index(3)).unwrap(), 3);
+        assert_eq!(scene.resolve_player(&PlayerRef::Name("m0NESY".into())).unwrap(), 3);
+        assert_eq!(scene.resolve_player(&PlayerRef::Name("m0nesy".into())).unwrap(), 3);
+        assert_eq!(scene.resolve_player(&PlayerRef::Name("nesy".into())).unwrap(), 3);
+        assert_eq!(scene.resolve_player(&PlayerRef::Name("910".into())).unwrap(), 2);
+        // Exact case-insensitive match wins over longer substring ("NiKo" vs "niKolas")
+        assert_eq!(scene.resolve_player(&PlayerRef::Name("niko".into())).unwrap(), 4);
+        // Ambiguous substring fails cleanly
+        assert_eq!(scene.resolve_player(&PlayerRef::Name("nik".into())).unwrap_err().code, "invalid_player");
+        assert_eq!(scene.resolve_player(&PlayerRef::Index(9)).unwrap_err().code, "invalid_player");
+        assert_eq!(scene.resolve_player(&PlayerRef::Name("nobody".into())).unwrap_err().code, "invalid_player");
+
+        // CLI string resolution: "1" picks index 1 (donk), NOT substring "s1mple"; "910" picks player "910"
+        assert_eq!(scene.resolve_player_str("1").unwrap(), 1);
+        assert_eq!(scene.resolve_player_str("910").unwrap(), 2);
+        assert_eq!(scene.resolve_player_str("m0n").unwrap(), 3);
+        assert_eq!(scene.resolve_player_str("99").unwrap_err().code, "invalid_player");
+        assert_eq!(Scene::new("de_mirage").resolve_player_str("0").unwrap_err().code, "invalid_player");
     }
 }

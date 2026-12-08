@@ -58,12 +58,15 @@ pub struct SceneShot {
     /// Seconds on the scene's clock.
     #[serde(default)]
     pub time_seconds: f64,
-    /// thrower, follow or orbit (the default) of `throw`; ignored when a camera is given.
+    /// thrower, follow, orbit, player or spectate (the default is orbit of `throw`); ignored when a camera is given.
     #[serde(default)]
     pub view: Option<nades_control::scene::ViewName>,
     /// The throw the view is of (its index; the first by default).
     #[serde(default)]
     pub throw: Option<usize>,
+    /// Player in `scene.players` to spectate from first person (zero-based index or name).
+    #[serde(default)]
+    pub spectate: Option<nades_control::scene::PlayerRef>,
     /// Draw the throws' flight paths (off by default).
     #[serde(default)]
     pub arcs: bool,
@@ -869,6 +872,12 @@ impl Backend {
                 if scene.throws.is_empty() && scene.players.is_empty() {
                     return Err(error("invalid_render", "frame_active needs at least one throw or player in the scene.", false));
                 }
+            } else if camera.is_none() && (shot.spectate.is_some() || shot.view == Some(nades_control::scene::ViewName::Spectate)) {
+                let target = shot.spectate.clone().unwrap_or(nades_control::scene::PlayerRef::Index(0));
+                let idx = scene.resolve_player(&target)?;
+                if scene.players[idx].samples.is_empty() {
+                    return Err(error("invalid_render", "The spectated player has no samples.", false));
+                }
             } else {
                 if camera.is_none() && shot.throw.is_some_and(|k| k >= scene.throws.len()) {
                     return Err(error("invalid_throw", format!("The scene has {} throws.", scene.throws.len()), false));
@@ -929,6 +938,9 @@ impl Backend {
             }
             if let Some(k) = shot.throw {
                 command.args(["--throw", &k.to_string()]);
+            }
+            if let Some(player) = &shot.spectate {
+                command.args(["--spectate", &player.to_string()]);
             }
             if shot.arcs {
                 command.arg("--arcs");
@@ -1773,7 +1785,7 @@ for line in sys.stdin:
         let shot = |map: &str, throws: usize, throw: Option<usize>| {
             let throw_input = nades_control::scene::ThrowInput::from(nades_control::scene::SceneThrow::new(nades_control::scene::Grenade::Smoke, [0.0; 3], 0.0, 0.0));
             let scene = nades_control::scene::SceneInput { format: None, version: None, map: map.into(), throws: vec![throw_input; throws], players: Vec::new(), bomb: Vec::new(), round: None, kills: Vec::new(), shots: Vec::new() };
-            Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, arcs: false, tactical: false, flash_hold_seconds: None, show_players: None, xray_players: None, show_hud: None, show_tracers: None, show_weapons: None, show_roster: None, frame_active: false })
+            Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, spectate: None, arcs: false, tactical: false, flash_hold_seconds: None, show_players: None, xray_players: None, show_hud: None, show_tracers: None, show_weapons: None, show_roster: None, frame_active: false })
         };
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_mirage", 1, None), None).await.unwrap_err().code, "invalid_render");
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_cache", 0, None), None).await.unwrap_err().code, "invalid_render");

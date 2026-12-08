@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::scene::{Scene, ViewName};
+use crate::scene::{PlayerRef, Scene, ViewName};
 use crate::{CameraPose, ControlError};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -53,12 +53,15 @@ pub struct VideoRequest {
     /// Ordered poses for a moving camera; mutually exclusive with camera.
     #[serde(default)]
     pub camera_keyframes: Vec<CameraKeyframe>,
-    /// Without a camera: thrower, follow (the default) or orbit, of `throw`.
+    /// Without a camera: thrower, follow (the default), orbit, player or spectate.
     #[serde(default)]
     pub view: Option<ViewName>,
     /// The throw the view is of (its index; the first by default).
     #[serde(default)]
     pub throw: Option<usize>,
+    /// The player in `scene.players` to spectate from first person (by index or name), when not using `shot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectate: Option<PlayerRef>,
     /// A scripted camera: moves played one after another from the clip's start, the scene's clock running with them
     /// (e.g. follow the throw to its detonation, then orbit 360° around what it left). Exclusive of camera, keyframes
     /// and view. With none of them, the clip is the lineup video of the first throw (`{"move": "lineup"}`).
@@ -366,6 +369,14 @@ pub enum ShotMove {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         until_aim: bool,
     },
+    /// First-person spectator POV attached to a world player in `scene.players` (by zero-based index or player name),
+    /// with automatic self-culling, crosshair, and held weapon viewmodel. Lasts `seconds` when given, else until the
+    /// player's track ends.
+    Spectate {
+        player: PlayerRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<f64>,
+    },
 }
 
 fn radius() -> f64 {
@@ -411,7 +422,7 @@ impl ShotMove {
             | ShotMove::Orbit { throw, .. }
             | ShotMove::Thrower { throw, .. }
             | ShotMove::Player { throw, .. } => Some(*throw),
-            ShotMove::OrbitPoint { .. } | ShotMove::Overview { .. } | ShotMove::Hold { .. } => None,
+            ShotMove::OrbitPoint { .. } | ShotMove::Overview { .. } | ShotMove::Hold { .. } | ShotMove::Spectate { .. } => None,
         }
     }
 
@@ -419,7 +430,7 @@ impl ShotMove {
     pub fn seconds(&self) -> Option<f64> {
         match self {
             ShotMove::Follow { .. } | ShotMove::Player { .. } => None,
-            ShotMove::Lineup { seconds, .. } => *seconds,
+            ShotMove::Lineup { seconds, .. } | ShotMove::Spectate { seconds, .. } => *seconds,
             ShotMove::Orbit { seconds, .. }
             | ShotMove::OrbitPoint { seconds, .. }
             | ShotMove::Overview { seconds, .. }
@@ -450,9 +461,23 @@ impl VideoRequest {
         self.show_players.unwrap_or(!self.scene.players.is_empty())
     }
 
-    /// Whether X-ray player outlines should be drawn (defaults to `tactical`).
+    /// Whether every camera move in this request is a first-person spectator POV.
+    pub fn is_spectate_only(&self) -> bool {
+        self.view == Some(ViewName::Spectate)
+            || self.spectate.is_some()
+            || (!self.shot.is_empty() && self.shot.iter().all(|m| matches!(m, ShotMove::Spectate { .. })))
+    }
+
+    /// Whether X-ray player outlines should be drawn for a given frame (`xray_players` if explicitly set,
+    /// else `false` while spectating for honest sightline checks, otherwise `tactical`).
+    pub fn xray_for_spectate(&self, spectating: bool) -> bool {
+        self.xray_players.unwrap_or(self.tactical && !spectating)
+    }
+
+    /// Whether X-ray player outlines should be drawn (defaults to `false` for pure spectator POV requests,
+    /// otherwise `tactical`).
     pub fn xray_players_enabled(&self) -> bool {
-        self.xray_players.unwrap_or(self.tactical)
+        self.xray_for_spectate(self.is_spectate_only())
     }
 
     /// Whether the round HUD overlay should be drawn (defaults to `tactical || scene.round.is_some() || !scene.kills.is_empty()`).
@@ -478,17 +503,19 @@ impl VideoRequest {
     pub fn validated(mut self) -> Result<Self, ControlError> {
         let invalid = |message: &str| ControlError::new("invalid_video", message, false);
         self.scene = self.scene.validated()?;
+        let spectate_mode = self.spectate.is_some() || self.view == Some(ViewName::Spectate);
         if self.throw.is_some_and(|k| k >= self.scene.throws.len())
             || (self.camera.is_none()
                 && self.camera_keyframes.is_empty()
                 && self.shot.is_empty()
+                && !spectate_mode
                 && self.scene.throws.is_empty())
         {
             return Err(invalid("Name a throw of the scene for the view, or give a camera."));
         }
         if !self.shot.is_empty() {
-            if self.camera.is_some() || !self.camera_keyframes.is_empty() || self.view.is_some() {
-                return Err(invalid("A shot is the whole camera: leave camera, camera_keyframes and view out."));
+            if self.camera.is_some() || !self.camera_keyframes.is_empty() || self.view.is_some() || self.spectate.is_some() {
+                return Err(invalid("A shot is the whole camera: leave camera, camera_keyframes, view and spectate out."));
             }
             for m in &mut self.shot {
                 if m.throw().is_some_and(|k| k >= self.scene.throws.len()) {
@@ -540,11 +567,36 @@ impl VideoRequest {
                     ShotMove::Hold { camera, .. } => *camera = camera.clone().validated()?,
                     ShotMove::Player { throw, .. } if self.scene.throws[*throw].player.is_none() => return Err(invalid("A player move needs a throw with a `player` track.")),
                     ShotMove::Lineup { throw, after_player: true, .. } if self.scene.throws[*throw].player.is_none() => return Err(invalid("A lineup move after a player needs a throw with a `player` track.")),
+                    ShotMove::Spectate { player, .. } => {
+                        let idx = self.scene.resolve_player(player).map_err(|e| invalid(&e.message))?;
+                        if self.scene.players[idx].samples.is_empty() {
+                            return Err(invalid("A spectate move needs a player with at least one sample."));
+                        }
+                    }
                     _ => {}
                 }
             }
             if self.shot.iter().filter_map(ShotMove::seconds).sum::<f64>() > 60.0 {
                 return Err(invalid("A shot lasts at most 60 seconds."));
+            }
+        } else if spectate_mode {
+            if self.camera.is_some() || !self.camera_keyframes.is_empty() {
+                return Err(invalid("Choose spectate or a fixed/keyframed camera, not both."));
+            }
+            if self.view.is_some_and(|v| v != ViewName::Spectate) {
+                return Err(invalid("`spectate` can only be combined with `view: \"spectate\"` (or omit `view`)."));
+            }
+            let target = self.spectate.clone().unwrap_or(PlayerRef::Index(0));
+            let idx = self.scene.resolve_player(&target).map_err(|e| invalid(&e.message))?;
+            if self.scene.players[idx].samples.is_empty() {
+                return Err(invalid("Spectate needs a player with at least one sample."));
+            }
+            self.spectate = Some(target);
+            self.view = Some(ViewName::Spectate);
+            if self.end_seconds.is_none() {
+                self.shot = vec![ShotMove::Spectate { player: PlayerRef::Index(idx), seconds: None }];
+                self.view = None;
+                self.spectate = None;
             }
         } else if self.camera.is_none() && self.camera_keyframes.is_empty() && self.view.is_none() && !self.scene.throws.is_empty() {
             self.shot = vec![ShotMove::Lineup { throw: self.throw.unwrap_or(0), seconds: None, after_player: false }];
@@ -709,6 +761,7 @@ mod tests {
             ],
             view: None,
             throw: None,
+            spectate: None,
             shot: Vec::new(),
             arcs: false,
             samples: None,
@@ -949,5 +1002,96 @@ mod tests {
         assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview"}], "flash_hold_seconds": -0.1})), "invalid_video");
 
         let _ = schemars::schema_for!(VideoRequest);
+    }
+
+    #[test]
+    fn spectate_shot_and_view_validate_and_default_xray_off() {
+        let scene = serde_json::json!({
+            "map": "de_mirage",
+            "players": [
+                {"name": "m0NESY", "side": "ct", "samples": [
+                    {"t": 0.0, "feet": [0, 0, 0], "pitch": 0, "yaw": 0, "weapon": "awp"},
+                    {"t": 8.0, "feet": [100, 0, 0], "pitch": 0, "yaw": 45, "weapon": "awp"}
+                ]},
+                {"name": "empty", "side": "t", "samples": []}
+            ],
+            "round": {"number": 17, "clock_offset": 60.0}
+        });
+
+        // ShotMove::Spectate by name, tactical=true defaults xray to false for honest sightlines
+        let by_name = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "shot": [{"move": "spectate", "player": "m0NESY", "seconds": 6.0}],
+            "tactical": true
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(by_name.shot[0], ShotMove::Spectate { player: PlayerRef::Name("m0NESY".into()), seconds: Some(6.0) });
+        assert!(by_name.is_spectate_only());
+        assert!(!by_name.xray_players_enabled());
+        assert!(by_name.show_players_enabled());
+        assert!(by_name.show_hud_enabled());
+
+        // Explicit xray_players: true overrides default
+        let with_xray = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "shot": [{"move": "spectate", "player": 0}],
+            "tactical": true,
+            "xray_players": true
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(with_xray.shot[0], ShotMove::Spectate { player: PlayerRef::Index(0), seconds: None });
+        assert!(with_xray.xray_players_enabled());
+        assert!(with_xray.xray_for_spectate(true));
+
+        // Mixed Overview + Spectate keeps overview xray on and spectate xray off when xray_players is omitted
+        let mixed = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "shot": [{"move": "overview", "seconds": 4.0}, {"move": "spectate", "player": "m0n", "seconds": 4.0}],
+            "tactical": true
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert!(!mixed.is_spectate_only());
+        assert!(mixed.xray_for_spectate(false));
+        assert!(!mixed.xray_for_spectate(true));
+
+        // Top-level `spectate` field works without `end_seconds` (promoted to ShotMove::Spectate) and with `end_seconds`
+        let top_auto = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "spectate": "m0NESY",
+            "tactical": true
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(top_auto.shot, [ShotMove::Spectate { player: PlayerRef::Index(0), seconds: None }]);
+        assert!(!top_auto.xray_players_enabled());
+
+        let top_timed = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "spectate": "m0NESY",
+            "start_seconds": 1.0,
+            "end_seconds": 5.0,
+            "tactical": true
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(top_timed.view, Some(ViewName::Spectate));
+        assert_eq!(top_timed.spectate, Some(PlayerRef::Name("m0NESY".into())));
+        assert!(!top_timed.xray_players_enabled());
+
+        // Validation rejections: unknown player, empty samples, negative/excess seconds, ambiguous camera+spectate
+        let bad = |val: serde_json::Value| serde_json::from_value::<VideoRequest>(val).unwrap().validated().unwrap_err().code;
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "spectate", "player": "nobody"}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "spectate", "player": 1}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "spectate", "player": 0, "seconds": 0.0}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "spectate", "player": 0, "seconds": 61.0}]})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "spectate": 0, "view": "orbit", "end_seconds": 4.0})), "invalid_video");
     }
 }

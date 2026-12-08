@@ -229,7 +229,7 @@ impl SceneState {
         self.orbit = None;
         let Some((t, b)) = self.viewed().map(|(t, b)| (t.start, b.clone())) else { return };
         match view {
-            ViewName::Free => {}
+            ViewName::Free | ViewName::Spectate => {}
             ViewName::Thrower => {
                 self.time = t + b.path.release.t;
                 self.playing = false;
