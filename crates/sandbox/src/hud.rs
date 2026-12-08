@@ -2,7 +2,7 @@
 //! mouse buttons. A key held is light with dark letters, a key up a dim box. A demo records no keys: the direction
 //! keys are the way the player moves against their view (`nades-demo`).
 
-use nades_control::scene::{Input, RoundMeta, ScenePlayer, Side};
+use nades_control::scene::{BombSample, BombState, Input, RoundMeta, ScenePlayer, Side, bomb_at};
 use nades_render::hud::{Rect, text, text_width};
 
 pub const T_COLOR: [u8; 3] = [245, 175, 55];
@@ -10,6 +10,8 @@ pub const CT_COLOR: [u8; 3] = [85, 165, 250];
 const T_TEXT: [u8; 3] = [255, 210, 115];
 const CT_TEXT: [u8; 3] = [150, 205, 255];
 const BOMB_RED: [u8; 3] = [245, 70, 65];
+const DEFUSED_COLOR: [u8; 3] = [80, 220, 145];
+const EXPLODED_COLOR: [u8; 3] = [245, 145, 55];
 const WHITE: [u8; 3] = [240, 240, 240];
 const MUTED: [u8; 3] = [145, 152, 165];
 const PILL_BG: [u8; 3] = [10, 12, 16];
@@ -69,9 +71,10 @@ fn format_clock(seconds: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
-/// Top-center compact round HUD pill: round number, live round / bomb countdown clock, and T vs CT scores/alive counts.
-pub fn round_pill(out: &mut Vec<Rect>, round: Option<&RoundMeta>, players: &[ScenePlayer], t: f64, size: (u32, u32)) {
-    if round.is_none() && players.is_empty() {
+/// Top-center compact round HUD pill: round number, live round / bomb countdown clock (or `DEFUSED` / `EXPLODED`
+/// status from `bomb` at `t`), and T vs CT scores/alive counts.
+pub fn round_pill(out: &mut Vec<Rect>, round: Option<&RoundMeta>, players: &[ScenePlayer], bomb: &[BombSample], t: f64, size: (u32, u32)) {
+    if round.is_none() && players.is_empty() && bomb.is_empty() {
         return;
     }
     let (mut t_alive, mut ct_alive) = (0u32, 0u32);
@@ -110,28 +113,41 @@ pub fn round_pill(out: &mut Vec<Rect>, round: Option<&RoundMeta>, players: &[Sce
         (None, None, None) => None,
     };
 
-    let (center_text, center_color, bomb_active) = if let Some(r) = round {
-        let prefix = r.number.map(|n| format!("R{n}  ")).unwrap_or_default();
-        if let Some(bomb_rem) = r.bomb_remaining(t) {
-            let pulse = 0.5 + 0.5 * (t * std::f64::consts::TAU * 1.5).sin() as f32;
-            let col = [
-                (225.0 + 30.0 * pulse).round() as u8,
-                (55.0 + 55.0 * pulse).round() as u8,
-                (50.0 + 45.0 * pulse).round() as u8,
-            ];
-            (format!("{prefix}BOMB {}", format_clock(bomb_rem)), col, true)
-        } else {
-            (format!("{prefix}{}", format_clock(r.round_remaining(t))), WHITE, false)
+    let bomb_state = bomb_at(bomb, t).map(|b| b.state);
+    let (center_text, center_color, center_accent) = match bomb_state {
+        Some(BombState::Defused) => {
+            let prefix = round.and_then(|r| r.number).map(|n| format!("R{n}  ")).unwrap_or_default();
+            (format!("{prefix}DEFUSED"), DEFUSED_COLOR, DEFUSED_COLOR)
         }
-    } else {
-        (format!("{:.1}S", t.max(0.0)), WHITE, false)
+        Some(BombState::Exploded) => {
+            let prefix = round.and_then(|r| r.number).map(|n| format!("R{n}  ")).unwrap_or_default();
+            (format!("{prefix}EXPLODED"), EXPLODED_COLOR, EXPLODED_COLOR)
+        }
+        _ => {
+            if let Some(r) = round {
+                let prefix = r.number.map(|n| format!("R{n}  ")).unwrap_or_default();
+                if let Some(bomb_rem) = r.bomb_remaining(t) {
+                    let pulse = 0.5 + 0.5 * (t * std::f64::consts::TAU * 1.5).sin() as f32;
+                    let col = [
+                        (225.0 + 30.0 * pulse).round() as u8,
+                        (55.0 + 55.0 * pulse).round() as u8,
+                        (50.0 + 45.0 * pulse).round() as u8,
+                    ];
+                    (format!("{prefix}BOMB {}", format_clock(bomb_rem)), col, BOMB_RED)
+                } else {
+                    (format!("{prefix}{}", format_clock(r.round_remaining(t))), WHITE, [80, 86, 98])
+                }
+            } else {
+                (format!("{:.1}S", t.max(0.0)), WHITE, [80, 86, 98])
+            }
+        }
     };
 
     let mut segments: Vec<(String, [u8; 3], [u8; 3])> = Vec::with_capacity(3);
     if let Some(tp) = t_part {
         segments.push((tp, T_COLOR, T_COLOR));
     }
-    segments.push((center_text, center_color, if bomb_active { BOMB_RED } else { [80, 86, 98] }));
+    segments.push((center_text, center_color, center_accent));
     if let Some(cp) = ct_part {
         segments.push((cp, CT_COLOR, CT_COLOR));
     }
@@ -327,7 +343,7 @@ mod tests {
             label: Some("Nuke Outside Split".into()),
         };
         let mut rects = Vec::new();
-        round_pill(&mut rects, Some(&round), &[], 25.0, size);
+        round_pill(&mut rects, Some(&round), &[], &[], 25.0, size);
         assert!(!rects.is_empty());
         assert!(rects.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
 
@@ -350,5 +366,44 @@ mod tests {
         caption(&mut cap, round.label.as_deref().unwrap(), size);
         assert!(!cap.is_empty());
         assert!(cap.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
+    }
+
+    #[test]
+    fn round_pill_reflects_defused_and_exploded_bomb_states() {
+        let size = (1280, 720);
+        let round = RoundMeta {
+            number: Some(6),
+            clock_offset: 80.0,
+            round_time: 115.0,
+            bomb_planted_at: Some(-5.0),
+            bomb_timer: 40.0,
+            t_score: Some(0),
+            ct_score: Some(5),
+            t_team: Some("Spirit".into()),
+            ct_team: Some("Nemiga".into()),
+            label: None,
+        };
+        let sample = |t: f64, state: BombState| BombSample { t, pos: [0.0; 3], state, carrier: None, site: Some("A".into()) };
+        let bomb = vec![sample(0.0, BombState::Planted), sample(10.0, BombState::Defused), sample(36.0, BombState::Exploded)];
+
+        // While planted: red countdown accent is active.
+        let mut planted = Vec::new();
+        round_pill(&mut planted, Some(&round), &[], &bomb, 5.0, size);
+        assert!(planted.iter().any(|r| r.color == BOMB_RED));
+        assert!(!planted.iter().any(|r| r.color == DEFUSED_COLOR));
+
+        // After defuse: displays DEFUSED with green/CT tint instead of red BOMB countdown.
+        let mut defused = Vec::new();
+        round_pill(&mut defused, Some(&round), &[], &bomb, 12.0, size);
+        assert!(defused.iter().any(|r| r.color == DEFUSED_COLOR));
+        assert!(!defused.iter().any(|r| r.color == BOMB_RED));
+        assert!(defused.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
+
+        // After explosion: stops red BOMB countdown and shows EXPLODED status.
+        let mut exploded = Vec::new();
+        round_pill(&mut exploded, Some(&round), &[], &bomb, 38.0, size);
+        assert!(exploded.iter().any(|r| r.color == EXPLODED_COLOR));
+        assert!(!exploded.iter().any(|r| r.color == BOMB_RED));
+        assert!(exploded.iter().all(|r| r.at[0] >= 0.0 && r.at[1] >= 0.0 && r.at[2] <= 1280.0 && r.at[3] <= 720.0));
     }
 }

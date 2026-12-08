@@ -56,8 +56,8 @@ impl Shot {
                 _ => None,
             };
             let overview = match m {
-                ShotMove::Overview { throws, include_players, degrees, start_degrees, height, radius, .. } => {
-                    Some(plan_overview(throws, *include_players, *degrees, *start_degrees, *height, *radius, placed, players, clip_start + at, collider))
+                ShotMove::Overview { throws, include_players, degrees, start_degrees, height, radius, fov, .. } => {
+                    Some(plan_overview(throws, *include_players, *degrees, *start_degrees, *height, *radius, *fov, placed, players, clip_start + at, collider))
                 }
                 _ => None,
             };
@@ -234,7 +234,7 @@ pub fn frame_active_camera(placed: &[Placed], players: &[ScenePlayer], t: f64, c
             (t >= b.releases_at(*start) && local <= b.stage.duration).then_some(k)
         })
         .collect();
-    let ring = plan_overview(&active_throws, true, 0.0, None, None, None, placed, players, t, collider);
+    let ring = plan_overview(&active_throws, true, 0.0, None, None, None, None, placed, players, t, collider);
     ring.initial(collider)
 }
 
@@ -287,6 +287,7 @@ fn plan_overview(
     start_degrees: Option<f64>,
     height: Option<f64>,
     radius: Option<f64>,
+    fov: Option<f64>,
     placed: &[Placed],
     players: &[ScenePlayer],
     t: f64,
@@ -382,7 +383,7 @@ fn plan_overview(
         height: chosen_h,
         nearest: (min_reach + 60.0).min(chosen_r * 0.5).max(80.0),
         start_degrees: Some(chosen_bearing),
-        fov: vertical_fov(),
+        fov: fov.unwrap_or_else(vertical_fov),
         tactical: true,
     }
 }
@@ -683,7 +684,7 @@ mod tests {
         ];
         let moves = [
             ShotMove::OrbitPoint { focus: [100.0, -50.0, 40.0], radius: 500.0, height: 260.0, seconds: 4.0, degrees: 90.0, start_degrees: Some(0.0), fov: Some(82.0) },
-            ShotMove::Overview { throws: Vec::new(), include_players: true, seconds: 4.0, degrees: 60.0, start_degrees: None, height: None, radius: None },
+            ShotMove::Overview { throws: Vec::new(), include_players: true, seconds: 4.0, degrees: 60.0, start_degrees: None, height: None, radius: None, fov: Some(66.0) },
         ];
         let mut shot = Shot::new(&moves, &[], &players, 0.0, None);
         assert!((shot.seconds() - 8.0).abs() < 1e-9);
@@ -691,6 +692,7 @@ mod tests {
         assert!((c0.fov - 82.0).abs() < 1e-6);
         assert!((c0.eye - DVec3::new(600.0, -50.0, 300.0)).length() < 1e-3, "{c0:?}");
         let c_mid = shot.camera(6.0, &[], None);
+        assert!((c_mid.fov - 66.0).abs() < 1e-6, "overview must honor custom fov: {}", c_mid.fov);
         // Looking roughly toward the players' centroid (0, 50, 32)
         let focus = DVec3::new(0.0, 50.0, 32.0);
         assert!(forward(c_mid.pitch, c_mid.yaw).dot((focus - c_mid.eye).normalize()) > 0.99);

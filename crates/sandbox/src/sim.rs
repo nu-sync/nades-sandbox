@@ -250,14 +250,19 @@ fn simulate_as(t: &SceneThrow, colliders: Option<&Colliders>, toward_sun: Option
     };
     let collider = colliders.map(|c| &c.sight);
     let det = path.detonation;
-    let mut cloud = match (t.grenade, collider) {
-        (Grenade::Smoke, Some(c)) => fill_cloud(&nades_effects::smoke_grid(det.pos, c), det.pos),
-        _ => None,
+    let deploys = t.effect_duration.is_none_or(|d| d > 0.0);
+    let mut cloud = if deploys {
+        match (t.grenade, collider) {
+            (Grenade::Smoke, Some(c)) => fill_cloud(&nades_effects::smoke_grid(det.pos, c), det.pos),
+            _ => None,
+        }
+    } else {
+        None
     };
     if let (Some(c), Some(dur)) = (&mut cloud, t.effect_duration) {
         c.hold_seconds = (dur - 2.5).max(0.5);
     }
-    let mut flames = if t.ignites_ground() {
+    let mut flames = if t.ignites_ground() && deploys {
         match (t.grenade, collider) {
             (Grenade::Molotov, Some(c)) => nades_effects::fire_flames_of(nades_scene::fire::FireKind::Molotov, det.pos, c),
             (Grenade::Incendiary, Some(c)) => nades_effects::fire_flames_of(nades_scene::fire::FireKind::Incendiary, det.pos, c),
@@ -271,7 +276,10 @@ fn simulate_as(t: &SceneThrow, colliders: Option<&Colliders>, toward_sun: Option
             f.end = dur;
         }
     }
-    let stage = build_stage(Simulated { grenade: drawn(t.grenade), thrower: thrower_eye(t), flight: path.points.clone(), release: release.t, detonation: (det.t, det.pos), cloud, flames });
+    let mut stage = build_stage(Simulated { grenade: drawn(t.grenade), thrower: thrower_eye(t), flight: path.points.clone(), release: release.t, detonation: (det.t, det.pos), cloud, flames });
+    if !deploys || (!t.ignites_ground() && drawn(t.grenade).is_fire()) {
+        stage.duration = 0.0;
+    }
     let volume = toward_sun.and_then(|sun| {
         let cloud = stage.cloud.as_ref()?;
         let light = collider.map(|c| voxel_light(cloud, sun, c));
@@ -591,7 +599,7 @@ fn fire_extinguish_local(fire_throw: &Built, fire_start: f64, throws: &[Placed],
     };
     let mut earliest: Option<f64> = None;
     for (s, smoke_start) in throws {
-        if s.throw.grenade != Grenade::Smoke {
+        if s.throw.grenade != Grenade::Smoke || s.throw.effect_duration.is_some_and(|d| d <= 0.0) {
             continue;
         }
         let smoke_det = s.detonates_at(*smoke_start);
@@ -604,6 +612,26 @@ fn fire_extinguish_local(fire_throw: &Built, fire_start: f64, throws: &[Placed],
         }
     }
     earliest
+}
+
+/// Resolves `b`'s stage against dynamic smoke extinguishment in `throws`: suppresses the fire cleanly when
+/// extinguished on impact (`cap_end <= 0.0`), or caps its burn duration otherwise.
+fn resolved_stage<'a>(b: &'a Built, start: f64, throws: &[Placed], collider: Option<&Collider>) -> Cow<'a, Stage> {
+    match fire_extinguish_local(b, start, throws, collider) {
+        Some(cap_end) => {
+            let mut s = b.stage.clone();
+            if cap_end <= 0.0 {
+                s.fire = None;
+                s.duration = 0.0;
+            } else if let Some(fire) = &s.fire {
+                let capped = fire.capped(cap_end);
+                s.duration = capped.lasts();
+                s.fire = Some(capped);
+            }
+            Cow::Owned(s)
+        }
+        None => Cow::Borrowed(&b.stage),
+    }
 }
 
 /// What `throws`, `players` and `bomb` show at `t` on the scene's clock, readied on `map` for a frame from `eye` into
@@ -624,21 +652,7 @@ pub fn show(
     options: FrameOptions,
 ) -> FrameEffects {
     let accumulated = options.accumulated;
-    let stages: Vec<Cow<'_, Stage>> = throws
-        .iter()
-        .map(|(b, start)| match fire_extinguish_local(b, *start, throws, collider) {
-            Some(cap_end) => {
-                let mut s = b.stage.clone();
-                if let Some(fire) = &s.fire {
-                    let capped = fire.capped(cap_end);
-                    s.duration = capped.lasts();
-                    s.fire = Some(capped);
-                }
-                Cow::Owned(s)
-            }
-            None => Cow::Borrowed(&b.stage),
-        })
-        .collect();
+    let stages: Vec<Cow<'_, Stage>> = throws.iter().map(|(b, start)| resolved_stage(b, *start, throws, collider)).collect();
     let moment: Vec<(&Stage, f64)> = throws.iter().zip(&stages).map(|((b, start), stage)| (stage.as_ref(), b.local(*start, t))).collect();
     let marker_moment: Vec<(&Stage, f64)> = moment
         .iter()
@@ -829,8 +843,8 @@ pub fn hud(throws: &[Placed], k: usize, t: f64, size: (u32, u32), crosshair: boo
 /// scenario caption.
 pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32, u32), show_players: bool, show_hud: bool) -> Vec<nades_render::hud::Rect> {
     let mut rects = Vec::new();
-    if show_hud && (scene.round.is_some() || !scene.players.is_empty()) {
-        crate::hud::round_pill(&mut rects, scene.round.as_ref(), &scene.players, t, size);
+    if show_hud && (scene.round.is_some() || !scene.players.is_empty() || !scene.bomb.is_empty()) {
+        crate::hud::round_pill(&mut rects, scene.round.as_ref(), &scene.players, &scene.bomb, t, size);
     }
     if show_players && !scene.players.is_empty() {
         let aspect = size.0 as f32 / size.1.max(1) as f32;
@@ -1160,5 +1174,52 @@ mod tests {
         let recorded_molly = Arc::new(simulate(&SceneThrow { effect_duration: Some(4.0), ..molly.throw.clone() }, Some(&colliders), DVec3::Z));
         let placed_rec: Vec<Placed> = vec![(recorded_molly.clone(), 0.0), (smoke_same, smoke_start)];
         assert!(fire_extinguish_local(&recorded_molly, 0.0, &placed_rec, Some(&collider)).is_none());
+    }
+
+    #[test]
+    fn undeployed_smoke_and_zero_duration_fire_suppress_clouds_flames_and_lights() {
+        let floor = Collider::new(vec![
+            [[-3000.0, -3000.0, 0.0], [3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0]],
+            [[-3000.0, -3000.0, 0.0], [3000.0, 3000.0, 0.0], [-3000.0, 3000.0, 0.0]],
+        ]);
+        let colliders = Colliders { sight: floor.clone(), flight: floor.clone() };
+
+        // Undeployed smoke (effect_duration: 0.0) produces no cloud, no volume, and zero effect duration.
+        let undeployed = Arc::new(simulate(&SceneThrow { effect_duration: Some(0.0), ..SceneThrow::new(Grenade::Smoke, [0.0, 0.0, 0.0], 25.0, 0.0) }, Some(&colliders), DVec3::Z));
+        assert!(undeployed.stage.cloud.is_none());
+        assert!(undeployed.volume.is_none());
+        assert_eq!(undeployed.stage.duration, 0.0);
+        let rep = undeployed.report(0, 0.0);
+        assert_eq!((rep.smoke_voxels, rep.effect_seconds), (None, 0.0));
+        let det = undeployed.detonates_at(0.0);
+        let placed_smoke: Vec<Placed> = vec![(undeployed.clone(), 0.0)];
+        assert!(!smoking(&placed_smoke, det + 0.5));
+        assert!(!active(&placed_smoke, det + 0.5).iter().any(|k| k == "smoke"));
+
+        // An undeployed smoke must not dynamically extinguish an overlapping fire.
+        let molly = Arc::new(simulate(&SceneThrow::new(Grenade::Molotov, [0.0, 0.0, 0.0], 25.0, 0.0), Some(&colliders), DVec3::Z));
+        let placed_with_undeployed: Vec<Placed> = vec![(molly.clone(), 0.0), (undeployed, 0.0)];
+        assert!(fire_extinguish_local(&molly, 0.0, &placed_with_undeployed, Some(&floor)).is_none());
+
+        // Extinguished-on-impact fire (effect_duration: 0.0) suppresses fire, flames, and dynamic light completely.
+        for g in [Grenade::Molotov, Grenade::Incendiary] {
+            let zero_fire = simulate(&SceneThrow { effect_duration: Some(0.0), ..SceneThrow::new(g, [0.0, 0.0, 0.0], 25.0, 0.0) }, Some(&colliders), DVec3::Z);
+            assert!(zero_fire.stage.fire.is_none(), "{g:?}");
+            assert_eq!(zero_fire.stage.duration, 0.0, "{g:?}");
+            assert_eq!(zero_fire.report(0, 0.0).fire_flames, None, "{g:?}");
+            for t in [0.0, 0.05, 0.2, 1.0] {
+                assert!(zero_fire.stage.light_at(t).is_none(), "{g:?} at {t}");
+            }
+        }
+
+        // Dynamic extinguishment at t = 0 (already-active smoke where molotov lands) suppresses fire and light cleanly.
+        let active_smoke = Arc::new(simulate(&SceneThrow::new(Grenade::Smoke, [0.0, 0.0, 0.0], 25.0, 0.0), Some(&colliders), DVec3::Z));
+        let molly_start = active_smoke.detonates_at(0.0) + 3.0;
+        let placed_ext0: Vec<Placed> = vec![(active_smoke, 0.0), (molly.clone(), molly_start)];
+        assert_eq!(fire_extinguish_local(&molly, molly_start, &placed_ext0, Some(&floor)), Some(0.0));
+        let stage = resolved_stage(&molly, molly_start, &placed_ext0, Some(&floor));
+        assert!(stage.fire.is_none());
+        assert_eq!(stage.duration, 0.0);
+        assert!(stage.light_at(0.05).is_none());
     }
 }

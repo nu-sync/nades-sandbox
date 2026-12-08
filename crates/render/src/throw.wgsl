@@ -128,10 +128,14 @@ fn mesh_depth_tested(in: MeshOut) -> @location(0) vec4<f32> {
 }
 
 // Tactical X-ray silhouettes drawn after smoke: visible ONLY where occluded behind walls or thick smoke walls.
+// Uses a constant linear view-space depth bias (Hammer units) so silhouettes stay crisp behind thin walls and smoke
+// edges at both close POV and far overview distances instead of scaling with camera distance in reversed-Z NDC.
+const XRAY_DEPTH_BIAS: f32 = 3.0;
+
 @fragment
 fn mesh_xray(in: MeshOut) -> @location(0) vec4<f32> {
     let bg_d = max(scene_depth_at(in.clip), smoke_depth_at(in.clip));
-    if in.clip.z >= bg_d * 0.985 - 1e-5 {
+    if bg_d <= 0.0 || in.depth <= scene_distance(bg_d) + XRAY_DEPTH_BIAS {
         discard;
     }
     var rgb = in.color.rgb;

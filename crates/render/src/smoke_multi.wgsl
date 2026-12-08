@@ -260,9 +260,26 @@ fn composite_multi(in: Out) -> CompositeOut {
     if dz > 0.0 {
         t_scene = distance(world_at(ndc, dz), ro);
     }
-    let hit = box_hit(ro, rd, multi.union_min.xyz, multi.union_max.xyz);
-    let t0 = max(hit.x, 0.0);
-    let t1 = min(hit.y, t_scene);
+    let union_hit = box_hit(ro, rd, multi.union_min.xyz, multi.union_max.xyz);
+    if min(union_hit.y, t_scene) <= max(union_hit.x, 0.0) {
+        return CompositeOut(vec4<f32>(color, 1.0), vec4<f32>(0.0));
+    }
+    // Tighten raymarch bounds to the individual clouds this ray actually intersects so diagonal 3–4 cloud walls
+    // skip empty corners of the union AABB and never clip far clouds.
+    var t0 = 1e20;
+    var t1 = 0.0;
+    for (var ci = 0u; ci < 4u; ci++) {
+        if ci >= cloud_count {
+            break;
+        }
+        let ch = box_hit(ro, rd, multi.clouds[ci].box_min.xyz, multi.clouds[ci].box_max.xyz);
+        let c0 = max(ch.x, 0.0);
+        let c1 = min(ch.y, t_scene);
+        if c1 > c0 {
+            t0 = min(t0, c0);
+            t1 = max(t1, c1);
+        }
+    }
     if t1 <= t0 {
         return CompositeOut(vec4<f32>(color, 1.0), vec4<f32>(0.0));
     }
@@ -278,7 +295,9 @@ fn composite_multi(in: Out) -> CompositeOut {
     var ao_sum = 0.0;
     var front_depth = 0.0;
 
-    for (var i = 0; i < 160; i++) {
+    // 384 steps × 12 u stride = 4608 u max span, exceeding the worst-case 4-cloud diagonal (~4434 u) without
+    // changing the per-step density integration relative to single-cloud smoke.wgsl.
+    for (var i = 0; i < 384; i++) {
         if t > t1 || acc.a > 0.991 {
             break;
         }
