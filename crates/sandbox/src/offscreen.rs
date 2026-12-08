@@ -186,7 +186,7 @@ pub struct Shot<'a> {
 }
 
 /// Resolves an optional CLI `--spectate` / `--view spectate` request against `scene.players`.
-fn resolve_cli_spectate(scene: &Scene, view: Option<ViewName>, spectate: Option<&str>) -> Result<Option<usize>> {
+pub(crate) fn resolve_cli_spectate(scene: &Scene, view: Option<ViewName>, spectate: Option<&str>) -> Result<Option<usize>> {
     if let Some(raw) = spectate {
         if view.is_some_and(|v| v != ViewName::Spectate) {
             bail!("--spectate cannot be combined with --view {}", view.unwrap().name());

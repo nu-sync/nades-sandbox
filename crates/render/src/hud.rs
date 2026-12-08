@@ -79,7 +79,7 @@ impl Hud {
     }
 
     /// Draws the prepared HUD vertices inside an existing render pass (e.g., right after `present`).
-    pub fn draw_in_pass<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, vertices: u32) {
+    pub fn draw_in_pass(&self, pass: &mut wgpu::RenderPass<'_>, vertices: u32) {
         if let Some(buffer) = &self.buffer
             && vertices > 0
         {

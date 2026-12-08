@@ -71,6 +71,8 @@ pub struct SceneState {
     pub time: f64,
     pub playing: bool,
     pub view: ViewName,
+    /// Player index in `scene.players` currently spectated when `view == ViewName::Spectate`.
+    pub spectate: Option<usize>,
     pub orbit: Option<Orbit>,
     pub tool: Tool,
     pub arcs: bool,
@@ -88,7 +90,12 @@ impl SceneState {
         let (send, replies) = std::sync::mpsc::channel();
         let mut others: HashMap<String, Scene> = kept.into_iter().map(|s| (s.map.clone(), s)).collect();
         let scene = others.remove(map).unwrap_or_else(|| Scene::new(map));
-        Self { file: default_file(map), scene, others, built: HashMap::new(), asked: HashSet::new(), send, replies, selected: None, time: 0.0, playing: false, view: ViewName::Free, orbit: None, tool: Tool::default(), arcs: false, preview: None, revision: 0, notice: None }
+        Self { file: default_file(map), scene, others, built: HashMap::new(), asked: HashSet::new(), send, replies, selected: None, time: 0.0, playing: false, view: ViewName::Free, spectate: None, orbit: None, tool: Tool::default(), arcs: false, preview: None, revision: 0, notice: None }
+    }
+
+    /// Whether the loaded scene carries Scene v3 mid-round game state (players, bomb timeline, or round metadata).
+    pub fn is_round(&self) -> bool {
+        !self.scene.players.is_empty() || !self.scene.bomb.is_empty() || self.scene.round.is_some()
     }
 
     /// Every map's scene with throws, this one's included.
@@ -112,6 +119,7 @@ impl SceneState {
         self.time = 0.0;
         self.playing = false;
         self.view = ViewName::Free;
+        self.spectate = None;
         self.orbit = None;
         self.preview = None;
     }
@@ -123,6 +131,9 @@ impl SceneState {
             self.selected = (!self.scene.throws.is_empty()).then_some(0);
             self.time = 0.0;
             self.playing = false;
+            self.view = ViewName::Free;
+            self.spectate = None;
+            self.orbit = None;
             self.changed();
         } else {
             self.others.insert(scene.map.clone(), scene);
@@ -212,6 +223,28 @@ impl SceneState {
         self.playing = on;
     }
 
+    /// Steps the scene clock by `delta` seconds, pausing playback and clamping to `0..=end`.
+    pub fn step(&mut self, delta: f64) {
+        let end = self.end();
+        self.time = (self.time + delta).clamp(0.0, end);
+        self.playing = false;
+    }
+
+    /// Jumps into first-person spectate POV for `scene.players[idx]`, preserving the current timeline clock.
+    pub fn show_spectate(&mut self, idx: usize) -> bool {
+        let Some(player) = self.scene.players.get(idx) else {
+            return false;
+        };
+        if player.samples.is_empty() {
+            self.notice = Some(format!("{} has no position samples to spectate.", player.name));
+            return false;
+        }
+        self.view = ViewName::Spectate;
+        self.spectate = Some(idx);
+        self.orbit = None;
+        true
+    }
+
     /// The throw a view is of: the selected one, else the first.
     pub fn viewed(&self) -> Option<(&SceneThrow, &Arc<Built>)> {
         let k = self.selected.unwrap_or(0);
@@ -222,10 +255,16 @@ impl SceneState {
     /// Shows `view` of the selected throw (or `throw`, selected first): the thrower's eye at its release, the grenade
     /// followed through its flight, or the orbit over what it left at its fullest.
     pub fn show_view(&mut self, view: ViewName, throw: Option<usize>) {
+        if view == ViewName::Spectate {
+            let idx = throw.or(self.spectate).unwrap_or(0);
+            self.show_spectate(idx);
+            return;
+        }
         if let Some(k) = throw.filter(|k| *k < self.scene.throws.len()) {
             self.selected = Some(k);
         }
         self.view = view;
+        self.spectate = None;
         self.orbit = None;
         let Some((t, b)) = self.viewed().map(|(t, b)| (t.start, b.clone())) else { return };
         match view {
@@ -251,8 +290,12 @@ impl SceneState {
         }
     }
 
-    /// The camera the view shows now, if a throw's view is up and the throw is simulated.
+    /// The camera the view shows now, if a throw's view or a spectated player is active.
     pub fn camera(&self, collider: Option<&nades_scene::collider::Collider>) -> Option<CsView> {
+        if self.view == ViewName::Spectate {
+            let idx = self.spectate?;
+            return sim::views::spectate(&self.scene.players, idx, self.time);
+        }
         let (t, b) = self.viewed()?;
         sim::views::camera(self.view, b, b.local(t.start, self.time), self.orbit.as_ref(), collider)
     }
@@ -441,5 +484,41 @@ mod tests {
         std::fs::write(dir.join("b.json"), "{}").unwrap();
         assert!(s.read(Some(&dir.join("b.json"))).is_none() && s.notice.as_ref().unwrap().contains("Could not open"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn round_scene_supports_stepping_and_spectate_without_throws() {
+        use nades_control::scene::{PlayerUtility, RoundMeta, ScenePlayer, Side, WorldPlayerSample};
+        let mut scene = Scene::new("de_mirage");
+        scene.round = Some(RoundMeta { number: Some(5), ..RoundMeta::default() });
+        scene.players = vec![ScenePlayer {
+            name: "m0NESY".into(),
+            side: Side::Ct,
+            samples: vec![
+                WorldPlayerSample { t: 0.0, feet: [100.0, 200.0, 0.0], eye: 64.0, pitch: -4.0, yaw: 90.0, alive: true, health: 100, flashed: 0.0, weapon: Some("awp".into()), primary_weapon: None, utility: PlayerUtility::default(), scoped: false, fov: None },
+                WorldPlayerSample { t: 2.0, feet: [200.0, 200.0, 0.0], eye: 64.0, pitch: -4.0, yaw: 90.0, alive: true, health: 100, flashed: 0.0, weapon: Some("awp".into()), primary_weapon: None, utility: PlayerUtility::default(), scoped: false, fov: None },
+                WorldPlayerSample { t: 10.0, feet: [200.0, 200.0, 0.0], eye: 64.0, pitch: -4.0, yaw: 90.0, alive: true, health: 100, flashed: 0.0, weapon: Some("awp".into()), primary_weapon: None, utility: PlayerUtility::default(), scoped: false, fov: None },
+            ],
+        }];
+        let mut s = SceneState::new("de_mirage", []);
+        assert!(!s.is_round());
+        s.set(scene);
+        assert!(s.is_round());
+        assert_eq!(s.end(), 10.0);
+
+        s.play(true);
+        s.step(2.5);
+        assert!(!s.playing && (s.time - 2.5).abs() < 1e-9);
+        s.step(-10.0);
+        assert_eq!(s.time, 0.0);
+        s.step(100.0);
+        assert_eq!(s.time, 10.0);
+
+        s.time = 1.0;
+        assert!(s.show_spectate(0));
+        assert_eq!((s.view, s.spectate), (ViewName::Spectate, Some(0)));
+        let cam = s.camera(None).expect("spectate camera works with zero throws");
+        assert!((cam.eye.x - 150.0).abs() < 1e-6 && (cam.eye.z - 64.0).abs() < 1e-6);
+        assert!(!s.show_spectate(1));
     }
 }
