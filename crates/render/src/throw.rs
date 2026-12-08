@@ -338,6 +338,49 @@ impl Meshes {
             self.push([q[0], q[2], q[3]], [n; 3], color, params);
         }
     }
+
+    /// A tapered 3D beam from `start` (`tail_radius`, `tail_color`) to `end` (`head_radius`, `head_color`),
+    /// used for short-lived bullet tracers.
+    #[allow(clippy::too_many_arguments)]
+    fn beam(&mut self, start: Vec3, end: Vec3, tail_radius: f32, head_radius: f32, sides: usize, tail_color: [f32; 4], head_color: [f32; 4], params: [f32; 2]) {
+        let axis = end - start;
+        let len = axis.length();
+        if len < 1e-3 || sides < 3 {
+            return;
+        }
+        let t = axis / len;
+        let least = if t.x.abs() <= t.y.abs() && t.x.abs() <= t.z.abs() {
+            Vec3::X
+        } else if t.y.abs() <= t.z.abs() {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        };
+        let n = t.cross(least).normalize_or(Vec3::Y);
+        let b = t.cross(n).normalize_or(Vec3::Z);
+        let ring = |centre: Vec3, r: f32| -> Vec<(Vec3, Vec3)> {
+            (0..=sides)
+                .map(|k| {
+                    let a = (k % sides) as f32 / sides as f32 * std::f32::consts::TAU;
+                    let radial = n * a.cos() + b * a.sin();
+                    (centre + radial * r, radial)
+                })
+                .collect()
+        };
+        let r0 = ring(start, tail_radius);
+        let r1 = ring(end, head_radius);
+        for k in 0..sides {
+            let (a, b_v, c, d) = (r0[k], r0[k + 1], r1[k + 1], r1[k]);
+            // Triangle 1: a (tail), b (tail), c (head)
+            self.vertices.push(Vertex { position: a.0.into(), normal: a.1.into(), color: tail_color, params });
+            self.vertices.push(Vertex { position: b_v.0.into(), normal: b_v.1.into(), color: tail_color, params });
+            self.vertices.push(Vertex { position: c.0.into(), normal: c.1.into(), color: head_color, params });
+            // Triangle 2: a (tail), c (head), d (head)
+            self.vertices.push(Vertex { position: a.0.into(), normal: a.1.into(), color: tail_color, params });
+            self.vertices.push(Vertex { position: c.0.into(), normal: c.1.into(), color: head_color, params });
+            self.vertices.push(Vertex { position: d.0.into(), normal: d.1.into(), color: head_color, params });
+        }
+    }
 }
 
 /// A normal and binormal along a polyline, carried from point to point without twisting (three's
@@ -677,6 +720,40 @@ pub struct TacticalFlash {
     pub hold_seconds: f32,
     /// Optional throwing side (`Some(true)` = CT blue tint, `Some(false)` = T gold tint, `None` = neutral).
     pub is_ct: Option<bool>,
+}
+
+/// A short-lived translucent 3D bullet tracer line (no `nades-control` dependency).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TacticalTracer {
+    /// Muzzle / eye origin in Hammer units (z up).
+    pub origin: DVec3,
+    /// Impact / ray endpoint in Hammer units (z up).
+    pub target: DVec3,
+    /// `true` for CT (crisp cyan-blue), `false` for T (warm amber-gold).
+    pub is_ct: bool,
+    /// Seconds elapsed since the shot was fired (`0.0..lifetime`).
+    pub age: f32,
+    /// Total tracer lifetime in seconds (~0.12–0.16 s).
+    pub lifetime: f32,
+    /// `true` for sniper rifles (AWP/Scout/auto-sniper) for a thicker, brighter streak.
+    pub heavy: bool,
+    /// Emit a subtle X-ray copy when occluded behind walls or smoke.
+    pub xray: bool,
+}
+
+/// A brief fading X marker on the floor where a player fell (no `nades-control` dependency).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TacticalDeathMarker {
+    /// Feet position in Hammer units (z up).
+    pub pos: DVec3,
+    /// `true` for CT (crisp blue), `false` for T (warm amber-gold).
+    pub is_ct: bool,
+    /// Seconds elapsed since death (`0.0..hold_seconds`).
+    pub age: f32,
+    /// Total hold duration in seconds (~4.0 s).
+    pub hold_seconds: f32,
+    /// Emit a subtle X-ray copy when occluded behind walls or smoke.
+    pub xray: bool,
 }
 
 /// Pipelines, layouts, samplers and static textures shared across every resident map's [`ThrowLayer`].
@@ -1331,10 +1408,21 @@ impl ThrowLayer {
     }
 
     /// Uploads 3D tactical game-state markers: alive/dead players (with facing cones, flashed crowns, and optional
-    /// wall/smoke X-ray silhouettes), planted/dropped bomb beacon, and lingering tactical flash stars + shock-rings.
+    /// wall/smoke X-ray silhouettes), planted/dropped bomb beacon, lingering tactical flash stars + shock-rings,
+    /// short-lived gunfire bullet tracers, and brief fading floor death markers.
     /// Passing empty slices and `None` clears all tactical draws with zero GPU allocations or draw overhead.
-    pub fn set_tactical(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, players: &[TacticalPlayer], bomb: Option<TacticalBomb>, flashes: &[TacticalFlash]) {
-        if players.is_empty() && bomb.is_none() && flashes.is_empty() {
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_tactical(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        players: &[TacticalPlayer],
+        bomb: Option<TacticalBomb>,
+        flashes: &[TacticalFlash],
+        tracers: &[TacticalTracer],
+        deaths: &[TacticalDeathMarker],
+    ) {
+        if players.is_empty() && bomb.is_none() && flashes.is_empty() && tracers.is_empty() && deaths.is_empty() {
             if let Some((_, n)) = &mut self.tactical_opaque {
                 *n = 0;
             }
@@ -1358,7 +1446,7 @@ impl ThrowLayer {
         let mut glows = Vec::new();
         let mut flash_instances = Vec::new();
 
-        build_tactical_geometry(players, bomb, flashes, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_instances);
+        build_tactical_geometry(players, bomb, flashes, tracers, deaths, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_instances);
 
         if !flash_instances.is_empty() && self.flash_meshes.is_none() {
             self.flash_meshes = Some(build_flash_meshes(device));
@@ -1524,12 +1612,15 @@ impl ThrowLayer {
     }
 }
 
-/// Populates 3D tactical meshes, glows, and flash instances from tactical players, bomb, and recent flashes.
+/// Populates 3D tactical meshes, glows, and flash instances from tactical players, bomb, recent flashes,
+/// gunfire tracers, and fading floor death markers.
 #[allow(clippy::too_many_arguments)]
 fn build_tactical_geometry(
     players: &[TacticalPlayer],
     bomb: Option<TacticalBomb>,
     flashes: &[TacticalFlash],
+    tracers: &[TacticalTracer],
+    deaths: &[TacticalDeathMarker],
     opaque: &mut Meshes,
     translucent: &mut Meshes,
     xray: &mut Meshes,
@@ -1659,6 +1750,89 @@ fn build_tactical_geometry(
             color: [8.0, 6.8, 3.2, 0.55 * fade * fade],
         });
     }
+
+    for tr in tracers {
+        if tr.lifetime <= 0.0 || tr.age < 0.0 || tr.age >= tr.lifetime {
+            continue;
+        }
+        let orig = v3(tr.origin);
+        let tgt = v3(tr.target);
+        let delta = tgt - orig;
+        let len = delta.length();
+        if len < 4.0 {
+            continue;
+        }
+        let u = (tr.age / tr.lifetime).clamp(0.0, 1.0);
+        let fade = (1.0 - u).powf(1.15);
+        if fade <= 0.02 {
+            continue;
+        }
+        // Fast leading bullet tip + trailing streak sweeping forward across the ~140 ms lifetime.
+        let head_frac = (u / 0.16).clamp(0.35, 1.0);
+        let tail_frac = ((u - 0.14) / 0.86).clamp(0.0, 0.68);
+        if head_frac <= tail_frac + 0.02 {
+            continue;
+        }
+        let seg_start = orig + delta * tail_frac;
+        let seg_end = orig + delta * head_frac;
+        let (head_rgb, tail_rgb) = if tr.is_ct {
+            ([1.8, 3.6, 5.8], [0.55, 1.45, 3.2])
+        } else {
+            ([5.5, 3.6, 0.85], [3.0, 1.4, 0.25])
+        };
+        let (tail_r, head_r) = if tr.heavy { (1.45, 2.65) } else { (1.0, 1.85) };
+        let head_col = [head_rgb[0], head_rgb[1], head_rgb[2], 0.90 * fade];
+        let tail_col = [tail_rgb[0], tail_rgb[1], tail_rgb[2], 0.18 * fade];
+        translucent.beam(seg_start, seg_end, tail_r, head_r, 6, tail_col, head_col, [0.0, 0.0]);
+        if tr.xray {
+            let x_head = [head_rgb[0] * 0.7, head_rgb[1] * 0.7, head_rgb[2] * 0.7, 0.26 * fade];
+            let x_tail = [tail_rgb[0] * 0.6, tail_rgb[1] * 0.6, tail_rgb[2] * 0.6, 0.06 * fade];
+            xray.beam(seg_start, seg_end, tail_r * 0.9, head_r * 0.9, 6, x_tail, x_head, [0.0, 0.0]);
+        }
+        // Brief muzzle flash glow right after the shot is fired.
+        if tr.age < 0.045 {
+            let mf = (1.0 - tr.age / 0.045).clamp(0.0, 1.0);
+            let glow_r = if tr.heavy { 28.0 } else { 19.0 };
+            glows.push(GlowInstance {
+                centre: [orig.x, orig.y, orig.z, glow_r * (0.6 + 0.4 * mf)],
+                color: [head_rgb[0] * 1.4, head_rgb[1] * 1.4, head_rgb[2] * 1.2, 0.52 * mf],
+            });
+        }
+    }
+
+    for dm in deaths {
+        if dm.hold_seconds <= 0.0 || dm.age < 0.0 || dm.age >= dm.hold_seconds {
+            continue;
+        }
+        let u = (dm.age / dm.hold_seconds).clamp(0.0, 1.0);
+        // Stay crisp for the first half of hold_seconds, then ease smoothly out.
+        let fade = if u < 0.45 { 1.0 } else { ((1.0 - u) / 0.55).clamp(0.0, 1.0).powf(1.25) };
+        if fade <= 0.02 {
+            continue;
+        }
+        let base = v3(dm.pos) + Vec3::new(0.0, 0.0, 2.0);
+        let team_lin = srgb(if dm.is_ct { CT_SRGB } else { T_SRGB }, 1.0);
+        let dark_col = [0.025, 0.028, 0.035, 0.84 * fade];
+        let x_col = [team_lin[0] * 1.55, team_lin[1] * 1.55, team_lin[2] * 1.55, 0.95 * fade];
+        // Crisp dark outline backing + vibrant team-colored X on the floor.
+        translucent.flat_bar(base, Vec3::new(1.0, 1.0, 0.0), 34.0, 6.8, 0.8, dark_col, [0.0, 0.0]);
+        translucent.flat_bar(base, Vec3::new(1.0, -1.0, 0.0), 34.0, 6.8, 0.8, dark_col, [0.0, 0.0]);
+        let top = base + Vec3::new(0.0, 0.0, 1.1);
+        translucent.flat_bar(top, Vec3::new(1.0, 1.0, 0.0), 29.0, 3.8, 0.9, x_col, [0.0, 0.0]);
+        translucent.flat_bar(top, Vec3::new(1.0, -1.0, 0.0), 29.0, 3.8, 0.9, x_col, [0.0, 0.0]);
+        // Brief expanding ring right when a player drops to draw attention to the pick.
+        if dm.age < 0.55 {
+            let ru = (dm.age / 0.55).clamp(0.0, 1.0);
+            let rf = (1.0 - ru).powf(1.3);
+            let r_col = [team_lin[0] * 2.0, team_lin[1] * 2.0, team_lin[2] * 2.0, 0.72 * rf];
+            translucent.ring(top, Vec3::Z, 12.0 + 24.0 * ru, 1.4, 24, 6, r_col, [0.0, 0.0]);
+        }
+        if dm.xray {
+            let xr_col = [team_lin[0] * 1.35, team_lin[1] * 1.35, team_lin[2] * 1.35, 0.36 * fade];
+            xray.flat_bar(top, Vec3::new(1.0, 1.0, 0.0), 29.0, 3.8, 0.9, xr_col, [0.0, 0.0]);
+            xray.flat_bar(top, Vec3::new(1.0, -1.0, 0.0), 29.0, 3.8, 0.9, xr_col, [0.0, 0.0]);
+        }
+    }
 }
 
 /// `items` in a vertex buffer, reusing `previous` when it is big enough; None when there are none.
@@ -1756,14 +1930,28 @@ mod tests {
             TacticalFlash { pos: DVec3::new(50.0, 50.0, 100.0), age: 0.4, hold_seconds: 2.0, is_ct: Some(false) },
             TacticalFlash { pos: DVec3::new(50.0, 50.0, 100.0), age: 2.5, hold_seconds: 2.0, is_ct: None },
         ];
+        let tracers = [
+            TacticalTracer { origin: DVec3::new(0.0, 0.0, 64.0), target: DVec3::new(400.0, 50.0, 54.0), is_ct: true, age: 0.03, lifetime: 0.14, heavy: false, xray: true },
+            TacticalTracer { origin: DVec3::new(0.0, 0.0, 64.0), target: DVec3::new(400.0, 50.0, 54.0), is_ct: false, age: 0.20, lifetime: 0.14, heavy: true, xray: true },
+        ];
+        let deaths = [
+            TacticalDeathMarker { pos: DVec3::new(400.0, 50.0, 0.0), is_ct: false, age: 0.3, hold_seconds: 4.0, xray: true },
+            TacticalDeathMarker { pos: DVec3::new(100.0, 0.0, 0.0), is_ct: true, age: 4.5, hold_seconds: 4.0, xray: true },
+        ];
         let (mut opaque, mut translucent, mut xray) = (Meshes::default(), Meshes::default(), Meshes::default());
         let (mut glows, mut flash_insts) = (Vec::new(), Vec::new());
-        build_tactical_geometry(&players, bomb, &flashes, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_insts);
+        build_tactical_geometry(&players, bomb, &flashes, &tracers, &deaths, &mut opaque, &mut translucent, &mut xray, &mut glows, &mut flash_insts);
         assert!(!opaque.vertices.is_empty(), "alive + dead + flashed halo + bomb");
-        assert!(!translucent.vertices.is_empty(), "bomb ring + flash shock ring");
-        assert!(!xray.vertices.is_empty(), "xray player + flashed crown + bomb + flash ring");
-        assert_eq!(glows.len(), 2, "planted bomb + 1 active flash");
+        assert!(!translucent.vertices.is_empty(), "bomb ring + flash shock ring + tracer + death X");
+        assert!(!xray.vertices.is_empty(), "xray player + flashed crown + bomb + flash ring + tracer + death X");
+        assert_eq!(glows.len(), 3, "planted bomb + 1 active flash + 1 fresh muzzle glow");
         assert_eq!(flash_insts.len(), 1, "expired flash excluded");
+
+        // Expired tracers and expired death markers emit zero geometry.
+        let (mut o2, mut t2, mut x2) = (Meshes::default(), Meshes::default(), Meshes::default());
+        let (mut g2, mut f2) = (Vec::new(), Vec::new());
+        build_tactical_geometry(&[], None, &[], &tracers[1..], &deaths[1..], &mut o2, &mut t2, &mut x2, &mut g2, &mut f2);
+        assert!(o2.vertices.is_empty() && t2.vertices.is_empty() && x2.vertices.is_empty() && g2.is_empty() && f2.is_empty());
     }
 
     #[test]
@@ -1777,12 +1965,14 @@ mod tests {
 
         let players = [TacticalPlayer { feet: DVec3::ZERO, eye_height: 64.0, pitch: 0.0, yaw: 0.0, is_ct: true, alive: true, flashed: 1.5, xray: true }];
         let flashes = [TacticalFlash { pos: DVec3::new(0.0, 0.0, 90.0), age: 0.2, hold_seconds: 2.0, is_ct: Some(true) }];
-        layer.set_tactical(&gpu.device, &gpu.queue, &players, None, &flashes);
+        let tracers = [TacticalTracer { origin: DVec3::new(0.0, 0.0, 64.0), target: DVec3::new(300.0, 0.0, 64.0), is_ct: false, age: 0.05, lifetime: 0.14, heavy: true, xray: false }];
+        let deaths = [TacticalDeathMarker { pos: DVec3::new(300.0, 0.0, 0.0), is_ct: true, age: 1.0, hold_seconds: 4.0, xray: true }];
+        layer.set_tactical(&gpu.device, &gpu.queue, &players, None, &flashes, &tracers, &deaths);
         assert!(layer.writes_depth());
         assert!(layer.has_effects());
 
         // Clearing tactical state leaves zero depth writes and zero effects draws
-        layer.set_tactical(&gpu.device, &gpu.queue, &[], None, &[]);
+        layer.set_tactical(&gpu.device, &gpu.queue, &[], None, &[], &[], &[]);
         assert!(!layer.writes_depth());
         assert!(!layer.has_effects());
     }

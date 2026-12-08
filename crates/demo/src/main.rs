@@ -207,13 +207,15 @@ fn main() -> Result<()> {
                 })
                 .unwrap_or_default();
             eprintln!(
-                "{} round {}{}: {} throw(s), {} player(s), {} bomb sample(s)",
+                "{} round {}{}: {} throw(s), {} player(s), {} bomb sample(s), {} kill(s), {} shot(s)",
                 scene.map,
                 report.round,
                 score_info,
                 scene.throws.len(),
                 scene.players.len(),
-                scene.bomb.len()
+                scene.bomb.len(),
+                scene.kills.len(),
+                scene.shots.len()
             );
             let peak = report.peak_scene_t.map(|p| format!(", peak at scene t={p:.2} s")).unwrap_or_default();
             eprintln!(

@@ -24,6 +24,8 @@ pub struct Staged {
     pub placed: Vec<Placed>,
     pub players: Vec<nades_control::scene::ScenePlayer>,
     pub bomb: Vec<nades_control::scene::BombSample>,
+    pub kills: Vec<nades_control::scene::KillEvent>,
+    pub shots: Vec<nades_control::scene::ShotEvent>,
     pub collider: Option<nades_scene::collider::Collider>,
     /// The throw whose tracked player the next frames look through: what they hold is drawn in their hands.
     pub pov: Option<usize>,
@@ -88,6 +90,8 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
         placed,
         players: scene.players.clone(),
         bomb: scene.bomb.clone(),
+        kills: scene.kills.clone(),
+        shots: scene.shots.clone(),
         collider,
         pov: None,
         frame_options: sim::FrameOptions::default(),
@@ -142,7 +146,7 @@ fn draw_into(s: &mut Staged, eye: &Eye, t: f64, material_seconds: f32, samples: 
     let size = s.targets.size();
     let samples = if sim::smoking(&s.placed, t) { samples.max(1) } else { 1 };
     let options = sim::FrameOptions { accumulated: 0, lineup_flash, pov: s.pov, ..s.frame_options };
-    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, &s.players, &s.bomb, s.collider.as_ref(), t, eye, size, options);
+    let effects = sim::show(&s.gpu, &mut s.map, &s.placed, &s.players, &s.bomb, &s.kills, &s.shots, s.collider.as_ref(), t, eye, size, options);
     s.map.ready_clouds(&s.gpu.device, &mut s.targets);
     let mut encoder = s.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
     s.map.render_scene(&s.gpu.queue, &mut encoder, &s.targets, eye, material_seconds, &effects);
@@ -170,6 +174,7 @@ pub struct Shot<'a> {
     pub show_players: Option<bool>,
     pub xray_players: Option<bool>,
     pub show_hud: Option<bool>,
+    pub show_tracers: Option<bool>,
     pub frame_active: bool,
     pub out: &'a Path,
 }
@@ -183,7 +188,8 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     let flash_hold_seconds = shot.flash_hold_seconds.unwrap_or(if shot.tactical { nades_control::video::TACTICAL_FLASH_HOLD_SECONDS } else { 0.0 });
     let show_players = shot.show_players.unwrap_or(shot.tactical || !scene.players.is_empty());
     let xray_players = shot.xray_players.unwrap_or(shot.tactical);
-    let show_hud = shot.show_hud.unwrap_or(shot.tactical || scene.round.is_some());
+    let show_hud = shot.show_hud.unwrap_or(shot.tactical || scene.round.is_some() || !scene.kills.is_empty());
+    let show_tracers = shot.show_tracers.unwrap_or(shot.tactical || !scene.shots.is_empty());
     s.frame_options = sim::FrameOptions {
         accumulated: 0,
         lineup_flash: None,
@@ -193,6 +199,7 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
         show_players,
         xray_players,
         show_hud,
+        show_tracers,
     };
     for (i, (b, start)) in s.placed.iter().enumerate() {
         println!("{}", report(i, b, *start));
@@ -220,7 +227,11 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     }
     let active = sim::active(&s.placed, shot.time);
     let rects = if let Some(k) = through {
-        sim::hud(&s.placed, k, shot.time, shot.size, true)
+        let mut r = sim::hud(&s.placed, k, shot.time, shot.size, true);
+        if show_hud && !scene.kills.is_empty() {
+            crate::hud::killfeed(&mut r, &scene.kills, shot.time, shot.size);
+        }
+        r
     } else if show_hud || (show_players && !scene.players.is_empty()) {
         sim::tactical_hud(&scene, shot.time, &eye, shot.size, show_players, show_hud)
     } else {
@@ -249,7 +260,8 @@ pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize) -> Result<()> {
     let flash_hold_seconds = shot.flash_hold_seconds.unwrap_or(if shot.tactical { nades_control::video::TACTICAL_FLASH_HOLD_SECONDS } else { 0.0 });
     let show_players = shot.show_players.unwrap_or(shot.tactical || !scene.players.is_empty());
     let xray_players = shot.xray_players.unwrap_or(shot.tactical);
-    let show_hud = shot.show_hud.unwrap_or(shot.tactical || scene.round.is_some());
+    let show_hud = shot.show_hud.unwrap_or(shot.tactical || scene.round.is_some() || !scene.kills.is_empty());
+    let show_tracers = shot.show_tracers.unwrap_or(shot.tactical || !scene.shots.is_empty());
     s.frame_options = sim::FrameOptions {
         accumulated: 0,
         lineup_flash: None,
@@ -259,6 +271,7 @@ pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize) -> Result<()> {
         show_players,
         xray_players,
         show_hud,
+        show_tracers,
     };
     let mut eye = match shot.setpos {
         Some((setpos, [pitch, yaw], height)) => Eye::from_setpos(setpos, pitch, yaw, height),
@@ -430,6 +443,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
     let show_players = request.show_players_enabled();
     let xray_players = request.xray_players_enabled();
     let show_hud = request.show_hud_enabled();
+    let show_tracers = request.show_tracers_enabled();
     s.frame_options = sim::FrameOptions {
         accumulated: 0,
         lineup_flash: None,
@@ -439,6 +453,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         show_players,
         xray_players,
         show_hud,
+        show_tracers,
     };
     mark("stage: the map on the GPU, the throws simulated", &mut setup);
     for (i, (b, start)) in s.placed.iter().enumerate() {
@@ -649,7 +664,11 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
             None => (request.camera_keyframes.is_empty() && view == ViewName::Player && !s.placed.is_empty()).then(|| request.throw.unwrap_or(0)),
         };
         let rects = if let Some(k) = s.pov {
-            sim::hud(&s.placed, k, t, (width, height), true)
+            let mut r = sim::hud(&s.placed, k, t, (width, height), true);
+            if show_hud && !request.scene.kills.is_empty() {
+                crate::hud::killfeed(&mut r, &request.scene.kills, t, (width, height));
+            }
+            r
         } else if show_hud || (show_players && !request.scene.players.is_empty()) {
             sim::tactical_hud(&request.scene, t, &eye, (width, height), show_players, show_hud)
         } else {

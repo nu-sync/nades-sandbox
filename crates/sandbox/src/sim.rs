@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec3;
-use nades_control::scene::{BombSample, BombState, Click, Grenade, Movement, PlayerSample, Scene, ScenePlayer, SceneThrow, Side};
+use nades_control::scene::{BombSample, BombState, Click, Grenade, KillEvent, Movement, PlayerSample, Scene, ScenePlayer, SceneThrow, ShotEvent, Side};
 use nades_render::Gpu;
 use nades_render::map::{FrameEffects, MAX_THROW_LIGHTS, Map, PointLight};
 use nades_render::smoke::{SmokeBlast, SmokeFrame, TINT_CT, TINT_NEUTRAL, TINT_T};
-use nades_render::throw::{Arc as ArcMesh, TacticalBomb, TacticalFlash, TacticalPlayer};
+use nades_render::throw::{Arc as ArcMesh, TacticalBomb, TacticalDeathMarker, TacticalFlash, TacticalPlayer, TacticalTracer};
 use nades_scene::camera::{ShotCamera, View as CsView, angles_to, vertical_fov};
 use nades_scene::collider::Collider;
 
@@ -411,8 +411,119 @@ pub struct FrameOptions {
     pub show_players: bool,
     /// Draw X-ray silhouettes for occluded players behind walls or smoke.
     pub xray_players: bool,
-    /// Draw tactical HUD overlays (round pill, caption).
+    /// Draw tactical HUD overlays (round pill, killfeed, caption).
     pub show_hud: bool,
+    /// Draw short-lived 3D gunfire bullet tracer lines.
+    pub show_tracers: bool,
+}
+
+/// Lifetime of standard gunfire tracers (seconds).
+pub const TRACER_LIFETIME_SECONDS: f64 = 0.14;
+/// Lifetime of high-caliber sniper gunfire tracers (seconds).
+pub const TRACER_HEAVY_LIFETIME_SECONDS: f64 = 0.16;
+/// How long fading floor death X markers stay visible after a player falls (seconds).
+pub const DEATH_MARKER_SECONDS: f64 = 4.0;
+
+fn is_heavy_tracer_weapon(weapon: &str) -> bool {
+    matches!(weapon, "awp" | "ssg08" | "g3sg1" | "scar20")
+}
+
+/// Collects active 3D gunfire tracers at scene time `t`, clipping aim rays against `collider` so missed shots stop
+/// cleanly on map surfaces and offsetting POV camera-origin shots forward from the lens.
+pub fn active_tracers(shots: &[ShotEvent], t: f64, collider: Option<&Collider>, pov_eye: Option<DVec3>, xray: bool) -> Vec<TacticalTracer> {
+    if shots.is_empty() || !t.is_finite() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for s in shots {
+        let age = t - s.t;
+        let heavy = is_heavy_tracer_weapon(&s.weapon);
+        let lifetime = if heavy { TRACER_HEAVY_LIFETIME_SECONDS } else { TRACER_LIFETIME_SECONDS };
+        if age < 0.0 || age >= lifetime {
+            continue;
+        }
+        let mut origin = DVec3::from_array(s.origin);
+        let raw_target = DVec3::from_array(s.target);
+        let delta = raw_target - origin;
+        let len = delta.length();
+        if len < 4.0 {
+            continue;
+        }
+        let dir = delta / len;
+        // Clip against map geometry so missed shots stop cleanly on walls/floors instead of poking through.
+        let clipped_len = collider.and_then(|c| c.hit_distance(origin, dir, len)).map_or(len, |d| (d + 1.0).min(len));
+        // If this shot originates right at the active POV eye, start slightly forward so it streaks cleanly out of the barrel.
+        if pov_eye.is_some_and(|e| e.distance(origin) < 28.0) {
+            let push = 28.0_f64.min(clipped_len * 0.4);
+            origin += dir * push;
+        }
+        let target = DVec3::from_array(s.origin) + dir * clipped_len;
+        if origin.distance(target) < 4.0 {
+            continue;
+        }
+        out.push(TacticalTracer {
+            origin,
+            target,
+            is_ct: s.side == Side::Ct,
+            age: age as f32,
+            lifetime: lifetime as f32,
+            heavy,
+            xray,
+        });
+    }
+    out
+}
+
+/// Resolves the scene time at which `player` fell at or before `t`: checks the latest `alive: true -> false`
+/// sample transition first, falling back to a matching `KillEvent` if the player is already dead at `t`.
+fn player_death_time(player: &ScenePlayer, kills: &[KillEvent], t: f64) -> Option<f64> {
+    let mut prev_alive: Option<bool> = None;
+    let mut died_at: Option<f64> = None;
+    for s in &player.samples {
+        if s.t > t {
+            break;
+        }
+        if prev_alive == Some(true) && !s.alive {
+            died_at = Some(s.t);
+        } else if s.alive {
+            died_at = None;
+        }
+        prev_alive = Some(s.alive);
+    }
+    if died_at.is_some() {
+        return died_at;
+    }
+    kills
+        .iter()
+        .rev()
+        .find(|k| k.t <= t && k.victim == player.name && k.victim_side.is_none_or(|s| s == player.side))
+        .map(|k| k.t)
+}
+
+/// Collects brief fading floor X death markers for players who fell within the last [`DEATH_MARKER_SECONDS`].
+pub fn active_death_markers(players: &[ScenePlayer], kills: &[KillEvent], t: f64, xray: bool) -> Vec<TacticalDeathMarker> {
+    if players.is_empty() || !t.is_finite() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for p in players {
+        let Some(sample) = p.at(t) else { continue };
+        if sample.alive {
+            continue;
+        }
+        let Some(death_t) = player_death_time(p, kills, t) else { continue };
+        let age = t - death_t;
+        if (0.0..DEATH_MARKER_SECONDS).contains(&age) {
+            out.push(TacticalDeathMarker {
+                pos: DVec3::from_array(sample.feet),
+                is_ct: p.side == Side::Ct,
+                age: age as f32,
+                hold_seconds: DEATH_MARKER_SECONDS as f32,
+                xray,
+            });
+        }
+    }
+    out
 }
 
 /// The game's name for a grenade as an item.
@@ -634,10 +745,11 @@ fn resolved_stage<'a>(b: &'a Built, start: f64, throws: &[Placed], collider: Opt
     }
 }
 
-/// What `throws`, `players` and `bomb` show at `t` on the scene's clock, readied on `map` for a frame from `eye` into
-/// targets of `size`: each grenade in flight, its burst, its fire (dynamically extinguished by overlapping smokes), its
-/// team-tinted smoke (with active HE smoke-break cavities), tactical 3D markers, and up to [`MAX_THROW_LIGHTS`] dynamic
-/// effect point lights.
+/// What `throws`, `players`, `bomb`, `kills` and `shots` show at `t` on the scene's clock, readied on `map` for a frame
+/// from `eye` into targets of `size`: each grenade in flight, its burst, its fire (dynamically extinguished by
+/// overlapping smokes), its team-tinted smoke (with active HE smoke-break cavities), tactical 3D markers (players,
+/// fading floor death markers, gunfire bullet tracers, bomb beacon, lingering flashes), and up to [`MAX_THROW_LIGHTS`]
+/// dynamic effect point lights.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     gpu: &Gpu,
@@ -645,6 +757,8 @@ pub fn show(
     throws: &[Placed],
     players: &[ScenePlayer],
     bomb: &[BombSample],
+    kills: &[KillEvent],
+    shots: &[ShotEvent],
     collider: Option<&Collider>,
     t: f64,
     eye: &nades_render::View,
@@ -683,6 +797,10 @@ pub fn show(
     if options.show_players && !players.is_empty() {
         for p in players {
             let Some(sample) = p.at(t) else { continue };
+            if !sample.alive {
+                // Dead players are rendered as brief fading floor X markers via `active_death_markers`.
+                continue;
+            }
             if let Some((pov_name, pov_side, pov_eye)) = pov_info {
                 let name_match = pov_name.is_some_and(|n| n == p.name && pov_side.is_none_or(|s| s == p.side));
                 let p_eye = DVec3::from_array(sample.feet) + DVec3::Z * sample.eye;
@@ -697,12 +815,23 @@ pub fn show(
                 pitch: sample.pitch,
                 yaw: sample.yaw,
                 is_ct: p.side == Side::Ct,
-                alive: sample.alive,
+                alive: true,
                 flashed: sample.flashed,
                 xray: options.xray_players,
             });
         }
     }
+    let tactical_deaths = if options.show_players && !players.is_empty() {
+        active_death_markers(players, kills, t, options.xray_players)
+    } else {
+        Vec::new()
+    };
+    let tactical_tracers = if options.show_tracers && !shots.is_empty() {
+        let pov_eye = pov_info.and_then(|(_, _, e)| e);
+        active_tracers(shots, t, collider, pov_eye, options.xray_players)
+    } else {
+        Vec::new()
+    };
     let tactical_bomb = nades_control::scene::bomb_at(bomb, t).and_then(|b| match b.state {
         BombState::Planted | BombState::Planting => Some(TacticalBomb {
             pos: DVec3::from_array(b.pos),
@@ -736,7 +865,7 @@ pub fn show(
             }
         }
     }
-    map.throw.set_tactical(&gpu.device, &gpu.queue, &tactical_players, tactical_bomb, &tactical_flashes);
+    map.throw.set_tactical(&gpu.device, &gpu.queue, &tactical_players, tactical_bomb, &tactical_flashes, &tactical_tracers, &tactical_deaths);
 
     let mut pending_masks: Vec<(u64, u64, &Cloud, Vec<BlastSource>)> = Vec::new();
     let clouds: Vec<(u64, &Cloud, &[u8], Option<SmokeFrame>)> = throws
@@ -884,6 +1013,9 @@ pub fn tactical_hud(scene: &Scene, t: f64, eye: &nades_render::View, size: (u32,
             }
         }
         crate::hud::nameplates(&mut rects, plates, size);
+    }
+    if show_hud && !scene.kills.is_empty() {
+        crate::hud::killfeed(&mut rects, &scene.kills, t, size);
     }
     if show_hud
         && let Some(label) = scene.round.as_ref().and_then(|r| r.label.as_deref())
@@ -1221,5 +1353,45 @@ mod tests {
         assert!(stage.fire.is_none());
         assert_eq!(stage.duration, 0.0);
         assert!(stage.light_at(0.05).is_none());
+    }
+
+    #[test]
+    fn active_tracers_and_death_markers_respect_timing_and_collider_clipping() {
+        // Wall at x = 200 blocking rays along +X.
+        let quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| [[a, b, c], [a, c, d]];
+        let wall = Collider::new(quad([200.0, -500.0, -100.0], [200.0, 500.0, -100.0], [200.0, 500.0, 400.0], [200.0, -500.0, 400.0]).to_vec());
+
+        let shots = vec![
+            ShotEvent { t: 10.0, origin: [0.0, 0.0, 64.0], target: [1000.0, 0.0, 64.0], side: Side::T, weapon: "ak47".into() },
+            ShotEvent { t: 10.02, origin: [0.0, 0.0, 64.0], target: [-800.0, 0.0, 64.0], side: Side::Ct, weapon: "awp".into() },
+        ];
+        // At t = 10.05: both tracers active; +X shot clipped at x ≈ 201, -X AWP shot unclipped and heavy.
+        let tr = active_tracers(&shots, 10.05, Some(&wall), None, true);
+        assert_eq!(tr.len(), 2);
+        assert!(!tr[0].is_ct && !tr[0].heavy && tr[0].xray);
+        assert!((tr[0].target.x - 201.0).abs() < 2.0, "clipped against wall: {:?}", tr[0].target);
+        assert!(tr[1].is_ct && tr[1].heavy);
+        assert!((tr[1].target.x - (-800.0)).abs() < 1e-3);
+
+        // At t = 10.15: AK47 expired (0.15 >= 0.14), AWP still active (0.13 < 0.16).
+        let tr2 = active_tracers(&shots, 10.15, Some(&wall), None, false);
+        assert_eq!(tr2.len(), 1);
+        assert!(tr2[0].heavy);
+
+        // At t = 10.25: both expired.
+        assert!(active_tracers(&shots, 10.25, Some(&wall), None, false).is_empty());
+
+        // Death marker appears at alive->dead transition and expires after DEATH_MARKER_SECONDS (4.0 s).
+        use nades_control::scene::WorldPlayerSample;
+        let wp = |t: f64, alive: bool| WorldPlayerSample { t, feet: [100.0, 50.0, 0.0], eye: 64.0, pitch: 0.0, yaw: 0.0, alive, health: if alive { 100 } else { 0 }, flashed: 0.0, weapon: None };
+        let players = vec![
+            ScenePlayer { name: "NiKo".into(), side: Side::Ct, samples: vec![wp(9.0, true), wp(10.0, false)] },
+            ScenePlayer { name: "old_dead".into(), side: Side::T, samples: vec![wp(0.0, false)] },
+        ];
+        assert!(active_death_markers(&players, &[], 9.5, true).is_empty(), "still alive");
+        let dm = active_death_markers(&players, &[], 11.5, true);
+        assert_eq!(dm.len(), 1, "only freshly fallen player emits death marker");
+        assert!(dm[0].is_ct && (dm[0].age - 1.5).abs() < 1e-4);
+        assert!(active_death_markers(&players, &[], 14.1, true).is_empty(), "expired after 4.0 s");
     }
 }

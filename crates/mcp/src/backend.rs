@@ -79,9 +79,12 @@ pub struct SceneShot {
     /// Whether to draw X-ray outlines/silhouettes for players through walls (defaults to `tactical`).
     #[serde(default)]
     pub xray_players: Option<bool>,
-    /// Whether to draw the round clock / score / bomb HUD overlay (defaults to `tactical || scene.round.is_some()`).
+    /// Whether to draw the round clock / score / bomb / killfeed HUD overlay (defaults to `tactical || scene.round.is_some() || !scene.kills.is_empty()`).
     #[serde(default)]
     pub show_hud: Option<bool>,
+    /// Whether to draw short-lived 3D gunfire bullet tracer lines (defaults to `tactical || !scene.shots.is_empty()`).
+    #[serde(default)]
+    pub show_tracers: Option<bool>,
     /// Auto-frame active throws and alive players when no camera is given.
     #[serde(default)]
     pub frame_active: bool,
@@ -957,6 +960,15 @@ impl Backend {
                 }
                 None => {}
             }
+            match shot.show_tracers {
+                Some(true) => {
+                    command.arg("--tracers");
+                }
+                Some(false) => {
+                    command.arg("--no-tracers");
+                }
+                None => {}
+            }
             if shot.frame_active {
                 command.arg("--frame-active");
             }
@@ -1736,8 +1748,8 @@ for line in sys.stdin:
         assert_eq!(failure.code, "invalid_render");
         let shot = |map: &str, throws: usize, throw: Option<usize>| {
             let throw_input = nades_control::scene::ThrowInput::from(nades_control::scene::SceneThrow::new(nades_control::scene::Grenade::Smoke, [0.0; 3], 0.0, 0.0));
-            let scene = nades_control::scene::SceneInput { format: None, version: None, map: map.into(), throws: vec![throw_input; throws], players: Vec::new(), bomb: Vec::new(), round: None };
-            Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, arcs: false, tactical: false, flash_hold_seconds: None, show_players: None, xray_players: None, show_hud: None, frame_active: false })
+            let scene = nades_control::scene::SceneInput { format: None, version: None, map: map.into(), throws: vec![throw_input; throws], players: Vec::new(), bomb: Vec::new(), round: None, kills: Vec::new(), shots: Vec::new() };
+            Some(SceneShot { scene, time_seconds: 1.0, view: None, throw, arcs: false, tactical: false, flash_hold_seconds: None, show_players: None, xray_players: None, show_hud: None, show_tracers: None, frame_active: false })
         };
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_mirage", 1, None), None).await.unwrap_err().code, "invalid_render");
         assert_eq!(backend.render("de_cache", None, 640, 360, 0.0, shot("de_cache", 0, None), None).await.unwrap_err().code, "invalid_render");

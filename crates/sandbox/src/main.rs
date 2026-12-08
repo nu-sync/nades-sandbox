@@ -147,6 +147,7 @@ struct Args {
     show_players: Option<bool>,
     xray_players: Option<bool>,
     show_hud: Option<bool>,
+    show_tracers: Option<bool>,
     frame_active: bool,
 }
 
@@ -226,6 +227,8 @@ fn args() -> Result<Args> {
             "--no-xray" => args.xray_players = Some(false),
             "--hud" => args.show_hud = Some(true),
             "--no-hud" => args.show_hud = Some(false),
+            "--tracers" => args.show_tracers = Some(true),
+            "--no-tracers" => args.show_tracers = Some(false),
             "--frame-active" => args.frame_active = true,
             "--ui" => {
                 #[cfg(feature = "gui")]
@@ -345,6 +348,7 @@ fn run() -> Result<()> {
                 show_players: args.show_players,
                 xray_players: args.xray_players,
                 show_hud: args.show_hud,
+                show_tracers: args.show_tracers,
                 frame_active: args.frame_active,
                 out: Path::new(""),
             },
@@ -370,6 +374,7 @@ fn run() -> Result<()> {
             show_players: args.show_players,
             xray_players: args.xray_players,
             show_hud: args.show_hud,
+            show_tracers: args.show_tracers,
             frame_active: args.frame_active,
             out,
         });

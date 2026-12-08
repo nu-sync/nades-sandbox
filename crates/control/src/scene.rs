@@ -20,9 +20,10 @@
 //! the game's hands and what the track says they `held`, and what they held down; with the track's `flight` the grenade is drawn where it was recorded
 //! flying and goes off where it did, instead of being simulated. A version 1 file reads as before.
 //!
-//! Version 3 adds mid-round game state: top-level `players` ([`ScenePlayer`]), `bomb` ([`BombSample`]) and `round`
-//! ([`RoundMeta`]), plus per-throw `side`, `effect_duration` and `ignites`, and extends the round clock limit to 200 s
-//! and tracks to 8192 samples. Version 1 and 2 files read as before.
+//! Version 3 adds mid-round game state: top-level `players` ([`ScenePlayer`]), `bomb` ([`BombSample`]), `round`
+//! ([`RoundMeta`]), `kills` ([`KillEvent`]) and `shots` ([`ShotEvent`]), plus per-throw `side`, `effect_duration`
+//! and `ignites`, and extends the round clock limit to 200 s and tracks to 8192 samples. Version 1 and 2 files read
+//! as before.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,10 @@ pub const MAX_SAMPLES: usize = 8192;
 pub const MAX_PLAYERS: usize = 16;
 /// The most bomb samples a scene holds.
 pub const MAX_BOMB_SAMPLES: usize = 4096;
+/// The most kill events a scene holds.
+pub const MAX_KILLS: usize = 64;
+/// The most gunfire shot events a scene holds.
+pub const MAX_SHOTS: usize = 2048;
 /// A standing player's eye above their feet, units (46 crouched).
 pub const STANDING_EYE: f64 = 64.0;
 /// The latest start a throw (or scene sample) may have, in seconds (covers full CS2 rounds with bomb plant).
@@ -183,6 +188,10 @@ fn default_true() -> bool {
 
 fn is_true(v: &bool) -> bool {
     *v
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_health() -> u8 {
@@ -494,6 +503,103 @@ impl RoundMeta {
         }
         Ok(self)
     }
+}
+
+/// A player kill recorded on the scene clock (version 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KillEvent {
+    /// Seconds on the scene's clock, 0–200.
+    pub t: f64,
+    /// Killer's name, omitted on world/suicide/C4 deaths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attacker: Option<String>,
+    /// Killer's team, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attacker_side: Option<Side>,
+    /// Victim's name.
+    pub victim: String,
+    /// Victim's team, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub victim_side: Option<Side>,
+    /// Short weapon name without `weapon_` prefix (e.g. `ak47`, `awp`, `m4a1_silencer`, `hegrenade`).
+    pub weapon: String,
+    /// Headshot kill flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub headshot: bool,
+    /// Killed through smoke flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub thrusmoke: bool,
+    /// Victim was flash-assisted by a teammate.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub assisted_flash: bool,
+    /// Wallbang / surface penetration kill flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub penetrated: bool,
+}
+
+fn validate_kills(kills: &[KillEvent]) -> Result<(), ControlError> {
+    let invalid = |message: &str| ControlError::new("invalid_scene", message, false);
+    if kills.len() > MAX_KILLS {
+        return Err(invalid("A scene holds at most 64 kill events."));
+    }
+    let ok = |k: &KillEvent| {
+        k.t.is_finite()
+            && (0.0..=MAX_START).contains(&k.t)
+            && k.attacker.as_ref().is_none_or(|a| a.chars().count() <= 64)
+            && !k.victim.is_empty()
+            && k.victim.chars().count() <= 64
+            && !k.weapon.is_empty()
+            && k.weapon.chars().count() <= 48
+    };
+    if !kills.iter().all(ok) {
+        return Err(invalid(
+            "Kill events must be finite: t in 0–200 s, attacker at most 64 chars, victim 1–64 chars, weapon 1–48 chars.",
+        ));
+    }
+    if kills.windows(2).any(|w| w[1].t < w[0].t) {
+        return Err(invalid("Kill events must be in non-decreasing time order."));
+    }
+    Ok(())
+}
+
+/// A gunfire shot recorded for 3D bullet tracer visualization (version 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShotEvent {
+    /// Seconds on the scene's clock, 0–200.
+    pub t: f64,
+    /// Eye / muzzle origin in Hammer units (z up).
+    pub origin: [f64; 3],
+    /// Impact point or aim-ray endpoint in Hammer units (z up).
+    pub target: [f64; 3],
+    /// Shooter's team (`t` or `ct`).
+    pub side: Side,
+    /// Short weapon name without `weapon_` prefix (e.g. `ak47`, `awp`, `m4a1_silencer`).
+    pub weapon: String,
+}
+
+fn validate_shots(shots: &[ShotEvent]) -> Result<(), ControlError> {
+    let invalid = |message: &str| ControlError::new("invalid_scene", message, false);
+    if shots.len() > MAX_SHOTS {
+        return Err(invalid("A scene holds at most 2048 shot events."));
+    }
+    let ok = |s: &ShotEvent| {
+        s.t.is_finite()
+            && (0.0..=MAX_START).contains(&s.t)
+            && s.origin.iter().chain(&s.target).all(|v| v.is_finite() && v.abs() <= 65_536.0)
+            && !s.weapon.is_empty()
+            && s.weapon.chars().count() <= 48
+    };
+    if !shots.iter().all(ok) {
+        return Err(invalid(
+            "Shot events must be finite: t in 0–200 s, origin/target within ±65536, weapon 1–48 chars.",
+        ));
+    }
+    if shots.windows(2).any(|w| w[1].t < w[0].t) {
+        return Err(invalid("Shot events must be in non-decreasing time order."));
+    }
+    Ok(())
 }
 
 /// A player around a throw, as another application recorded them: where they stood and looked from some seconds before
@@ -999,6 +1105,10 @@ pub struct SceneInput {
     pub bomb: Vec<BombSample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<RoundMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kills: Vec<KillEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shots: Vec<ShotEvent>,
 }
 
 impl SceneInput {
@@ -1012,6 +1122,8 @@ impl SceneInput {
             players: self.players,
             bomb: self.bomb,
             round: self.round,
+            kills: self.kills,
+            shots: self.shots,
         }
         .validated()
     }
@@ -1081,6 +1193,12 @@ pub struct Scene {
     /// Round clock, scores, team names and bomb timer metadata (version 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<RoundMeta>,
+    /// Player kills recorded in the scene (version 3, at most 64).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kills: Vec<KillEvent>,
+    /// Gunfire shots for 3D bullet tracer visualization (version 3, at most 2048).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shots: Vec<ShotEvent>,
 }
 
 fn format() -> String {
@@ -1101,10 +1219,12 @@ impl Scene {
             players: Vec::new(),
             bomb: Vec::new(),
             round: None,
+            kills: Vec::new(),
+            shots: Vec::new(),
         }
     }
 
-    /// The scene with every throw, player, bomb sample and round metadata checked, or why it cannot be shown.
+    /// The scene with every throw, player, bomb sample, kill, shot and round metadata checked, or why it cannot be shown.
     pub fn validated(mut self) -> Result<Self, ControlError> {
         let invalid = |message: String| ControlError::new("invalid_scene", message, false);
         if self.format != FORMAT {
@@ -1123,6 +1243,8 @@ impl Scene {
         self.throws = self.throws.into_iter().map(SceneThrow::validated).collect::<Result<_, _>>()?;
         self.players = self.players.into_iter().map(ScenePlayer::validated).collect::<Result<_, _>>()?;
         validate_bomb(&self.bomb)?;
+        validate_kills(&self.kills)?;
+        validate_shots(&self.shots)?;
         self.round = self.round.map(RoundMeta::validated).transpose()?;
         self.version = VERSION;
         Ok(self)
@@ -1502,5 +1624,121 @@ mod tests {
             ..Scene::new("de_nuke")
         };
         assert_eq!(bad_round.validated().unwrap_err().code, "invalid_scene");
+    }
+
+    #[test]
+    fn scene_v3_kills_and_shots_validate_and_roundtrip() {
+        let mut scene = Scene::new("de_mirage");
+        scene.kills = vec![
+            KillEvent {
+                t: 12.5,
+                attacker: Some("donk".into()),
+                attacker_side: Some(Side::T),
+                victim: "NiKo".into(),
+                victim_side: Some(Side::Ct),
+                weapon: "ak47".into(),
+                headshot: true,
+                thrusmoke: true,
+                assisted_flash: false,
+                penetrated: false,
+            },
+            KillEvent {
+                t: 12.5, // same-tick collateral / simultaneous kill is allowed
+                attacker: Some("m0NESY".into()),
+                attacker_side: Some(Side::Ct),
+                victim: "chopper".into(),
+                victim_side: Some(Side::T),
+                weapon: "awp".into(),
+                headshot: false,
+                thrusmoke: false,
+                assisted_flash: true,
+                penetrated: true,
+            },
+            KillEvent {
+                t: 14.0,
+                attacker: None,
+                attacker_side: None,
+                victim: "magixx".into(),
+                victim_side: Some(Side::T),
+                weapon: "planted_c4".into(),
+                headshot: false,
+                thrusmoke: false,
+                assisted_flash: false,
+                penetrated: false,
+            },
+        ];
+        scene.shots = vec![
+            ShotEvent { t: 12.48, origin: [100.0, -200.0, 64.0], target: [800.0, -150.0, 52.0], side: Side::T, weapon: "ak47".into() },
+            ShotEvent { t: 12.48, origin: [800.0, -150.0, 64.0], target: [100.0, -200.0, 48.0], side: Side::Ct, weapon: "awp".into() },
+        ];
+        let text = scene.to_json();
+        assert!(text.contains("\"kills\"") && text.contains("\"shots\"") && text.contains("\"thrusmoke\": true") && text.contains("\"assisted_flash\": true"));
+        assert!(!text.contains("\"headshot\": false"), "false flags are omitted for compact JSON");
+        assert_eq!(Scene::parse(&text).unwrap(), scene);
+        let via_input: SceneInput = serde_json::from_str(&text).unwrap();
+        assert_eq!(via_input.scene().unwrap(), scene);
+
+        // Empty kills/shots are omitted from JSON and older v3 scenes without them parse cleanly
+        let empty = Scene::new("de_mirage");
+        let empty_json = empty.to_json();
+        assert!(!empty_json.contains("kills") && !empty_json.contains("shots"));
+        assert_eq!(Scene::parse(&empty_json).unwrap(), empty);
+
+        // Unknown fields on kill/shot are rejected (deny_unknown_fields)
+        assert_eq!(
+            Scene::parse(r#"{"map":"de_mirage","kills":[{"t":1.0,"victim":"a","weapon":"ak47","extra":1}]}"#).unwrap_err().code,
+            "invalid_scene"
+        );
+        assert_eq!(
+            Scene::parse(r#"{"map":"de_mirage","shots":[{"t":1.0,"origin":[0,0,0],"target":[1,0,0],"side":"t","weapon":"ak47","extra":1}]}"#).unwrap_err().code,
+            "invalid_scene"
+        );
+
+        // Validation catches out-of-order, empty victim/weapon, out-of-bounds time/coords, and cap overflow
+        let bad_kill_order = Scene {
+            kills: vec![
+                KillEvent { t: 5.0, attacker: None, attacker_side: None, victim: "a".into(), victim_side: None, weapon: "ak47".into(), headshot: false, thrusmoke: false, assisted_flash: false, penetrated: false },
+                KillEvent { t: 4.9, attacker: None, attacker_side: None, victim: "b".into(), victim_side: None, weapon: "ak47".into(), headshot: false, thrusmoke: false, assisted_flash: false, penetrated: false },
+            ],
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(bad_kill_order.validated().unwrap_err().code, "invalid_scene");
+
+        let bad_kill_empty_victim = Scene {
+            kills: vec![KillEvent { t: 1.0, attacker: None, attacker_side: None, victim: String::new(), victim_side: None, weapon: "ak47".into(), headshot: false, thrusmoke: false, assisted_flash: false, penetrated: false }],
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(bad_kill_empty_victim.validated().unwrap_err().code, "invalid_scene");
+
+        let bad_shot_order = Scene {
+            shots: vec![
+                ShotEvent { t: 2.0, origin: [0.0; 3], target: [10.0, 0.0, 0.0], side: Side::T, weapon: "ak47".into() },
+                ShotEvent { t: 1.5, origin: [0.0; 3], target: [10.0, 0.0, 0.0], side: Side::T, weapon: "ak47".into() },
+            ],
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(bad_shot_order.validated().unwrap_err().code, "invalid_scene");
+
+        let bad_shot_nan = Scene {
+            shots: vec![ShotEvent { t: 1.0, origin: [f64::NAN, 0.0, 0.0], target: [10.0, 0.0, 0.0], side: Side::Ct, weapon: "awp".into() }],
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(bad_shot_nan.validated().unwrap_err().code, "invalid_scene");
+
+        let too_many_kills = Scene {
+            kills: (0..=MAX_KILLS)
+                .map(|i| KillEvent { t: i as f64 * 0.1, attacker: None, attacker_side: None, victim: "x".into(), victim_side: None, weapon: "ak47".into(), headshot: false, thrusmoke: false, assisted_flash: false, penetrated: false })
+                .collect(),
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(too_many_kills.validated().unwrap_err().code, "invalid_scene");
+
+        let too_many_shots = Scene {
+            shots: (0..=MAX_SHOTS)
+                .map(|i| ShotEvent { t: i as f64 * 0.05, origin: [0.0; 3], target: [10.0, 0.0, 0.0], side: Side::T, weapon: "ak47".into() })
+                .collect(),
+            ..Scene::new("de_mirage")
+        };
+        assert_eq!(too_many_shots.validated().unwrap_err().code, "invalid_scene");
     }
 }
