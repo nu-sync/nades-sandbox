@@ -121,6 +121,9 @@ pub struct VideoRequest {
     /// Whether to apply sniper scope zoom FOV and circular scope mask in POV views (default true in POV; disabled in non-POV).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pov_scope_overlay: Option<bool>,
+    /// Duration of fading 3D grenade flight trails in seconds (0–3; defaults to 0.5 s when `tactical` is true, 0.0 otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_seconds: Option<f64>,
 }
 
 /// Default flash marker linger duration when `tactical` is true and `flash_hold_seconds` is omitted.
@@ -132,6 +135,11 @@ pub const MIN_TIME_SCALE: f64 = 0.1;
 /// Maximum `time_scale` multiplier (4× fast-forward).
 pub const MAX_TIME_SCALE: f64 = 4.0;
 
+/// Default fading 3D grenade flight trail window when `tactical` is true and `trail_seconds` is omitted.
+pub const TACTICAL_TRAIL_SECONDS: f64 = 0.5;
+
+/// Maximum permitted fading flight trail duration, in seconds.
+pub const MAX_TRAIL_SECONDS: f64 = 3.0;
 /// The size an MP4 keeps under when none is asked for, megabytes.
 pub const DEFAULT_MAX_MEGABYTES: f64 = 25.0;
 
@@ -623,6 +631,12 @@ impl VideoRequest {
         self.pov_scope_overlay.unwrap_or(true)
     }
 
+    /// Resolved grenade flight trail duration (`trail_seconds`, or 0.5 s when `tactical` is true, else 0.0).
+    pub fn effective_trail_seconds(&self) -> f64 {
+        self.trail_seconds
+            .unwrap_or(if self.tactical { TACTICAL_TRAIL_SECONDS } else { 0.0 })
+    }
+
     pub fn validated(mut self) -> Result<Self, ControlError> {
         let invalid = |message: &str| ControlError::new("invalid_video", message, false);
         self.scene = self.scene.validated()?;
@@ -836,6 +850,9 @@ impl VideoRequest {
         }
         if self.flash_hold_seconds.is_some_and(|s| !s.is_finite() || !(0.0..=10.0).contains(&s)) {
             return Err(invalid("flash_hold_seconds is 0–10."));
+        }
+        if self.trail_seconds.is_some_and(|s| !s.is_finite() || !(0.0..=MAX_TRAIL_SECONDS).contains(&s)) {
+            return Err(invalid("trail_seconds is 0–3."));
         }
         for still in &self.stills {
             let path = std::path::Path::new(&still.path);
@@ -1056,6 +1073,7 @@ mod tests {
             show_roster: None,
             pov_flash_overlay: None,
             pov_scope_overlay: None,
+            trail_seconds: None,
         }
         .validated()
         .unwrap();
@@ -1182,6 +1200,7 @@ mod tests {
         assert_eq!((req.shot[0].throw(), req.shot[0].seconds()), (None, Some(8.0)));
         assert_eq!((req.shot[1].throw(), req.shot[1].seconds()), (None, Some(8.0)));
         assert_eq!(req.effective_flash_hold_seconds(), TACTICAL_FLASH_HOLD_SECONDS);
+        assert_eq!(req.effective_trail_seconds(), TACTICAL_TRAIL_SECONDS);
         assert!(req.show_players_enabled());
         assert!(req.xray_players_enabled());
         assert!(req.show_hud_enabled());
@@ -1199,6 +1218,7 @@ mod tests {
         .validated()
         .unwrap();
         assert_eq!(custom_orbit.effective_flash_hold_seconds(), 0.0);
+        assert_eq!(custom_orbit.effective_trail_seconds(), 0.0);
         assert!(!custom_orbit.show_players_enabled());
         assert!(!custom_orbit.xray_players_enabled());
         assert!(!custom_orbit.show_hud_enabled());
@@ -1209,6 +1229,7 @@ mod tests {
         assert!(
             !plain_json.contains("tactical")
                 && !plain_json.contains("flash_hold_seconds")
+                && !plain_json.contains("trail_seconds")
                 && !plain_json.contains("show_players")
                 && !plain_json.contains("xray_players")
                 && !plain_json.contains("show_hud")
@@ -1239,6 +1260,7 @@ mod tests {
             "shot": [{"move": "overview", "throws": [0, 1], "include_players": false}],
             "tactical": true,
             "flash_hold_seconds": 3.5,
+            "trail_seconds": 0.0,
             "show_players": false,
             "xray_players": false,
             "show_hud": false,
@@ -1250,12 +1272,24 @@ mod tests {
         .validated()
         .unwrap();
         assert_eq!(overridden.effective_flash_hold_seconds(), 3.5);
+        assert_eq!(overridden.effective_trail_seconds(), 0.0);
         assert!(!overridden.show_players_enabled());
         assert!(!overridden.xray_players_enabled());
         assert!(!overridden.show_hud_enabled());
         assert!(!overridden.show_tracers_enabled());
         assert!(!overridden.show_weapons_enabled());
         assert!(overridden.show_roster_enabled());
+
+        // Non-tactical request with explicit trail_seconds up to MAX_TRAIL_SECONDS
+        let explicit_trail = serde_json::from_value::<VideoRequest>(serde_json::json!({
+            "scene": scene,
+            "shot": [{"move": "overview"}],
+            "trail_seconds": 3.0
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        assert_eq!(explicit_trail.effective_trail_seconds(), 3.0);
 
         // Non-tactical scene with round still enables HUD by default
         let with_round = serde_json::from_value::<VideoRequest>(serde_json::json!({
@@ -1281,6 +1315,12 @@ mod tests {
         assert_eq!(bad(serde_json::json!({"scene": players_only, "shot": [{"move": "overview", "include_players": false}]})), "invalid_video");
         assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview"}], "flash_hold_seconds": 10.5})), "invalid_video");
         assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview"}], "flash_hold_seconds": -0.1})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview"}], "trail_seconds": 3.1})), "invalid_video");
+        assert_eq!(bad(serde_json::json!({"scene": scene, "shot": [{"move": "overview"}], "trail_seconds": -0.01})), "invalid_video");
+        let nan_req = VideoRequest { trail_seconds: Some(f64::NAN), ..explicit_trail.clone() };
+        assert_eq!(nan_req.validated().unwrap_err().code, "invalid_video");
+        let inf_req = VideoRequest { trail_seconds: Some(f64::INFINITY), ..explicit_trail };
+        assert_eq!(inf_req.validated().unwrap_err().code, "invalid_video");
 
         let _ = schemars::schema_for!(VideoRequest);
     }

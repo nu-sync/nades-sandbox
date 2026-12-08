@@ -15,7 +15,7 @@ use nades_control::scene::{Annotation, BombSample, BombState, Click, Grenade, Ki
 use nades_render::Gpu;
 use nades_render::map::{FrameEffects, MAX_THROW_LIGHTS, Map, PointLight};
 use nades_render::smoke::{SmokeBlast, SmokeFrame, TINT_CT, TINT_NEUTRAL, TINT_T};
-use nades_render::throw::{Arc as ArcMesh, TacticalAnnotation, TacticalBomb, TacticalDeathMarker, TacticalFlash, TacticalPlayer, TacticalTracer};
+use nades_render::throw::{Arc as ArcMesh, FlightTrail, TacticalAnnotation, TacticalBomb, TacticalDeathMarker, TacticalFlash, TacticalPlayer, TacticalTracer, TrailSample};
 use nades_scene::camera::{ShotCamera, View as CsView, angles_to, vertical_fov};
 use nades_scene::collider::Collider;
 
@@ -454,6 +454,8 @@ pub struct FrameOptions {
     pub show_tracers: bool,
     /// Apply sniper scope FOV & hide hip-fire rifle viewmodel while scoped in POV mode.
     pub pov_scope_overlay: bool,
+    /// Duration of fading 3D grenade flight trails in seconds (`0.0` disables with zero overhead).
+    pub trail_seconds: f64,
 }
 
 /// Lifetime of standard gunfire tracers (seconds).
@@ -1053,11 +1055,128 @@ fn resolved_stage<'a>(b: &'a Built, start: f64, throws: &[Placed], collider: Opt
     }
 }
 
+/// Default core head radius (Hammer units) for a time-windowed 3D grenade flight trail.
+const TRAIL_HEAD_RADIUS: f32 = 3.4;
+/// Maximum time step (seconds) between consecutive trail samples before linear subdivision.
+const TRAIL_MAX_DT: f64 = 0.025;
+/// Minimum world-space distance (Hammer units) between consecutive kept trail samples.
+const TRAIL_MIN_STEP: f64 = 0.5;
+/// Minimum total trail polyline length (Hammer units) required to emit a trail.
+const TRAIL_MIN_LENGTH: f64 = 1.0;
+
+/// Interpolates a position along `points` (ascending throw-local timestamps) at throw-local time `when`.
+fn sample_path_at(points: &[(f64, DVec3)], when: f64) -> DVec3 {
+    let i = points.partition_point(|(s, _)| *s <= when).clamp(1, points.len() - 1);
+    let (s0, p0) = points[i - 1];
+    let (s1, p1) = points[i];
+    if s1 > s0 {
+        p0.lerp(p1, ((when - s0) / (s1 - s0)).clamp(0.0, 1.0))
+    } else {
+        p0
+    }
+}
+
+/// Slices throw `b` (starting at scene time `start`) over `[max(release_t, t - trail_seconds), min(det_t, t)]`
+/// into a tapered, fading [`FlightTrail`] at scene time `t`.
+///
+/// Includes a smooth post-detonation decay window: for `det_t < t < det_t + trail_seconds`, `t_start = t - trail_seconds`
+/// advances toward `det_t` while every remaining sample's age increases toward `trail_seconds`, shrinking both length
+/// and head radius/alpha continuously to zero at the detonation point.
+pub(crate) fn slice_flight_trail(b: &Built, start: f64, t: f64, trail_seconds: f64) -> Option<FlightTrail> {
+    if !trail_seconds.is_finite() || trail_seconds <= 0.0 || b.path.points.len() < 2 {
+        return None;
+    }
+    let release_t = b.releases_at(start);
+    let det_t = b.detonates_at(start);
+    let t_start = (t - trail_seconds).max(release_t);
+    let t_end = t.min(det_t);
+    let span = t_end - t_start;
+    if span <= 1e-6 {
+        return None;
+    }
+
+    let local_start = t_start - start;
+    let local_end = t_end - start;
+    let pts = &b.path.points;
+
+    let mut raw: Vec<(f64, DVec3)> = Vec::with_capacity(40);
+    raw.push((local_start, sample_path_at(pts, local_start)));
+    let first_inside = pts.partition_point(|(s, _)| *s <= local_start + 1e-6);
+    for &(s, p) in &pts[first_inside..] {
+        if s >= local_end - 1e-6 {
+            break;
+        }
+        raw.push((s, p));
+    }
+    raw.push((local_end, sample_path_at(pts, local_end)));
+
+    // Subdivide coarse intervals (> TRAIL_MAX_DT) so radius and alpha always taper smoothly.
+    let mut dense: Vec<(f64, DVec3)> = Vec::with_capacity(raw.len());
+    dense.push(raw[0]);
+    for w in raw.windows(2) {
+        let ((s0, p0), (s1, p1)) = (w[0], w[1]);
+        let dt = s1 - s0;
+        if dt > TRAIL_MAX_DT {
+            let steps = (dt / TRAIL_MAX_DT).ceil() as usize;
+            for k in 1..steps {
+                let frac = k as f64 / steps as f64;
+                dense.push((s0 + dt * frac, p0.lerp(p1, frac)));
+            }
+        }
+        dense.push((s1, p1));
+    }
+
+    // Collapse stationary near-duplicate samples (e.g. a smoke resting before pop) while preserving the head timestamp.
+    let mut kept: Vec<(f64, DVec3)> = Vec::with_capacity(dense.len());
+    let mut total_len = 0.0;
+    for (idx, &(s, p)) in dense.iter().enumerate() {
+        let is_last = idx + 1 == dense.len();
+        if let Some(prev) = kept.last_mut() {
+            let d = prev.1.distance(p);
+            if d < TRAIL_MIN_STEP {
+                if is_last {
+                    prev.0 = s;
+                    prev.1 = p;
+                }
+                continue;
+            }
+            total_len += d;
+        }
+        kept.push((s, p));
+    }
+    if kept.len() < 2 || total_len < TRAIL_MIN_LENGTH {
+        return None;
+    }
+
+    let samples: Vec<TrailSample> = kept
+        .into_iter()
+        .map(|(s_local, pos)| {
+            let s_scene = start + s_local;
+            let age = (t - s_scene).clamp(0.0, trail_seconds);
+            let freshness = (1.0 - age / trail_seconds).clamp(0.0, 1.0) as f32;
+            let u_along = ((s_scene - t_start) / span).clamp(0.0, 1.0) as f32;
+            // Smoothly pinch the exact tail tip right after release before the window has filled.
+            let tail_taper = (u_along / 0.12).clamp(0.0, 1.0);
+            TrailSample {
+                pos,
+                radius: TRAIL_HEAD_RADIUS * freshness.powf(0.70) * tail_taper,
+                alpha: freshness.powf(1.30) * tail_taper,
+            }
+        })
+        .collect();
+
+    Some(FlightTrail {
+        samples,
+        color: nade_color(b.stage.grenade),
+        is_ct: b.throw.effective_side().map(|s| s == Side::Ct),
+    })
+}
+
 /// What `throws`, `players`, `bomb`, `kills`, `shots` and `annotations` show at `t` on the scene's clock, readied on
-/// `map` for a frame from `eye` into targets of `size`: each grenade in flight, its burst, its fire (dynamically
-/// extinguished by overlapping smokes), its team-tinted smoke (with active HE smoke-break cavities), tactical 3D
-/// markers (players, fading floor death markers, gunfire bullet tracers, bomb beacon, lingering flashes, 3D teaching
-/// annotations), and up to [`MAX_THROW_LIGHTS`] dynamic effect point lights.
+/// `map` for a frame from `eye` into targets of `size`: each grenade in flight (with optional fading 3D flight
+/// trails), its burst, its fire (dynamically extinguished by overlapping smokes), its team-tinted smoke (with active
+/// HE smoke-break cavities), tactical 3D markers (players, fading floor death markers, gunfire bullet tracers, bomb
+/// beacon, lingering flashes, 3D teaching annotations), and up to [`MAX_THROW_LIGHTS`] dynamic effect point lights.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     gpu: &Gpu,
@@ -1093,6 +1212,18 @@ pub fn show(
     }
     map.throw.set_held(options.pov.and_then(|pov| pov_held_for_frame(pov, throws, players, t, options.pov_scope_overlay)));
     map.throw.set_moment(&gpu.device, &gpu.queue, &marker_moment, eye, size);
+
+    if options.trail_seconds > 0.0 {
+        let trails: Vec<FlightTrail> = throws
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| options.pov != Some(PovTarget::Throw(*i)))
+            .filter_map(|(_, (b, start))| slice_flight_trail(b, *start, t, options.trail_seconds))
+            .collect();
+        map.throw.set_trails(&gpu.device, &gpu.queue, &trails);
+    } else {
+        map.throw.set_trails(&gpu.device, &gpu.queue, &[]);
+    }
 
     // 3D tactical players, bomb beacon, and lingering flash markers
     let mut tactical_players = Vec::new();
@@ -1789,6 +1920,7 @@ mod tests {
         let placed_rec: Vec<Placed> = vec![(recorded_molly.clone(), 0.0), (smoke_same, smoke_start)];
         assert!(fire_extinguish_local(&recorded_molly, 0.0, &placed_rec, Some(&collider)).is_none());
     }
+
     #[test]
     fn undeployed_smoke_and_zero_duration_fire_suppress_clouds_flames_and_lights() {
         let floor = Collider::new(vec![
@@ -2111,5 +2243,90 @@ mod tests {
         assert!(!before.is_empty(), "always-on line label should render at t=4");
         assert!(during.len() > before.len(), "timed callout should appear at t=6");
         assert_eq!(before.len(), after.len(), "timed callout should disappear again at t=9");
+    }
+
+    #[test]
+    fn slice_flight_trail_windows_flight_and_decays_after_detonation() {
+        let mut flash = SceneThrow::new(Grenade::Flash, [0.0, 0.0, 0.0], -20.0, 0.0);
+        flash.side = Some(Side::T);
+        let b = simulate(&flash, None, DVec3::Z);
+        let start = 5.0;
+        let rel = b.releases_at(start);
+        let det = b.detonates_at(start);
+        assert!(det - rel > 1.0, "flight should exceed 1 s");
+
+        // Disabled (0.0 s) fast path returns None at any time
+        assert!(slice_flight_trail(&b, start, rel + 0.5, 0.0).is_none());
+        // Before release returns None
+        assert!(slice_flight_trail(&b, start, rel - 0.1, 0.5).is_none());
+        assert!(slice_flight_trail(&b, start, rel, 0.5).is_none());
+
+        // Right after release (partial window): tail pinched to 0, head at full radius & alpha
+        let early = slice_flight_trail(&b, start, rel + 0.15, 0.5).expect("early flight trail");
+        assert_eq!(early.color, nade_color(nades_scene::stage::Grenade::Flash));
+        assert_eq!(early.is_ct, Some(false));
+        assert!(early.samples.first().unwrap().radius < 1e-4);
+        assert!(early.samples.first().unwrap().alpha < 1e-4);
+        assert!((early.samples.last().unwrap().radius - TRAIL_HEAD_RADIUS).abs() < 1e-4);
+        assert!((early.samples.last().unwrap().alpha - 1.0).abs() < 1e-4);
+
+        // Mid-flight (full 0.5 s window): tail at age==0.5 has 0 radius/alpha, head at age==0 has full radius/alpha
+        let mid_t = rel + 0.9;
+        let mid = slice_flight_trail(&b, start, mid_t, 0.5).expect("mid-flight trail");
+        assert!(mid.samples.len() >= 10);
+        let first = mid.samples.first().unwrap();
+        let last = mid.samples.last().unwrap();
+        assert!(first.radius < 1e-4 && first.alpha < 1e-4);
+        assert!((last.radius - TRAIL_HEAD_RADIUS).abs() < 1e-4 && (last.alpha - 1.0).abs() < 1e-4);
+        // Radii and alphas increase monotonically from tail to head
+        assert!(mid.samples.windows(2).all(|w| w[1].radius + 1e-5 >= w[0].radius && w[1].alpha + 1e-5 >= w[0].alpha));
+
+        // Post-detonation decay: head stays pinned at detonation point while length, radius & alpha shrink smoothly
+        let decay_early = slice_flight_trail(&b, start, det + 0.15, 0.5).expect("early post-detonation decay");
+        let decay_late = slice_flight_trail(&b, start, det + 0.40, 0.5).expect("late post-detonation decay");
+        assert!(decay_early.samples.last().unwrap().pos.distance(b.path.detonation.pos) < 1e-3);
+        assert!(decay_late.samples.last().unwrap().pos.distance(b.path.detonation.pos) < 1e-3);
+        assert!(decay_early.samples.last().unwrap().alpha < 1.0);
+        assert!(decay_late.samples.last().unwrap().alpha < decay_early.samples.last().unwrap().alpha);
+        assert!(decay_late.samples.last().unwrap().radius < decay_early.samples.last().unwrap().radius);
+        // Tail advances closer to detonation during decay
+        let dist_early = decay_early.samples.first().unwrap().pos.distance(b.path.detonation.pos);
+        let dist_late = decay_late.samples.first().unwrap().pos.distance(b.path.detonation.pos);
+        assert!(dist_late < dist_early, "tail should shrink into detonation point: {dist_late} < {dist_early}");
+
+        // Past decay window returns None
+        assert!(slice_flight_trail(&b, start, det + 0.5, 0.5).is_none());
+        assert!(slice_flight_trail(&b, start, det + 1.0, 0.5).is_none());
+    }
+
+    #[test]
+    fn slice_flight_trail_handles_coarse_paths_and_stationary_rest() {
+        use nades_control::scene::{PlayerSample, PlayerTrack};
+        // Coarse recorded flight: moves 400 units over 0.5 s, then sits completely still for 0.8 s before popping
+        let flight = vec![
+            [0.0, 0.0, 0.0, 100.0],
+            [0.5, 400.0, 0.0, 100.0],
+            [1.3, 400.0, 0.0, 100.0],
+        ];
+        let track = PlayerTrack {
+            name: None,
+            side: Some(Side::Ct),
+            flight,
+            held: Vec::new(),
+            gloves: None,
+            viewmodel: None,
+            samples: vec![PlayerSample { t: 0.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, inputs: Vec::new() }],
+        };
+        let throw = SceneThrow { player: Some(track), ..SceneThrow::new(Grenade::Smoke, [0.0; 3], 0.0, 0.0) };
+        let b = simulate(&throw, None, DVec3::Z);
+        let rel = b.releases_at(0.0);
+
+        // Coarse 0.5 s moving span gets subdivided into smooth interior samples
+        let moving = slice_flight_trail(&b, 0.0, rel + 0.5, 0.5).expect("subdivided coarse flight");
+        assert!(moving.samples.len() >= 15, "coarse segment should subdivide: {}", moving.samples.len());
+        assert_eq!(moving.is_ct, Some(true));
+
+        // While resting for > trail_seconds (at rel + 1.2, window [0.7, 1.2] is completely stationary), returns None
+        assert!(slice_flight_trail(&b, 0.0, rel + 1.2, 0.5).is_none());
     }
 }

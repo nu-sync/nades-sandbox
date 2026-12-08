@@ -145,6 +145,7 @@ struct Args {
     debug: Option<nades_render::map::DebugView>,
     tactical: bool,
     flash_hold_seconds: Option<f64>,
+    trail_seconds: Option<f64>,
     show_players: Option<bool>,
     xray_players: Option<bool>,
     show_hud: Option<bool>,
@@ -225,6 +226,14 @@ fn args() -> Result<Args> {
                         .and_then(|s| s.parse::<f64>().ok())
                         .filter(|s| s.is_finite() && (0.0..=10.0).contains(s))
                         .context("--flash-hold needs seconds in 0–10")?,
+                );
+            }
+            "--trail-seconds" => {
+                args.trail_seconds = Some(
+                    it.next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|s| s.is_finite() && (0.0..=nades_control::video::MAX_TRAIL_SECONDS).contains(s))
+                        .context("--trail-seconds needs seconds in 0–3")?,
                 );
             }
             "--players" => args.show_players = Some(true),
@@ -360,6 +369,7 @@ fn run() -> Result<()> {
                 samples: default_samples,
                 tactical: args.tactical,
                 flash_hold_seconds: args.flash_hold_seconds,
+                trail_seconds: args.trail_seconds,
                 show_players: args.show_players,
                 xray_players: args.xray_players,
                 show_hud: args.show_hud,
@@ -391,6 +401,7 @@ fn run() -> Result<()> {
             samples: default_samples,
             tactical: args.tactical,
             flash_hold_seconds: args.flash_hold_seconds,
+            trail_seconds: args.trail_seconds,
             show_players: args.show_players,
             xray_players: args.xray_players,
             show_hud: args.show_hud,
@@ -453,6 +464,7 @@ fn run_gui(args: Args, cli_or_env_quality: Option<nades_render::Quality>) -> Res
                 arcs: args.arcs,
                 tactical: args.tactical,
                 flash_hold_seconds: args.flash_hold_seconds,
+                trail_seconds: args.trail_seconds,
                 show_players: args.show_players,
                 xray_players: args.xray_players,
                 show_hud: args.show_hud,
