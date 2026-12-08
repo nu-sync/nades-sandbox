@@ -669,17 +669,41 @@ mod tests {
 
     #[test]
     fn orbit_point_and_overview_work_on_throwless_player_scenes_and_respect_fov() {
-        use nades_control::scene::{Side, WorldPlayerSample};
+        use nades_control::scene::{PlayerUtility, Side, WorldPlayerSample};
         let players = vec![
             ScenePlayer {
                 name: "donk".into(),
                 side: Side::T,
-                samples: vec![WorldPlayerSample { t: 0.0, feet: [200.0, 0.0, 0.0], eye: 64.0, pitch: 0.0, yaw: 0.0, alive: true, health: 100, flashed: 0.0, weapon: None }],
+                samples: vec![WorldPlayerSample {
+                    t: 0.0,
+                    feet: [200.0, 0.0, 0.0],
+                    eye: 64.0,
+                    pitch: 0.0,
+                    yaw: 0.0,
+                    alive: true,
+                    health: 100,
+                    flashed: 0.0,
+                    weapon: None,
+                    primary_weapon: None,
+                    utility: PlayerUtility::default(),
+                }],
             },
             ScenePlayer {
                 name: "huNter-".into(),
                 side: Side::Ct,
-                samples: vec![WorldPlayerSample { t: 0.0, feet: [-200.0, 100.0, 0.0], eye: 64.0, pitch: 0.0, yaw: 180.0, alive: true, health: 100, flashed: 0.0, weapon: None }],
+                samples: vec![WorldPlayerSample {
+                    t: 0.0,
+                    feet: [-200.0, 100.0, 0.0],
+                    eye: 64.0,
+                    pitch: 0.0,
+                    yaw: 180.0,
+                    alive: true,
+                    health: 100,
+                    flashed: 0.0,
+                    weapon: None,
+                    primary_weapon: None,
+                    utility: PlayerUtility::default(),
+                }],
             },
         ];
         let moves = [

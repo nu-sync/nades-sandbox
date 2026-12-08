@@ -430,6 +430,12 @@ pub struct VideoParams {
     /// Whether to draw short-lived 3D gunfire bullet tracer lines (defaults to `tactical || !scene.shots.is_empty()`).
     #[serde(default)]
     pub show_tracers: Option<bool>,
+    /// Whether to display compact short weapon tags on projected player nameplates (defaults to true).
+    #[serde(default)]
+    pub show_weapons: Option<bool>,
+    /// Whether to draw left/right team roster strips with HP, weapon, utility dots, and defuse kit (defaults to `show_hud`).
+    #[serde(default)]
+    pub show_roster: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -884,6 +890,8 @@ impl NadesMcp {
             xray_players: None,
             show_hud: None,
             show_tracers: None,
+            show_weapons: None,
+            show_roster: None,
         };
         let mut status = match self.backend.video_start(request, Some(output)).await {
             Ok(status) => status,
@@ -963,6 +971,8 @@ impl NadesMcp {
             xray_players: params.xray_players,
             show_hud: params.show_hud,
             show_tracers: params.show_tracers,
+            show_weapons: params.show_weapons,
+            show_roster: params.show_roster,
         };
         match self.backend.video_start(request, params.output.map(std::path::PathBuf::from)).await {
             Ok(v) => success(v),
@@ -1314,7 +1324,10 @@ mod tests {
         }))
         .unwrap();
         assert!(!legacy.tactical);
-        assert_eq!((legacy.flash_hold_seconds, legacy.show_players, legacy.xray_players, legacy.show_hud, legacy.show_tracers), (None, None, None, None, None));
+        assert_eq!(
+            (legacy.flash_hold_seconds, legacy.show_players, legacy.xray_players, legacy.show_hud, legacy.show_tracers, legacy.show_weapons, legacy.show_roster),
+            (None, None, None, None, None, None, None)
+        );
 
         let tactical: VideoParams = serde_json::from_value(serde_json::json!({
             "scene": {
@@ -1327,12 +1340,17 @@ mod tests {
             "show_players": true,
             "xray_players": false,
             "show_hud": true,
-            "show_tracers": true
+            "show_tracers": true,
+            "show_weapons": false,
+            "show_roster": true
         }))
         .unwrap();
         assert!(tactical.tactical);
         assert_eq!(tactical.flash_hold_seconds, Some(2.5));
-        assert_eq!((tactical.show_players, tactical.xray_players, tactical.show_hud, tactical.show_tracers), (Some(true), Some(false), Some(true), Some(true)));
+        assert_eq!(
+            (tactical.show_players, tactical.xray_players, tactical.show_hud, tactical.show_tracers, tactical.show_weapons, tactical.show_roster),
+            (Some(true), Some(false), Some(true), Some(true), Some(false), Some(true))
+        );
 
         let shot: backend::SceneShot = serde_json::from_value(serde_json::json!({
             "scene": {"map": "de_nuke"},

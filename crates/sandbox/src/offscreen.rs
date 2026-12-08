@@ -175,6 +175,8 @@ pub struct Shot<'a> {
     pub xray_players: Option<bool>,
     pub show_hud: Option<bool>,
     pub show_tracers: Option<bool>,
+    pub show_weapons: Option<bool>,
+    pub show_roster: Option<bool>,
     pub frame_active: bool,
     pub out: &'a Path,
 }
@@ -190,6 +192,8 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     let xray_players = shot.xray_players.unwrap_or(shot.tactical);
     let show_hud = shot.show_hud.unwrap_or(shot.tactical || scene.round.is_some() || !scene.kills.is_empty());
     let show_tracers = shot.show_tracers.unwrap_or(shot.tactical || !scene.shots.is_empty());
+    let show_weapons = shot.show_weapons.unwrap_or(true);
+    let show_roster = shot.show_roster.unwrap_or(show_hud);
     s.frame_options = sim::FrameOptions {
         accumulated: 0,
         lineup_flash: None,
@@ -232,8 +236,14 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
             crate::hud::killfeed(&mut r, &scene.kills, shot.time, shot.size);
         }
         r
-    } else if show_hud || (show_players && !scene.players.is_empty()) {
-        sim::tactical_hud(&scene, shot.time, &eye, shot.size, show_players, show_hud)
+    } else if show_hud || show_roster || (show_players && !scene.players.is_empty()) {
+        sim::tactical_hud(
+            &scene,
+            shot.time,
+            &eye,
+            shot.size,
+            sim::TacticalHudOptions { show_players, show_hud, show_weapons, show_roster },
+        )
     } else {
         Vec::new()
     };
@@ -444,6 +454,8 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
     let xray_players = request.xray_players_enabled();
     let show_hud = request.show_hud_enabled();
     let show_tracers = request.show_tracers_enabled();
+    let show_weapons = request.show_weapons_enabled();
+    let show_roster = request.show_roster_enabled();
     s.frame_options = sim::FrameOptions {
         accumulated: 0,
         lineup_flash: None,
@@ -527,7 +539,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
     let [camera_ms, record_ms, wait_ms, convert_ms, stills_ms, write_ms] = &mut times;
     let mut stream = stdout_file().context("standard output")?;
     let view = request.view.unwrap_or(ViewName::Follow);
-    let needs_hud = s.placed.iter().any(|(b, _)| b.throw.player.is_some()) || show_hud || (show_players && !request.scene.players.is_empty());
+    let needs_hud = s.placed.iter().any(|(b, _)| b.throw.player.is_some()) || show_hud || show_roster || (show_players && !request.scene.players.is_empty());
     let mut hud = needs_hud.then(|| nades_render::hud::Hud::new(&s.gpu.device, crate::OFFSCREEN_FORMAT));
     // the frames drawn and waiting to be read, oldest first: number, readback, submission, whether it shows the crosshair
     let mut pending: std::collections::VecDeque<(u32, usize, wgpu::SubmissionIndex, bool)> = Default::default();
@@ -669,8 +681,14 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
                 crate::hud::killfeed(&mut r, &request.scene.kills, t, (width, height));
             }
             r
-        } else if show_hud || (show_players && !request.scene.players.is_empty()) {
-            sim::tactical_hud(&request.scene, t, &eye, (width, height), show_players, show_hud)
+        } else if show_hud || show_roster || (show_players && !request.scene.players.is_empty()) {
+            sim::tactical_hud(
+                &request.scene,
+                t,
+                &eye,
+                (width, height),
+                sim::TacticalHudOptions { show_players, show_hud, show_weapons, show_roster },
+            )
         } else {
             Vec::new()
         };

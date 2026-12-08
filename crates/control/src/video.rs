@@ -101,6 +101,12 @@ pub struct VideoRequest {
     /// Whether to draw short-lived 3D gunfire bullet tracer lines (defaults to `tactical || !scene.shots.is_empty()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_tracers: Option<bool>,
+    /// Whether to display compact short weapon tags on projected player nameplates (defaults to true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_weapons: Option<bool>,
+    /// Whether to draw the left/right team roster strips with HP, weapon, utility dots, and defuse kit (defaults to `show_hud`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_roster: Option<bool>,
 }
 
 /// Default flash marker linger duration when `tactical` is true and `flash_hold_seconds` is omitted.
@@ -459,6 +465,16 @@ impl VideoRequest {
         self.show_tracers.unwrap_or(self.tactical || !self.scene.shots.is_empty())
     }
 
+    /// Whether short weapon tags should be drawn on projected player nameplates (defaults to true).
+    pub fn show_weapons_enabled(&self) -> bool {
+        self.show_weapons.unwrap_or(true)
+    }
+
+    /// Whether broadcast-style left/right team roster strips should be drawn (defaults to `show_hud_enabled()`).
+    pub fn show_roster_enabled(&self) -> bool {
+        self.show_roster.unwrap_or_else(|| self.show_hud_enabled())
+    }
+
     pub fn validated(mut self) -> Result<Self, ControlError> {
         let invalid = |message: &str| ControlError::new("invalid_video", message, false);
         self.scene = self.scene.validated()?;
@@ -706,6 +722,8 @@ mod tests {
             xray_players: None,
             show_hud: None,
             show_tracers: None,
+            show_weapons: None,
+            show_roster: None,
         }
         .validated()
         .unwrap();
@@ -834,6 +852,8 @@ mod tests {
         assert!(req.xray_players_enabled());
         assert!(req.show_hud_enabled());
         assert!(req.show_tracers_enabled());
+        assert!(req.show_weapons_enabled());
+        assert!(req.show_roster_enabled());
 
         // Custom OrbitPoint (height up to 2500, fov 20..=110) on a throw-less scene
         let empty_scene = serde_json::json!({"map": "de_mirage"});
@@ -849,8 +869,19 @@ mod tests {
         assert!(!custom_orbit.xray_players_enabled());
         assert!(!custom_orbit.show_hud_enabled());
         assert!(!custom_orbit.show_tracers_enabled());
+        assert!(custom_orbit.show_weapons_enabled());
+        assert!(!custom_orbit.show_roster_enabled());
         let plain_json = serde_json::to_string(&custom_orbit).unwrap();
-        assert!(!plain_json.contains("tactical") && !plain_json.contains("flash_hold_seconds") && !plain_json.contains("show_players") && !plain_json.contains("xray_players") && !plain_json.contains("show_hud") && !plain_json.contains("show_tracers"));
+        assert!(
+            !plain_json.contains("tactical")
+                && !plain_json.contains("flash_hold_seconds")
+                && !plain_json.contains("show_players")
+                && !plain_json.contains("xray_players")
+                && !plain_json.contains("show_hud")
+                && !plain_json.contains("show_tracers")
+                && !plain_json.contains("show_weapons")
+                && !plain_json.contains("show_roster")
+        );
 
         // Overview works on a throw-less scene when players exist and include_players is true
         let players_only = serde_json::json!({
@@ -877,7 +908,9 @@ mod tests {
             "show_players": false,
             "xray_players": false,
             "show_hud": false,
-            "show_tracers": false
+            "show_tracers": false,
+            "show_weapons": false,
+            "show_roster": true
         }))
         .unwrap()
         .validated()
@@ -887,6 +920,8 @@ mod tests {
         assert!(!overridden.xray_players_enabled());
         assert!(!overridden.show_hud_enabled());
         assert!(!overridden.show_tracers_enabled());
+        assert!(!overridden.show_weapons_enabled());
+        assert!(overridden.show_roster_enabled());
 
         // Non-tactical scene with round still enables HUD by default
         let with_round = serde_json::from_value::<VideoRequest>(serde_json::json!({

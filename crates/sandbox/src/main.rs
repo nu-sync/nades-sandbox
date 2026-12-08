@@ -148,6 +148,8 @@ struct Args {
     xray_players: Option<bool>,
     show_hud: Option<bool>,
     show_tracers: Option<bool>,
+    show_weapons: Option<bool>,
+    show_roster: Option<bool>,
     frame_active: bool,
 }
 
@@ -229,6 +231,10 @@ fn args() -> Result<Args> {
             "--no-hud" => args.show_hud = Some(false),
             "--tracers" => args.show_tracers = Some(true),
             "--no-tracers" => args.show_tracers = Some(false),
+            "--weapons" => args.show_weapons = Some(true),
+            "--no-weapons" => args.show_weapons = Some(false),
+            "--roster" => args.show_roster = Some(true),
+            "--no-roster" => args.show_roster = Some(false),
             "--frame-active" => args.frame_active = true,
             "--ui" => {
                 #[cfg(feature = "gui")]
@@ -349,6 +355,8 @@ fn run() -> Result<()> {
                 xray_players: args.xray_players,
                 show_hud: args.show_hud,
                 show_tracers: args.show_tracers,
+                show_weapons: args.show_weapons,
+                show_roster: args.show_roster,
                 frame_active: args.frame_active,
                 out: Path::new(""),
             },
@@ -375,6 +383,8 @@ fn run() -> Result<()> {
             xray_players: args.xray_players,
             show_hud: args.show_hud,
             show_tracers: args.show_tracers,
+            show_weapons: args.show_weapons,
+            show_roster: args.show_roster,
             frame_active: args.frame_active,
             out,
         });

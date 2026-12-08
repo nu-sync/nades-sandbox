@@ -17,12 +17,24 @@ const MUTED: [u8; 3] = [145, 152, 165];
 const PILL_BG: [u8; 3] = [10, 12, 16];
 const BLIND_BG: [u8; 3] = [255, 242, 130];
 const BLIND_FG: [u8; 3] = [20, 20, 20];
-const WEAPON_BG: [u8; 3] = [36, 42, 54];
+const WEAPON_BG: [u8; 3] = [46, 54, 70];
+const WEAPON_FG: [u8; 3] = [218, 228, 242];
 const HS_BG: [u8; 3] = [212, 52, 48];
 const SMOKE_BG: [u8; 3] = [172, 184, 200];
 const SMOKE_FG: [u8; 3] = [16, 20, 26];
 const WALL_BG: [u8; 3] = [225, 128, 48];
 const WALL_FG: [u8; 3] = [18, 18, 18];
+const DEFUSE_CYAN: [u8; 3] = [65, 215, 240];
+const DEFUSE_LATE: [u8; 3] = [245, 95, 65];
+const TRACK_BG: [u8; 3] = [28, 34, 44];
+const KIT_BG: [u8; 3] = [56, 198, 222];
+const KIT_FG: [u8; 3] = [12, 20, 26];
+// Matches `nades_scene::stage::nade_color` so utility dots stay consistent across 3D and HUD.
+const UTIL_SMOKE: [u8; 3] = [217, 221, 227];
+const UTIL_FLASH: [u8; 3] = [255, 227, 107];
+const UTIL_HE: [u8; 3] = [255, 90, 79];
+const UTIL_MOLLY: [u8; 3] = [255, 138, 42];
+const UTIL_DECOY: [u8; 3] = [154, 166, 178];
 
 /// How long a kill stays visible in the top-right killfeed (seconds).
 pub const KILLFEED_HOLD_SECONDS: f64 = 5.0;
@@ -197,6 +209,94 @@ pub fn round_pill(out: &mut Vec<Rect>, round: Option<&RoundMeta>, players: &[Sce
     }
 }
 
+/// Exact bottom Y pixel coordinate of [`round_pill`] at `size`, so elements anchored beneath it never collide across rounding steps.
+fn round_pill_bottom(size: (u32, u32)) -> f32 {
+    let u = unit(size);
+    let dot = (2.0 * u).round().max(1.0);
+    let pad_y = (7.0 * u).round();
+    let accent_h = (2.0 * u).round().max(1.0);
+    (14.0 * u).round() + 7.0 * dot + 2.0 * pad_y + accent_h
+}
+
+/// Top-center active defuse progress bar/pill directly under `round_pill` while a CT is sticking a defuse
+/// (`DEFUSING 0:04` + progress bar fill). Returns the pill's screen bounding box `[x0, y0, x1, y1]` when drawn.
+pub fn defuse_bar(out: &mut Vec<Rect>, round: Option<&RoundMeta>, bomb: &[BombSample], t: f64, size: (u32, u32)) -> Option<[f32; 4]> {
+    let sample = bomb_at(bomb, t)?;
+    if !sample.is_defusing() {
+        return None;
+    }
+    let len = sample.defuse_length.unwrap_or(10.0).max(0.1);
+    let rem = sample.defuse_remaining.unwrap_or(len).clamp(0.0, len);
+    let progress = ((len - rem) / len).clamp(0.0, 1.0) as f32;
+    let has_kit = len <= 5.5;
+    let no_time = round.and_then(|r| r.bomb_remaining(t)).is_some_and(|b_rem| b_rem + 0.05 < rem);
+    let accent = if no_time { DEFUSE_LATE } else { DEFUSE_CYAN };
+
+    let u = unit(size);
+    let dot = (1.7 * u).round().max(1.0);
+    let badge_dot = (1.3 * u).round().max(1.0);
+    let pad_x = (10.0 * u).round();
+    let pad_y = (5.0 * u).round();
+    let accent_w = (3.0 * u).round().max(2.0);
+    let bar_h = (5.0 * u).round().max(3.0);
+    let bar_gap = (5.0 * u).round();
+    let elem_gap = (7.0 * u).round();
+    let badge_pad_x = (4.0 * u).round();
+    let badge_pad_y = (2.0 * u).round();
+
+    let status_text = format!("DEFUSING {}", format_clock(rem));
+    let badge_text = if has_kit { "KIT" } else { "10S" };
+    let status_w = text_width(&status_text, dot);
+    let badge_w = text_width(badge_text, badge_dot) + 2.0 * badge_pad_x;
+
+    let raw_defuser = sample.defuser.as_deref().map(|s| truncate_label(s, 10)).filter(|s| !s.is_empty());
+    let max_pill_w = (size.0 as f32 * 0.28).max(200.0 * u);
+    let defuser = raw_defuser.filter(|name| {
+        let w = accent_w + pad_x + text_width(name, dot) + elem_gap + status_w + elem_gap + badge_w + pad_x;
+        w <= max_pill_w
+    });
+    let defuser_w = defuser.as_deref().map_or(0.0, |n| text_width(n, dot) + elem_gap);
+
+    let inner_w = (defuser_w + status_w + elem_gap + badge_w).max(170.0 * u);
+    let total_w = accent_w + pad_x + inner_w + pad_x;
+    let text_h = 7.0 * dot;
+    let pill_h = pad_y + text_h + bar_gap + bar_h + pad_y;
+    let x0 = ((size.0 as f32 - total_w) * 0.5).round().max(8.0 * u);
+    // Sits cleanly 4u below round_pill at every resolution.
+    let y0 = (round_pill_bottom(size) + (4.0 * u).round().max(2.0)).round();
+    let x1 = x0 + total_w;
+    let y1 = y0 + pill_h;
+
+    out.push(Rect { at: [x0, y0, x1, y1], color: PILL_BG, alpha: 0.86 });
+    out.push(Rect { at: [x0, y0, x0 + accent_w, y1], color: accent, alpha: 0.98 });
+
+    let text_y = (y0 + pad_y).round();
+    let mut cursor = (x0 + accent_w + pad_x).round();
+    if let Some(name) = defuser.as_deref() {
+        text(out, name, (cursor, text_y), dot, CT_TEXT, 0.98);
+        cursor = (cursor + text_width(name, dot) + elem_gap).round();
+    }
+    text(out, &status_text, (cursor, text_y), dot, if no_time { DEFUSE_LATE } else { WHITE }, 0.98);
+
+    let badge_h = 7.0 * badge_dot + 2.0 * badge_pad_y;
+    let bx0 = (x1 - pad_x - badge_w).round();
+    let by0 = (text_y + (text_h - badge_h) * 0.5).round();
+    let (badge_bg, badge_fg) = if has_kit { (KIT_BG, KIT_FG) } else { (WEAPON_BG, MUTED) };
+    out.push(Rect { at: [bx0, by0, bx0 + badge_w, by0 + badge_h], color: badge_bg, alpha: 0.95 });
+    text(out, badge_text, ((bx0 + badge_pad_x).round(), (by0 + badge_pad_y).round()), badge_dot, badge_fg, 1.0);
+
+    let bar_x0 = (x0 + accent_w + pad_x).round();
+    let bar_x1 = (x1 - pad_x).round();
+    let bar_y0 = (text_y + text_h + bar_gap).round();
+    let bar_y1 = bar_y0 + bar_h;
+    out.push(Rect { at: [bar_x0, bar_y0, bar_x1, bar_y1], color: TRACK_BG, alpha: 0.92 });
+    let fill_w = ((bar_x1 - bar_x0) * progress).round();
+    if fill_w > 0.5 {
+        out.push(Rect { at: [bar_x0, bar_y0, bar_x0 + fill_w, bar_y1], color: accent, alpha: 0.98 });
+    }
+    Some([x0, y0, x1, y1])
+}
+
 /// A projected 3D player nameplate to lay out on the frame.
 #[derive(Debug, Clone)]
 pub struct Nameplate {
@@ -204,13 +304,15 @@ pub struct Nameplate {
     pub health: u8,
     pub side: Side,
     pub flashed: f32,
+    pub weapon: Option<String>,
     pub screen_x: f32,
     pub screen_y: f32,
     pub depth: f32,
 }
 
-/// Draws compact projected player nameplates (`<NAME> <HP>` plus `BLIND` badge when flashed), vertically de-overlapped.
-pub fn nameplates(out: &mut Vec<Rect>, mut plates: Vec<Nameplate>, size: (u32, u32)) {
+/// Draws compact projected player nameplates (`<NAME> <HP>`, optional `[WEAPON]` tag when `show_weapons` is true,
+/// plus `BLIND` badge when flashed), vertically de-overlapped against each other and any `avoid` HUD rects.
+pub fn nameplates(out: &mut Vec<Rect>, mut plates: Vec<Nameplate>, size: (u32, u32), show_weapons: bool, avoid: &[[f32; 4]]) {
     if plates.is_empty() {
         return;
     }
@@ -223,20 +325,30 @@ pub fn nameplates(out: &mut Vec<Rect>, mut plates: Vec<Nameplate>, size: (u32, u
     let gap_x = (4.0 * u).round();
     let gap_y = (3.0 * u).round();
     let badge_gap = (3.0 * u).round();
+    let wbadge_gap = (5.0 * u).round();
+    let wbadge_pad_x = (4.0 * u).round();
+    let wbadge_pad_y = (2.0 * u).round();
     let pill_h = 7.0 * dot + 2.0 * pad_y;
     let margin_x = (12.0 * u).round();
     let top_margin = (52.0 * u).round();
     let bottom_margin = (size.1 as f32 - 14.0 * u).round().max(top_margin + pill_h);
     let frame_w = size.0 as f32;
 
-    let mut placed: Vec<[f32; 4]> = Vec::with_capacity(plates.len());
+    let mut placed: Vec<[f32; 4]> = Vec::with_capacity(plates.len() + avoid.len());
+    placed.extend_from_slice(avoid);
     for plate in plates {
         let name = truncate_label(&plate.name, 12);
         let hp = format!("{}", plate.health);
         let name_w = text_width(&name, dot);
         let space_w = if name.is_empty() { 0.0 } else { 6.0 * dot };
         let hp_w = text_width(&hp, dot);
-        let main_w = accent_w + pad_x + name_w + space_w + hp_w + pad_x;
+        let wtag = if show_weapons {
+            plate.weapon.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(weapon_tag)
+        } else {
+            None
+        };
+        let wtag_w = wtag.as_deref().map_or(0.0, |t| text_width(t, dot) + 2.0 * wbadge_pad_x);
+        let main_w = accent_w + pad_x + name_w + space_w + hp_w + if wtag.is_some() { wbadge_gap + wtag_w } else { 0.0 } + pad_x;
         let blinded = plate.flashed > 0.1;
         let blind_w = if blinded { text_width("BLIND", dot) + 2.0 * pad_x } else { 0.0 };
         let total_w = main_w + if blinded { badge_gap + blind_w } else { 0.0 };
@@ -277,7 +389,7 @@ pub fn nameplates(out: &mut Vec<Rect>, mut plates: Vec<Nameplate>, size: (u32, u
         let hp_col = if plate.health <= 25 { BOMB_RED } else { WHITE };
 
         // Main pill + left team bar
-        out.push(Rect { at: [x0, y0, x0 + main_w, y1], color: PILL_BG, alpha: 0.74 });
+        out.push(Rect { at: [x0, y0, x0 + main_w, y1], color: PILL_BG, alpha: 0.76 });
         out.push(Rect { at: [x0, y0, x0 + accent_w, y1], color: accent_col, alpha: 0.96 });
         let text_y = (y0 + pad_y).round();
         let name_x = (x0 + accent_w + pad_x).round();
@@ -287,12 +399,257 @@ pub fn nameplates(out: &mut Vec<Rect>, mut plates: Vec<Nameplate>, size: (u32, u
         let hp_x = (name_x + name_w + space_w).round();
         text(out, &hp, (hp_x, text_y), dot, hp_col, 0.98);
 
+        if let Some(tag) = wtag.as_deref() {
+            let wx0 = (hp_x + hp_w + wbadge_gap).round();
+            let wy0 = (text_y - wbadge_pad_y).max(y0 + 1.0);
+            let wy1 = (text_y + 7.0 * dot + wbadge_pad_y).min(y1 - 1.0);
+            out.push(Rect { at: [wx0, wy0, wx0 + wtag_w, wy1], color: WEAPON_BG, alpha: 0.94 });
+            text(out, tag, ((wx0 + wbadge_pad_x).round(), text_y), dot, WEAPON_FG, 0.98);
+        }
+
         if blinded {
             let bx0 = x0 + main_w + badge_gap;
             out.push(Rect { at: [bx0, y0, bx0 + blind_w, y1], color: BLIND_BG, alpha: 0.94 });
             text(out, "BLIND", ((bx0 + pad_x).round(), text_y), dot, BLIND_FG, 1.0);
         }
     }
+}
+
+/// Compact broadcast-style team roster strips (left edge = T, right edge = CT), positioned cleanly below the
+/// top-right killfeed (`y >= 204u`) and well above the bottom-left caption. Lists each alive player's HP, primary
+/// weapon tag, colored utility dots, and CT defuse kit indicator (`KIT`). Returns the outer bounding boxes of
+/// any drawn team strips so projected nameplates can avoid them.
+pub fn team_rosters(out: &mut Vec<Rect>, players: &[ScenePlayer], t: f64, size: (u32, u32)) -> Vec<[f32; 4]> {
+    if players.is_empty() || !t.is_finite() {
+        return Vec::new();
+    }
+    struct RosterRow {
+        name: String,
+        health: u8,
+        weapon: Option<String>,
+        smokes: u8,
+        flashes: u8,
+        hes: u8,
+        mollies: u8,
+        decoys: u8,
+        has_kit: bool,
+        flashed: bool,
+    }
+    let mut t_rows: Vec<RosterRow> = Vec::with_capacity(5);
+    let mut ct_rows: Vec<RosterRow> = Vec::with_capacity(5);
+    for p in players {
+        let Some(s) = p.at(t) else { continue };
+        if !s.alive {
+            continue;
+        }
+        let weapon = s
+            .primary_weapon
+            .as_deref()
+            .or(s.weapon.as_deref())
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(weapon_tag);
+        let row = RosterRow {
+            name: truncate_label(&p.name, 10),
+            health: s.health,
+            weapon,
+            smokes: s.utility.smokes,
+            flashes: s.utility.flashes,
+            hes: s.utility.hes,
+            mollies: s.utility.mollies,
+            decoys: s.utility.decoys,
+            has_kit: s.utility.has_kit,
+            flashed: s.flashed > 0.1,
+        };
+        match p.side {
+            Side::T => t_rows.push(row),
+            Side::Ct => ct_rows.push(row),
+        }
+    }
+    if t_rows.is_empty() && ct_rows.is_empty() {
+        return Vec::new();
+    }
+
+    let u = unit(size);
+    let dot = (1.5 * u).round().max(1.0);
+    let mini_dot = (1.2 * u).round().max(1.0);
+    let accent_w = (3.0 * u).round().max(2.0);
+    let pad_x = (7.0 * u).round();
+    let pad_y = (5.0 * u).round();
+    let hp_bar_h = (2.5 * u).round().max(2.0);
+    let wpad_x = (4.0 * u).round();
+    let wpad_y = (1.5 * u).round().max(1.0);
+    let elem_gap = (6.0 * u).round();
+    let util_sz = (8.0 * u).round().max(5.0);
+    let util_gap = (4.0 * u).round().max(2.0);
+    let text_h = 7.0 * dot;
+    let bot_h = (7.0 * mini_dot + 2.0 * wpad_y).max(util_sz);
+    let row_h = (pad_y + text_h + (5.0 * u).round() + bot_h + (4.0 * u).round() + hp_bar_h).round();
+    let row_gap = (4.0 * u).round();
+    let margin_x = (14.0 * u).round();
+    let strip_w = (204.0 * u).round().min((size.0 as f32 * 0.22).round()).max(150.0 * u);
+    // Anchored strictly below worst-case 5-row top-right killfeed (y ≈ 54..174u) and well above bottom-left caption.
+    let start_y = (204.0 * u).round();
+    let max_bottom = (size.1 as f32 - 58.0 * u).round();
+
+    let draw_side = |out: &mut Vec<Rect>, rows: &[RosterRow], side: Side| -> Option<[f32; 4]> {
+        let is_left = side == Side::T;
+        let x0 = if is_left { margin_x } else { (size.0 as f32 - margin_x - strip_w).round().max(margin_x) };
+        let x1 = x0 + strip_w;
+        let (accent_col, name_col) = match side {
+            Side::T => (T_COLOR, T_TEXT),
+            Side::Ct => (CT_COLOR, CT_TEXT),
+        };
+        let inner_x0 = if is_left { x0 + accent_w + pad_x } else { x0 + pad_x };
+        let inner_x1 = if is_left { x1 - pad_x } else { x1 - accent_w - pad_x };
+        let bar_x0 = if is_left { x0 + accent_w } else { x0 };
+        let bar_x1 = if is_left { x1 } else { x1 - accent_w };
+
+        let mut y = start_y;
+        let mut drawn_bottom = start_y;
+        for row in rows {
+            let y0 = y;
+            let y1 = y0 + row_h;
+            if y1 > max_bottom {
+                break;
+            }
+            drawn_bottom = y1;
+            // Background + outer team accent bar.
+            out.push(Rect { at: [x0, y0, x1, y1], color: PILL_BG, alpha: 0.78 });
+            if is_left {
+                out.push(Rect { at: [x0, y0, x0 + accent_w, y1], color: accent_col, alpha: 0.96 });
+            } else {
+                out.push(Rect { at: [x1 - accent_w, y0, x1, y1], color: accent_col, alpha: 0.96 });
+            }
+
+            // Bottom HP progress bar.
+            let hp_y0 = y1 - hp_bar_h;
+            out.push(Rect { at: [bar_x0, hp_y0, bar_x1, y1], color: TRACK_BG, alpha: 0.85 });
+            let frac = (f32::from(row.health) / 100.0).clamp(0.0, 1.0);
+            let fill_w = ((bar_x1 - bar_x0) * frac).round();
+            let hp_bar_col = if row.health <= 25 { BOMB_RED } else { accent_col };
+            if fill_w > 0.5 {
+                if is_left {
+                    out.push(Rect { at: [bar_x0, hp_y0, bar_x0 + fill_w, y1], color: hp_bar_col, alpha: 0.92 });
+                } else {
+                    out.push(Rect { at: [bar_x1 - fill_w, hp_y0, bar_x1, y1], color: hp_bar_col, alpha: 0.92 });
+                }
+            }
+
+            // Top sub-row: HP, player name, and primary weapon badge.
+            let top_y = (y0 + pad_y).round();
+            let hp_str = format!("{}", row.health);
+            let hp_w = text_width(&hp_str, dot);
+            let hp_slot_w = text_width("100", dot).max(hp_w);
+            let hp_col = if row.health <= 25 { BOMB_RED } else { WHITE };
+            let w_badge_w = row.weapon.as_deref().map_or(0.0, |w| text_width(w, mini_dot) + 2.0 * wpad_x);
+            let avail_name_w = (inner_x1 - inner_x0 - hp_slot_w - elem_gap - if w_badge_w > 0.0 { w_badge_w + elem_gap } else { 0.0 }).max(0.0);
+            let mut disp_name = row.name.clone();
+            while !disp_name.is_empty() && text_width(&disp_name, dot) > avail_name_w {
+                disp_name.pop();
+            }
+            let disp_name_w = text_width(&disp_name, dot);
+
+            let badge_h = 7.0 * mini_dot + 2.0 * wpad_y;
+            let wby0 = (top_y + (text_h - badge_h) * 0.5).round();
+            if is_left {
+                text(out, &hp_str, (inner_x0.round(), top_y), dot, hp_col, 0.98);
+                let nx = (inner_x0 + hp_slot_w + elem_gap).round();
+                if !disp_name.is_empty() {
+                    text(out, &disp_name, (nx, top_y), dot, name_col, 0.98);
+                }
+                if let Some(w) = row.weapon.as_deref() {
+                    let wx0 = (inner_x1 - w_badge_w).round();
+                    out.push(Rect { at: [wx0, wby0, wx0 + w_badge_w, wby0 + badge_h], color: WEAPON_BG, alpha: 0.94 });
+                    text(out, w, ((wx0 + wpad_x).round(), (wby0 + wpad_y).round()), mini_dot, WEAPON_FG, 0.98);
+                }
+            } else {
+                if let Some(w) = row.weapon.as_deref() {
+                    let wx0 = inner_x0.round();
+                    out.push(Rect { at: [wx0, wby0, wx0 + w_badge_w, wby0 + badge_h], color: WEAPON_BG, alpha: 0.94 });
+                    text(out, w, ((wx0 + wpad_x).round(), (wby0 + wpad_y).round()), mini_dot, WEAPON_FG, 0.98);
+                }
+                let hx = (inner_x1 - hp_w).round();
+                text(out, &hp_str, (hx, top_y), dot, hp_col, 0.98);
+                if !disp_name.is_empty() {
+                    let nx = (inner_x1 - hp_slot_w - elem_gap - disp_name_w).round();
+                    text(out, &disp_name, (nx, top_y), dot, name_col, 0.98);
+                }
+            }
+
+            // Bottom sub-row: colored utility dots + KIT badge + optional BLIND badge.
+            let bot_y0 = (top_y + text_h + (5.0 * u).round()).round();
+            let dot_y0 = (bot_y0 + (bot_h - util_sz) * 0.5).round();
+            let mut dots: Vec<[u8; 3]> = Vec::with_capacity(6);
+            for (count, col) in [(row.smokes, UTIL_SMOKE), (row.flashes, UTIL_FLASH), (row.hes, UTIL_HE), (row.mollies, UTIL_MOLLY), (row.decoys, UTIL_DECOY)] {
+                dots.extend(std::iter::repeat_n(col, usize::from(count)));
+            }
+
+            let kit_w = if row.has_kit { text_width("KIT", mini_dot) + 2.0 * wpad_x } else { 0.0 };
+            let blind_w = if row.flashed { text_width("BLIND", mini_dot) + 2.0 * wpad_x } else { 0.0 };
+            let by0 = (bot_y0 + (bot_h - badge_h) * 0.5).round();
+
+            if is_left {
+                let mut cx = inner_x0.round();
+                for col in &dots {
+                    if cx + util_sz > inner_x1 {
+                        break;
+                    }
+                    out.push(Rect { at: [cx, dot_y0, cx + util_sz, dot_y0 + util_sz], color: *col, alpha: 0.96 });
+                    cx += util_sz + util_gap;
+                }
+                if row.has_kit && cx + kit_w <= inner_x1 {
+                    if !dots.is_empty() {
+                        cx += (2.0 * u).round();
+                    }
+                    out.push(Rect { at: [cx, by0, cx + kit_w, by0 + badge_h], color: KIT_BG, alpha: 0.95 });
+                    text(out, "KIT", ((cx + wpad_x).round(), (by0 + wpad_y).round()), mini_dot, KIT_FG, 1.0);
+                    cx += kit_w + util_gap;
+                }
+                if row.flashed && cx + blind_w <= inner_x1 {
+                    out.push(Rect { at: [cx, by0, cx + blind_w, by0 + badge_h], color: BLIND_BG, alpha: 0.95 });
+                    text(out, "BLIND", ((cx + wpad_x).round(), (by0 + wpad_y).round()), mini_dot, BLIND_FG, 1.0);
+                }
+            } else {
+                let mut cx = inner_x1.round();
+                if row.has_kit && cx - kit_w >= inner_x0 {
+                    cx -= kit_w;
+                    out.push(Rect { at: [cx, by0, cx + kit_w, by0 + badge_h], color: KIT_BG, alpha: 0.95 });
+                    text(out, "KIT", ((cx + wpad_x).round(), (by0 + wpad_y).round()), mini_dot, KIT_FG, 1.0);
+                    cx -= util_gap + (2.0 * u).round();
+                }
+                for col in dots.iter().rev() {
+                    if cx - util_sz < inner_x0 {
+                        break;
+                    }
+                    cx -= util_sz;
+                    out.push(Rect { at: [cx, dot_y0, cx + util_sz, dot_y0 + util_sz], color: *col, alpha: 0.96 });
+                    cx -= util_gap;
+                }
+                if row.flashed && cx - blind_w >= inner_x0 {
+                    cx -= blind_w;
+                    out.push(Rect { at: [cx, by0, cx + blind_w, by0 + badge_h], color: BLIND_BG, alpha: 0.95 });
+                    text(out, "BLIND", ((cx + wpad_x).round(), (by0 + wpad_y).round()), mini_dot, BLIND_FG, 1.0);
+                }
+            }
+
+            y = y1 + row_gap;
+        }
+        (drawn_bottom > start_y).then_some([x0, start_y, x1, drawn_bottom])
+    };
+
+    let mut bounds = Vec::with_capacity(2);
+    if !t_rows.is_empty()
+        && let Some(b) = draw_side(out, &t_rows, Side::T)
+    {
+        bounds.push(b);
+    }
+    if !ct_rows.is_empty()
+        && let Some(b) = draw_side(out, &ct_rows, Side::Ct)
+    {
+        bounds.push(b);
+    }
+    bounds
 }
 
 /// Bottom-left translucent scenario caption pill.
@@ -325,10 +682,10 @@ pub fn weapon_tag(weapon: &str) -> String {
     let lower = weapon.trim().to_ascii_lowercase();
     let base = lower.strip_prefix("weapon_").unwrap_or(&lower);
     let known = match base {
-        "ak47" => Some("AK47"),
-        "m4a1_silencer" | "m4a1_silencer_off" => Some("M4A1-S"),
-        "m4a1" => Some("M4A4"),
-        "usp_silencer" | "usp_silencer_off" => Some("USP-S"),
+        "ak47" | "ak-47" => Some("AK47"),
+        "m4a1_silencer" | "m4a1_silencer_off" | "m4a1-s" => Some("M4A1-S"),
+        "m4a1" | "m4a4" => Some("M4A4"),
+        "usp_silencer" | "usp_silencer_off" | "usp-s" => Some("USP-S"),
         "hkp2000" => Some("P2000"),
         "glock" => Some("GLOCK"),
         "deagle" => Some("DEAGLE"),
@@ -362,7 +719,7 @@ pub fn weapon_tag(weapon: &str) -> String {
         "taser" => Some("ZEUS"),
         "hegrenade" => Some("HE"),
         "inferno" | "molotov" => Some("MOLLY"),
-        "incgrenade" => Some("INC"),
+        "incgrenade" | "incendiary" => Some("INC"),
         "flashbang" => Some("FLASH"),
         "smokegrenade" => Some("SMOKE"),
         "decoy" => Some("DECOY"),
@@ -562,10 +919,12 @@ mod tests {
         nameplates(
             &mut plate_rects,
             vec![
-                Nameplate { name: "donk".into(), health: 100, side: Side::T, flashed: 1.5, screen_x: 640.0, screen_y: 360.0, depth: 5.0 },
-                Nameplate { name: "huNter-".into(), health: 22, side: Side::Ct, flashed: 0.0, screen_x: 640.0, screen_y: 360.0, depth: 8.0 },
+                Nameplate { name: "donk".into(), health: 100, side: Side::T, flashed: 1.5, weapon: Some("ak47".into()), screen_x: 640.0, screen_y: 360.0, depth: 5.0 },
+                Nameplate { name: "huNter-".into(), health: 22, side: Side::Ct, flashed: 0.0, weapon: Some("m4a1_silencer".into()), screen_x: 640.0, screen_y: 360.0, depth: 8.0 },
             ],
             size,
+            true,
+            &[],
         );
         let bgs: Vec<&Rect> = plate_rects.iter().filter(|r| r.color == PILL_BG).collect();
         assert_eq!(bgs.len(), 2);
@@ -593,7 +952,7 @@ mod tests {
             ct_team: Some("Nemiga".into()),
             label: None,
         };
-        let sample = |t: f64, state: BombState| BombSample { t, pos: [0.0; 3], state, carrier: None, site: Some("A".into()) };
+        let sample = |t: f64, state: BombState| BombSample { t, pos: [0.0; 3], state, carrier: None, site: Some("A".into()), defuser: None, defuse_length: None, defuse_remaining: None };
         let bomb = vec![sample(0.0, BombState::Planted), sample(10.0, BombState::Defused), sample(36.0, BombState::Exploded)];
 
         // While planted: red countdown accent is active.
@@ -677,5 +1036,226 @@ mod tests {
         let mut r3 = Vec::new();
         killfeed(&mut r3, &kills, 12.0, size);
         assert!(r3.is_empty());
+    }
+
+    #[test]
+    fn weapon_tags_toggle_on_nameplates_and_deoverlap_defuse_bar() {
+        let size = (1280, 720);
+        assert_eq!(weapon_tag("awp"), "AWP");
+        assert_eq!(weapon_tag("ak-47"), "AK47");
+        assert_eq!(weapon_tag("weapon_mp9"), "MP9");
+        assert_eq!(weapon_tag("smokegrenade"), "SMOKE");
+        assert_eq!(weapon_tag("flashbang"), "FLASH");
+        assert_eq!(weapon_tag("incendiary"), "INC");
+
+        let mk_plate = || Nameplate {
+            name: "ZywOo".into(),
+            health: 85,
+            side: Side::T,
+            flashed: 0.0,
+            weapon: Some("awp".into()),
+            screen_x: 640.0,
+            screen_y: 66.0,
+            depth: 4.0,
+        };
+        let mut with_weap = Vec::new();
+        nameplates(&mut with_weap, vec![mk_plate()], size, true, &[]);
+        assert!(with_weap.iter().any(|r| r.color == WEAPON_BG), "weapon tag badge drawn when show_weapons=true");
+
+        let mut without_weap = Vec::new();
+        nameplates(&mut without_weap, vec![mk_plate()], size, false, &[]);
+        assert!(!without_weap.iter().any(|r| r.color == WEAPON_BG), "weapon tag omitted when show_weapons=false");
+
+        // Nameplate near top-center must nudge cleanly below an active defuse_bar rect.
+        let avoid = [[510.0, 48.0, 770.0, 78.0]];
+        let mut nudged = Vec::new();
+        nameplates(&mut nudged, vec![mk_plate()], size, true, &avoid);
+        let bg = nudged.iter().find(|r| r.color == PILL_BG).unwrap();
+        assert!(bg.at[1] >= avoid[0][3], "nameplate must clear defuse_bar: plate={:?} avoid={:?}", bg.at, avoid[0]);
+    }
+
+    #[test]
+    fn defuse_bar_tracks_kit_vs_nokit_progress_and_late_warning() {
+        let size = (1280, 720);
+        let round = RoundMeta {
+            number: Some(18),
+            clock_offset: 116.0,
+            round_time: 115.0,
+            bomb_planted_at: Some(-2.0),
+            bomb_timer: 40.0,
+            t_score: Some(9),
+            ct_score: Some(8),
+            t_team: Some("Team Vitality".into()),
+            ct_team: Some("G2 Esports".into()),
+            label: None,
+        };
+        let bomb = vec![
+            BombSample { t: 0.0, pos: [0.0; 3], state: BombState::Planted, carrier: None, site: Some("A".into()), defuser: None, defuse_length: None, defuse_remaining: None },
+            BombSample {
+                t: 26.0,
+                pos: [0.0; 3],
+                state: BombState::Planted,
+                carrier: None,
+                site: Some("A".into()),
+                defuser: Some("NertZ".into()),
+                defuse_length: Some(5.0),
+                defuse_remaining: Some(5.0),
+            },
+            BombSample { t: 31.0, pos: [0.0; 3], state: BombState::Defused, carrier: None, site: Some("A".into()), defuser: None, defuse_length: None, defuse_remaining: None },
+        ];
+
+        // Before defuse starts or after defuse finishes: nothing drawn.
+        let mut r_before = Vec::new();
+        assert!(defuse_bar(&mut r_before, Some(&round), &bomb, 20.0, size).is_none());
+        assert!(r_before.is_empty());
+        let mut r_after = Vec::new();
+        assert!(defuse_bar(&mut r_after, Some(&round), &bomb, 31.5, size).is_none());
+
+        // Mid-defuse with kit (on time: 10s bomb remaining vs 3s defuse remaining): cyan progress + KIT badge.
+        let mut r_early = Vec::new();
+        let rect_early = defuse_bar(&mut r_early, Some(&round), &bomb, 27.0, size).unwrap();
+        let mut r_late_prog = Vec::new();
+        let _ = defuse_bar(&mut r_late_prog, Some(&round), &bomb, 30.0, size).unwrap();
+        assert!(r_early.iter().any(|r| r.color == DEFUSE_CYAN));
+        assert!(r_early.iter().any(|r| r.color == KIT_BG));
+        let fill_w = |rects: &[Rect]| {
+            rects
+                .iter()
+                .filter(|r| r.color == DEFUSE_CYAN && (r.at[3] - r.at[1]) <= 8.0)
+                .map(|r| r.at[2] - r.at[0])
+                .fold(0.0f32, f32::max)
+        };
+        assert!(fill_w(&r_late_prog) > fill_w(&r_early), "progress bar grows as defuse advances");
+
+        // Too-late no-kit defuse (bomb remaining 3s < defuse remaining 8s): urgent DEFUSE_LATE color, no KIT badge.
+        let late_bomb = vec![BombSample {
+            t: 35.0,
+            pos: [0.0; 3],
+            state: BombState::Planted,
+            carrier: None,
+            site: Some("A".into()),
+            defuser: Some("MATYS".into()),
+            defuse_length: Some(10.0),
+            defuse_remaining: Some(8.0),
+        }];
+        let mut r_too_late = Vec::new();
+        assert!(defuse_bar(&mut r_too_late, Some(&round), &late_bomb, 35.0, size).is_some());
+        assert!(r_too_late.iter().any(|r| r.color == DEFUSE_LATE));
+        assert!(!r_too_late.iter().any(|r| r.color == KIT_BG));
+        assert!(rect_early[1] >= 46.0 && rect_early[3] <= 90.0);
+    }
+
+    #[test]
+    fn full_tactical_hud_has_zero_collisions_across_round_pill_defuse_killfeed_rosters_and_caption() {
+        use nades_control::scene::{PlayerUtility, WorldPlayerSample};
+
+        let round = RoundMeta {
+            number: Some(18),
+            clock_offset: 116.0,
+            round_time: 115.0,
+            bomb_planted_at: Some(-2.0),
+            bomb_timer: 40.0,
+            t_score: Some(9),
+            ct_score: Some(8),
+            t_team: Some("Team Vitality".into()),
+            ct_team: Some("G2 Esports".into()),
+            label: Some("Team Vitality vs G2 Esports, round 18".into()),
+        };
+        let bomb = vec![BombSample {
+            t: 26.0,
+            pos: [0.0; 3],
+            state: BombState::Planted,
+            carrier: None,
+            site: Some("A".into()),
+            defuser: Some("NertZ".into()),
+            defuse_length: Some(5.0),
+            defuse_remaining: Some(5.0),
+        }];
+        let mk_player = |name: &str, side: Side, alive: bool, hp: u8, prim: &str, util: PlayerUtility| ScenePlayer {
+            name: name.into(),
+            side,
+            samples: vec![WorldPlayerSample {
+                t: 0.0,
+                feet: [0.0; 3],
+                eye: 64.0,
+                pitch: 0.0,
+                yaw: 0.0,
+                alive,
+                health: hp,
+                flashed: 0.0,
+                weapon: Some(prim.into()),
+                primary_weapon: Some(prim.into()),
+                utility: util,
+            }],
+        };
+        let full_util = PlayerUtility { smokes: 1, flashes: 2, hes: 1, mollies: 1, decoys: 0, has_kit: false };
+        let ct_kit = PlayerUtility { smokes: 1, flashes: 1, hes: 0, mollies: 1, decoys: 1, has_kit: true };
+        let players = vec![
+            mk_player("ZywOo", Side::T, true, 85, "awp", full_util),
+            mk_player("ropz", Side::T, true, 14, "ak47", PlayerUtility::default()),
+            mk_player("flameZ", Side::T, true, 100, "ak47", full_util),
+            mk_player("mezii", Side::T, true, 66, "galilar", PlayerUtility::default()),
+            mk_player("apEX", Side::T, true, 52, "mac10", full_util),
+            mk_player("NertZ", Side::Ct, true, 34, "m4a1_silencer", ct_kit),
+            mk_player("MATYS", Side::Ct, true, 100, "m4a1", ct_kit),
+            mk_player("huNter-", Side::Ct, true, 78, "mp9", PlayerUtility::default()),
+            mk_player("HeavyGod", Side::Ct, true, 90, "famas", ct_kit),
+            mk_player("r1nkle", Side::Ct, true, 41, "awp", PlayerUtility::default()),
+            mk_player("DeadPlayer", Side::Ct, false, 0, "usp_silencer", ct_kit),
+        ];
+        let kills: Vec<KillEvent> = (0..5)
+            .map(|i| KillEvent {
+                t: 25.0 + i as f64 * 0.4,
+                attacker: Some(format!("Attacker{i}")),
+                attacker_side: Some(Side::Ct),
+                victim: format!("Victim{i}"),
+                victim_side: Some(Side::T),
+                weapon: "m4a1_silencer".into(),
+                headshot: true,
+                thrusmoke: i == 0,
+                assisted_flash: i == 1,
+                penetrated: i == 2,
+            })
+            .collect();
+
+        let bbox = |rects: &[Rect]| -> [f32; 4] {
+            rects.iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |acc, r| {
+                [acc[0].min(r.at[0]), acc[1].min(r.at[1]), acc[2].max(r.at[2]), acc[3].max(r.at[3])]
+            })
+        };
+        let overlaps = |a: [f32; 4], b: [f32; 4]| a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+
+        for size in [(1280u32, 720u32), (960u32, 540u32)] {
+            let (mut r_pill, mut r_def, mut r_kf, mut r_ros, mut r_cap) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            round_pill(&mut r_pill, Some(&round), &players, &bomb, 28.0, size);
+            let def_box = defuse_bar(&mut r_def, Some(&round), &bomb, 28.0, size).unwrap();
+            killfeed(&mut r_kf, &kills, 28.0, size);
+            let roster_boxes = team_rosters(&mut r_ros, &players, 28.0, size);
+            caption(&mut r_cap, round.label.as_deref().unwrap(), size);
+
+            // Roster renders all 10 alive players (skipping DeadPlayer), plus utility dots and KIT badges.
+            let roster_cards: Vec<&Rect> = r_ros.iter().filter(|r| r.color == PILL_BG).collect();
+            assert_eq!(roster_cards.len(), 10, "5 T + 5 CT alive cards (dead skipped)");
+            assert_eq!(roster_boxes.len(), 2, "left T + right CT strips");
+            assert!(r_ros.iter().any(|r| r.color == UTIL_SMOKE));
+            assert!(r_ros.iter().any(|r| r.color == UTIL_FLASH));
+            assert!(r_ros.iter().any(|r| r.color == UTIL_HE));
+            assert!(r_ros.iter().any(|r| r.color == UTIL_MOLLY));
+            assert!(r_ros.iter().any(|r| r.color == UTIL_DECOY));
+            assert!(r_ros.iter().any(|r| r.color == KIT_BG));
+
+            let pill_box = bbox(&r_pill);
+            let kf_box = bbox(&r_kf);
+            let cap_box = bbox(&r_cap);
+            let t_box = roster_boxes[0];
+            let ct_box = roster_boxes[1];
+            let zones = [("round_pill", pill_box), ("defuse_bar", def_box), ("killfeed", kf_box), ("t_roster", t_box), ("ct_roster", ct_box), ("caption", cap_box)];
+            for (i, &(name, z)) in zones.iter().enumerate() {
+                assert!(z[0] >= 0.0 && z[1] >= 0.0 && z[2] <= size.0 as f32 && z[3] <= size.1 as f32, "{name} out of bounds on {size:?}: {z:?}");
+                for &(other_name, oz) in zones.iter().skip(i + 1) {
+                    assert!(!overlaps(z, oz), "{name} {z:?} overlaps {other_name} {oz:?} on {size:?}");
+                }
+            }
+        }
     }
 }

@@ -17,7 +17,7 @@ use anyhow::{Context as _, Result, bail};
 use awpy::{EventDatasetSelection, Parser};
 use nades_control::scene::{
     BombSample, BombState, Click, Grenade, Input, KillEvent, MAX_BOMB_SAMPLES, MAX_EFFECT_DURATION, MAX_KILLS, MAX_PLAYERS, MAX_SAMPLES, MAX_SHOTS, MAX_START, MAX_THROWS, Movement, PlayerSample,
-    PlayerTrack, RoundMeta, STANDING_EYE, Scene, ScenePlayer, SceneThrow, ShotEvent, Side, ViewModel, WorldPlayerSample,
+    PlayerTrack, PlayerUtility, RoundMeta, STANDING_EYE, Scene, ScenePlayer, SceneThrow, ShotEvent, Side, ViewModel, WorldPlayerSample,
 };
 
 /// One grenade thrown in a demo.
@@ -70,12 +70,25 @@ impl Thrown {
 /// Networked `m_bIsIncGrenade` flag indexed by `(entity_id, entity_serial)`.
 type IncendiaryFlags = HashMap<(i32, u32), bool>;
 
+/// Deduplication key for bomb state transitions during a round entity pass.
+#[derive(PartialEq, Eq)]
+struct BombStateKey {
+    state: BombState,
+    carrier: Option<String>,
+    site: Option<String>,
+    defuser: Option<String>,
+    defuse_length_ms: Option<u32>,
+}
+
 /// One tick's resolved bomb observation before downsampling into [`BombSample`].
 struct BombObservation {
     pos: [f64; 3],
     state: BombState,
     carrier: Option<String>,
     site: Option<String>,
+    defuser: Option<String>,
+    defuse_length: Option<f64>,
+    defuse_remaining: Option<f64>,
 }
 
 /// Team score, clan name, and round-time snapshot captured at the start of a round.
@@ -649,8 +662,10 @@ impl Demo {
         let mut seen_controllers: HashMap<PlayerKey, (String, Side)> = HashMap::new();
         let mut bomb_samples: Vec<BombSample> = Vec::new();
         let mut last_bomb_pos: Option<[f64; 3]> = None;
-        let mut last_bomb_state: Option<(BombState, Option<String>, Option<String>)> = None;
+        let mut last_bomb_state: Option<BombStateKey> = None;
         let mut last_bomb_sample_tick: i32 = i32::MIN;
+        // Active defuse tracker: (defuser_name, defuse_length, initial_remaining, start_tick)
+        let mut active_defuse: Option<(Option<String>, f64, f64, i32)> = None;
         let mut observed_plant_tick: Option<i32> = plant_event.map(|b| b.tick);
         let mut observed_bomb_timer: Option<f64> = None;
         let mut live_snap = self.round_snapshots.get(round_idx).cloned().unwrap_or_default();
@@ -718,7 +733,9 @@ impl Demo {
 
             // ── Players ──
             let is_stride = (tick - origin_tick) % WORLD_STRIDE == 0 || tick == origin_tick || tick == window_end_tick;
-            let mut pawn_pos_by_id: HashMap<awpy::EntityId, ([f64; 3], Option<String>, bool)> = HashMap::new();
+            // (feet, name, alive, has_kit)
+            let mut pawn_pos_by_id: HashMap<awpy::EntityId, ([f64; 3], Option<String>, bool, bool)> = HashMap::new();
+            let mut defusing_pawn: Option<(String, bool)> = None;
 
             for (_, pawn) in ctx.entities().iter() {
                 if !pawn.active || pawn.class_name.as_ref() != "CCSPlayerPawn" {
@@ -739,7 +756,11 @@ impl Demo {
                 let life_state = pawn.get_i64(keys.life_state);
                 let alive = health_raw > 0 && life_state == 0;
                 let health = if alive { health_raw.clamp(0, 100) as u8 } else { 0 };
-                pawn_pos_by_id.insert(pawn.id(), (raw_feet, Some(clean_name.clone()), alive));
+                let has_kit = alive && pawn.get_bool(keys.has_defuser);
+                if alive && pawn.get_bool(keys.is_defusing) {
+                    defusing_pawn = Some((clean_name.clone(), has_kit));
+                }
+                pawn_pos_by_id.insert(pawn.id(), (raw_feet, Some(clean_name.clone()), alive, has_kit));
 
                 let cur_flash_dur = pawn.get_f32(keys.flash_duration);
                 let entry = players.entry(key.clone()).or_insert_with(|| WorldPlayerAccum::new(clean_name, player_side, cur_flash_dur));
@@ -776,6 +797,12 @@ impl Demo {
                     None
                 };
 
+                let (primary_weapon, utility) = if alive {
+                    resolve_player_loadout(ctx, pawn, keys, has_kit, &mut weapon_def_keys)
+                } else {
+                    (None, PlayerUtility::default())
+                };
+
                 // Freeze feet at last alive / death location once dead so dead markers never drift.
                 let feet = if alive {
                     entry.last_alive_feet = Some(raw_feet);
@@ -800,7 +827,9 @@ impl Demo {
                     || (flashed > 0.0 && entry.prev_flashed == 0.0)
                     || (flashed == 0.0 && entry.prev_flashed > 0.0)
                     || (flashed > entry.prev_flashed + 0.05)
-                    || (alive && entry.prev_weapon != weapon);
+                    || (alive && entry.prev_weapon != weapon)
+                    || (alive && entry.prev_primary_weapon != primary_weapon)
+                    || (alive && entry.prev_utility != utility);
 
                 let want_emit = state_changed || (alive && is_stride) || (!alive && tick == window_end_tick);
                 if want_emit && entry.samples.len() < MAX_SAMPLES && entry.samples.last().is_none_or(|s| t > s.t) {
@@ -814,12 +843,16 @@ impl Demo {
                         health,
                         flashed,
                         weapon: weapon.map(str::to_string),
+                        primary_weapon: primary_weapon.map(str::to_string),
+                        utility,
                     });
                 }
                 entry.prev_alive = Some(alive);
                 entry.prev_health = Some(health);
                 entry.prev_flashed = flashed;
                 entry.prev_weapon = weapon;
+                entry.prev_primary_weapon = primary_weapon;
+                entry.prev_utility = utility;
             }
 
             // ── Bomb ──
@@ -854,11 +887,77 @@ impl Demo {
                 } else {
                     BombState::Planted
                 };
+                let (defuser, defuse_length, defuse_remaining) = if state == BombState::Planted {
+                    let pc4_defusing = pc4.get_bool(keys.pc4_being_defused);
+                    let handle_defuser = pc4
+                        .get_handle(keys.pc4_defuser)
+                        .filter(|&h| h != awpy::INVALID_ENTITY_HANDLE)
+                        .and_then(|h| ctx.entities().get_by_handle(h))
+                        .and_then(|pawn| {
+                            pawn_pos_by_id
+                                .get(&pawn.id())
+                                .map(|(_, name, _, kit)| (name.clone(), *kit))
+                                .or_else(|| {
+                                    let name = keys
+                                        .controller(pawn, ctx.entities())
+                                        .and_then(|c| c.get_string(keys.ctrl_name))
+                                        .filter(|n| !n.is_empty())
+                                        .map(|n| truncate_chars(&n, 64));
+                                    Some((name, pawn.get_bool(keys.has_defuser)))
+                                })
+                        });
+                    let being_defused = pc4_defusing || defusing_pawn.is_some();
+                    if being_defused {
+                        let (def_name, def_has_kit) = match (handle_defuser, defusing_pawn.as_ref()) {
+                            (Some((Some(n), kit)), _) => (Some(n), kit),
+                            (_, Some((n, kit))) => (Some(n.clone()), *kit),
+                            (Some((None, kit)), None) => (None, kit),
+                            (None, None) => (None, false),
+                        };
+                        let raw_len = f64::from(pc4.get_f32(keys.pc4_defuse_length));
+                        let len = if (1.0..=15.0).contains(&raw_len) {
+                            round_dp(raw_len, 2)
+                        } else if def_has_kit {
+                            5.0
+                        } else {
+                            10.0
+                        };
+                        let same_attempt = active_defuse.as_ref().is_some_and(|(prev_name, prev_len, _, _)| prev_name == &def_name && (prev_len - len).abs() < 0.25);
+                        if !same_attempt {
+                            let initial_rem = if tick == origin_tick {
+                                // Already defusing when the window started: derive remaining seconds from CPlantedC4 game times.
+                                let c4_blow = f64::from(pc4.get_f32(keys.pc4_c4_blow));
+                                let def_cd = f64::from(pc4.get_f32(keys.pc4_defuse_countdown));
+                                let t_len = observed_bomb_timer.unwrap_or(40.0);
+                                observed_plant_tick
+                                    .filter(|_| c4_blow > 0.0 && def_cd > 0.0)
+                                    .map(|pt| {
+                                        let cur_game_t = (c4_blow - t_len) + f64::from(tick - pt) * self.tick_seconds;
+                                        (def_cd - cur_game_t).clamp(0.0, len)
+                                    })
+                                    .unwrap_or(len)
+                            } else {
+                                len
+                            };
+                            active_defuse = Some((def_name.clone(), len, initial_rem, tick));
+                        }
+                        let (_, tracked_len, initial_rem, start_tick) = active_defuse.as_ref().expect("active defuse set");
+                        let rem = round_dp((initial_rem - f64::from(tick - start_tick) * self.tick_seconds).clamp(0.0, *tracked_len), 3);
+                        (def_name, Some(*tracked_len), Some(rem))
+                    } else {
+                        active_defuse = None;
+                        (None, None, None)
+                    }
+                } else {
+                    active_defuse = None;
+                    (None, None, None)
+                };
                 let pos = plant_event_pos
                     .or(last_bomb_pos)
                     .or_else(|| entity_world_pos(pc4, keys.pc4_cell, keys.pc4_offset).filter(|p| p.iter().all(|v| v.abs() < 12_000.0)));
-                pos.map(|pos| BombObservation { pos, state, carrier: None, site })
+                pos.map(|pos| BombObservation { pos, state, carrier: None, site, defuser, defuse_length, defuse_remaining })
             } else if let Some(c4) = c4_entity {
+                active_defuse = None;
                 let owner = c4
                     .get_handle(keys.c4_owner)
                     .filter(|&h| h != awpy::INVALID_ENTITY_HANDLE)
@@ -867,10 +966,10 @@ impl Demo {
                 if let Some(pawn) = owner {
                     let pos = pawn_pos_by_id
                         .get(&pawn.id())
-                        .map(|(p, _, _)| *p)
+                        .map(|(p, _, _, _)| *p)
                         .or_else(|| entity_world_pos(pawn, keys.cell, keys.offset))
                         .or(last_bomb_pos);
-                    let carrier = pawn_pos_by_id.get(&pawn.id()).and_then(|(_, n, _)| n.clone()).or_else(|| {
+                    let carrier = pawn_pos_by_id.get(&pawn.id()).and_then(|(_, n, _, _)| n.clone()).or_else(|| {
                         keys.controller(pawn, ctx.entities())
                             .and_then(|c| c.get_string(keys.ctrl_name))
                             .filter(|n| !n.is_empty())
@@ -878,7 +977,7 @@ impl Demo {
                     });
                     let arming = c4.get_bool(keys.c4_started_arming);
                     let state = if arming { BombState::Planting } else { BombState::Carried };
-                    pos.map(|pos| BombObservation { pos, state, carrier, site: None })
+                    pos.map(|pos| BombObservation { pos, state, carrier, site: None, defuser: None, defuse_length: None, defuse_remaining: None })
                 } else {
                     let drop_pos = round_bomb_events
                         .iter()
@@ -889,9 +988,10 @@ impl Demo {
                         .filter(|p| p.iter().all(|v| v.abs() < 12_000.0))
                         .or(drop_pos)
                         .or(last_bomb_pos);
-                    pos.map(|pos| BombObservation { pos, state: BombState::Dropped, carrier: None, site: None })
+                    pos.map(|pos| BombObservation { pos, state: BombState::Dropped, carrier: None, site: None, defuser: None, defuse_length: None, defuse_remaining: None })
                 }
-            } else if let Some((BombState::Planted, _, ref site)) = last_bomb_state {
+            } else if let Some(BombStateKey { state: BombState::Planted, ref site, .. }) = last_bomb_state {
+                active_defuse = None;
                 // Planted C4 disappeared after round ended: carry final Defused / Exploded state.
                 let final_state = if defuse_event_tick.is_some_and(|dt| tick >= dt) || round.reason_name == "bomb_defused" {
                     Some(BombState::Defused)
@@ -900,20 +1000,31 @@ impl Demo {
                 } else {
                     None
                 };
-                final_state.and_then(|state| last_bomb_pos.map(|pos| BombObservation { pos, state, carrier: None, site: site.clone() }))
+                final_state.and_then(|state| last_bomb_pos.map(|pos| BombObservation { pos, state, carrier: None, site: site.clone(), defuser: None, defuse_length: None, defuse_remaining: None }))
             } else {
+                active_defuse = None;
                 None
             };
 
-            if let Some(BombObservation { pos, state, carrier, site }) = cur_bomb {
-                let state_key = (state, carrier.clone(), site.clone());
+            if let Some(BombObservation { pos, state, carrier, site, defuser, defuse_length, defuse_remaining }) = cur_bomb {
+                let len_ms = defuse_length.map(|l| (l * 1000.0).round() as u32);
+                let state_key = BombStateKey { state, carrier: carrier.clone(), site: site.clone(), defuser: defuser.clone(), defuse_length_ms: len_ms };
                 let changed = last_bomb_state.as_ref() != Some(&state_key);
                 let moved = last_bomb_pos.is_none_or(|prev| sq_dist(prev, pos) > 0.01);
                 let moving = matches!(state, BombState::Carried | BombState::Planting) || (state == BombState::Dropped && moved);
                 let periodic = moving && (tick - last_bomb_sample_tick >= WORLD_STRIDE || tick == window_end_tick);
                 let endpoint = !moving && tick == window_end_tick && last_bomb_sample_tick < tick;
                 if (changed || periodic || endpoint) && bomb_samples.len() < MAX_BOMB_SAMPLES && bomb_samples.last().is_none_or(|b| t > b.t) {
-                    bomb_samples.push(BombSample { t, pos: pos.map(|v| round_dp(v, 2)), state, carrier, site });
+                    bomb_samples.push(BombSample {
+                        t,
+                        pos: pos.map(|v| round_dp(v, 2)),
+                        state,
+                        carrier,
+                        site,
+                        defuser,
+                        defuse_length,
+                        defuse_remaining,
+                    });
                     last_bomb_sample_tick = tick;
                 }
                 last_bomb_pos = Some(pos);
@@ -932,7 +1043,19 @@ impl Demo {
             {
                 let mut accum = WorldPlayerAccum::new(name, player_side, 0.0);
                 let feet = [round_dp(f64::from(x), 2), round_dp(f64::from(y), 2), round_dp(f64::from(z), 2)];
-                accum.samples.push(WorldPlayerSample { t: 0.0, feet, eye: 64.0, pitch: 0.0, yaw: 0.0, alive: false, health: 0, flashed: 0.0, weapon: None });
+                accum.samples.push(WorldPlayerSample {
+                    t: 0.0,
+                    feet,
+                    eye: 64.0,
+                    pitch: 0.0,
+                    yaw: 0.0,
+                    alive: false,
+                    health: 0,
+                    flashed: 0.0,
+                    weapon: None,
+                    primary_weapon: None,
+                    utility: PlayerUtility::default(),
+                });
                 players.insert(key, accum);
             }
         }
@@ -1202,6 +1325,59 @@ fn resolve_weapon_name(ctx: &awpy::Context, w: &awpy::Entity, cache: &mut HashMa
         .entry(w.class_id)
         .or_insert_with(|| ctx.serializers().get(w.class_name.as_ref()).and_then(|s| s.resolve_field_key("m_AttributeManager.m_Item.m_iItemDefinitionIndex")));
     item_name(w.get_i64(key)).or_else(|| awpy::weapon_info(&w.class_name).map(|i| i.name))
+}
+
+/// Slot priority for choosing the roster strip's displayed firearm: 2 = primary (rifle/SMG/shotgun/sniper/LMG),
+/// 1 = secondary pistol, 0 = melee/grenade/C4/equipment.
+fn firearm_slot_priority(name: &str) -> u8 {
+    match name {
+        "ak47" | "m4a1" | "m4a1_silencer" | "awp" | "ssg08" | "galilar" | "famas" | "aug" | "sg556" | "scar20" | "g3sg1" | "mp9" | "mac10" | "mp7" | "mp5sd" | "ump45" | "p90" | "bizon"
+        | "xm1014" | "mag7" | "nova" | "sawedoff" | "m249" | "negev" => 2,
+        "usp_silencer" | "hkp2000" | "glock" | "deagle" | "p250" | "tec9" | "fiveseven" | "cz75a" | "elite" | "revolver" => 1,
+        _ => 0,
+    }
+}
+
+/// Read an alive player's best carried firearm (`primary_weapon`) and remaining carried utility + defuse kit from
+/// `m_pWeaponServices.m_hMyWeapons` and `m_pWeaponServices.m_iAmmo.{13..17}`.
+fn resolve_player_loadout(
+    ctx: &awpy::Context,
+    pawn: &awpy::Entity,
+    keys: &WorldKeys,
+    has_kit: bool,
+    cache: &mut HashMap<i32, Option<u64>>,
+) -> (Option<&'static str>, PlayerUtility) {
+    let mut best_gun: Option<(&'static str, u8)> = None;
+    let mut util = PlayerUtility { has_kit, ..PlayerUtility::default() };
+    let count = usize::try_from(pawn.get_i64(keys.weapon_count)).unwrap_or_default().min(keys.my_weapons.len());
+    for &wkey in &keys.my_weapons[..count] {
+        let Some(w) = pawn.get_handle(wkey).and_then(|h| ctx.entities().get_by_handle(h)) else {
+            continue;
+        };
+        let Some(name) = resolve_weapon_name(ctx, w, cache) else {
+            continue;
+        };
+        let prio = firearm_slot_priority(name);
+        if prio > 0 && best_gun.is_none_or(|(_, p)| prio > p) {
+            best_gun = Some((name, prio));
+        }
+        match name {
+            "smokegrenade" => util.smokes = util.smokes.saturating_add(1).min(4),
+            "flashbang" => util.flashes = util.flashes.saturating_add(1).min(4),
+            "hegrenade" => util.hes = util.hes.saturating_add(1).min(4),
+            "molotov" | "incgrenade" | "incendiary" => util.mollies = util.mollies.saturating_add(1).min(4),
+            "decoy" => util.decoys = util.decoys.saturating_add(1).min(4),
+            _ => {}
+        }
+    }
+    // CS2 keeps one weapon entity per grenade type and counts multiple grenades (e.g. 2 flashes) in m_iAmmo slots 13..17.
+    let slots = [&mut util.hes, &mut util.flashes, &mut util.smokes, &mut util.mollies, &mut util.decoys];
+    for (slot, key) in slots.into_iter().zip(keys.grenade_ammo) {
+        if let Some(ammo) = pawn.get_u64(key) {
+            *slot = ammo.min(4) as u8;
+        }
+    }
+    (best_gun.map(|(n, _)| n), util)
 }
 
 /// Sampling stride for world player & moving bomb tracks: every 4 ticks = 16 Hz at 64-tick (S30).
@@ -1474,6 +1650,11 @@ fn said_speed(movement: Movement, ahead: f64) -> Option<f64> {
 /// The grenades in the hand.
 const HELD: [&str; 6] = ["CSmokeGrenade", "CFlashbang", "CHEGrenade", "CMolotovGrenade", "CIncendiaryGrenade", "CDecoyGrenade"];
 
+/// `m_pWeaponServices.m_iAmmo` slots that count held grenades: HE, flashbang, smoke, fire (molotov/inc), decoy.
+const GRENADE_AMMO_SLOTS: [u16; 5] = [13, 14, 15, 16, 17];
+/// Maximum `m_pWeaponServices.m_hMyWeapons` inventory handles scanned per pawn.
+const MAX_MY_WEAPONS: usize = 32;
+
 /// Per-player accumulator during a round entity pass.
 struct WorldPlayerAccum {
     name: String,
@@ -1485,6 +1666,8 @@ struct WorldPlayerAccum {
     prev_flashed: f32,
     prev_flash_dur: f32,
     prev_weapon: Option<&'static str>,
+    prev_primary_weapon: Option<&'static str>,
+    prev_utility: PlayerUtility,
 }
 
 impl WorldPlayerAccum {
@@ -1499,6 +1682,8 @@ impl WorldPlayerAccum {
             prev_flashed: 0.0,
             prev_flash_dur: initial_flash_dur,
             prev_weapon: None,
+            prev_primary_weapon: None,
+            prev_utility: PlayerUtility::default(),
         }
     }
 }
@@ -1515,6 +1700,11 @@ struct WorldKeys {
     view_offset: Option<u64>,
     angles: Option<u64>,
     weapon: Option<u64>,
+    weapon_count: Option<u64>,
+    my_weapons: Vec<Option<u64>>,
+    grenade_ammo: [Option<u64>; 5],
+    has_defuser: Option<u64>,
+    is_defusing: Option<u64>,
     flash_duration: Option<u64>,
     ctrl_steamid: Option<u64>,
     ctrl_name: Option<u64>,
@@ -1529,6 +1719,11 @@ struct WorldKeys {
     c4_offset: [Option<u64>; 3],
     pc4_site: Option<u64>,
     pc4_timer_length: Option<u64>,
+    pc4_c4_blow: Option<u64>,
+    pc4_being_defused: Option<u64>,
+    pc4_defuse_length: Option<u64>,
+    pc4_defuse_countdown: Option<u64>,
+    pc4_defuser: Option<u64>,
     pc4_defused: Option<u64>,
     pc4_exploded: Option<u64>,
     pc4_cell: [Option<u64>; 3],
@@ -1553,6 +1748,11 @@ impl WorldKeys {
             view_offset: pawn("m_vecViewOffset.m_vecZ"),
             angles: pawn("m_angEyeAngles"),
             weapon: pawn("m_pWeaponServices.m_hActiveWeapon"),
+            weapon_count: pawn("m_pWeaponServices.m_hMyWeapons"),
+            my_weapons: (0..MAX_MY_WEAPONS).map(|i| pawn(&format!("m_pWeaponServices.m_hMyWeapons.{i}"))).collect(),
+            grenade_ammo: GRENADE_AMMO_SLOTS.map(|slot| pawn(&format!("m_pWeaponServices.m_iAmmo.{slot}"))),
+            has_defuser: pawn("m_pItemServices.m_bHasDefuser"),
+            is_defusing: pawn("m_bIsDefusing"),
             flash_duration: pawn("m_flFlashDuration"),
             ctrl_steamid: of("CCSPlayerController", "m_steamID"),
             ctrl_name: of("CCSPlayerController", "m_iszPlayerName"),
@@ -1567,6 +1767,11 @@ impl WorldKeys {
             c4_offset,
             pc4_site: of("CPlantedC4", "m_nBombSite"),
             pc4_timer_length: of("CPlantedC4", "m_flTimerLength"),
+            pc4_c4_blow: of("CPlantedC4", "m_flC4Blow"),
+            pc4_being_defused: of("CPlantedC4", "m_bBeingDefused"),
+            pc4_defuse_length: of("CPlantedC4", "m_flDefuseLength"),
+            pc4_defuse_countdown: of("CPlantedC4", "m_flDefuseCountDown"),
+            pc4_defuser: of("CPlantedC4", "m_hBombDefuser"),
             pc4_defused: of("CPlantedC4", "m_bBombDefused"),
             pc4_exploded: of("CPlantedC4", "m_bHasExploded"),
             pc4_cell,
@@ -1868,13 +2073,46 @@ mod tests {
                 name: "xertioN {\"t\":1}".into(),
                 side: Side::Ct,
                 samples: vec![
-                    WorldPlayerSample { t: 0.0, feet: [10.0, 20.0, 30.0], eye: 64.0, pitch: 1.0, yaw: -20.0, alive: true, health: 100, flashed: 2.692, weapon: Some("m4a1_silencer".into()) },
-                    WorldPlayerSample { t: 0.0625, feet: [12.0, 21.0, 30.0], eye: 64.0, pitch: 1.5, yaw: -19.0, alive: false, health: 0, flashed: 0.0, weapon: None },
+                    WorldPlayerSample {
+                        t: 0.0,
+                        feet: [10.0, 20.0, 30.0],
+                        eye: 64.0,
+                        pitch: 1.0,
+                        yaw: -20.0,
+                        alive: true,
+                        health: 100,
+                        flashed: 2.692,
+                        weapon: Some("m4a1_silencer".into()),
+                        primary_weapon: Some("m4a1_silencer".into()),
+                        utility: PlayerUtility { smokes: 1, flashes: 2, hes: 0, mollies: 1, decoys: 0, has_kit: true },
+                    },
+                    WorldPlayerSample {
+                        t: 0.0625,
+                        feet: [12.0, 21.0, 30.0],
+                        eye: 64.0,
+                        pitch: 1.5,
+                        yaw: -19.0,
+                        alive: false,
+                        health: 0,
+                        flashed: 0.0,
+                        weapon: None,
+                        primary_weapon: None,
+                        utility: PlayerUtility::default(),
+                    },
                 ],
             }],
             bomb: vec![
-                BombSample { t: 0.0, pos: [10.0, 20.0, 30.0], state: BombState::Carried, carrier: Some("sh1ro".into()), site: None },
-                BombSample { t: 4.5, pos: [733.87, -773.98, -399.97], state: BombState::Planted, carrier: None, site: Some("A".into()) },
+                BombSample { t: 0.0, pos: [10.0, 20.0, 30.0], state: BombState::Carried, carrier: Some("sh1ro".into()), site: None, defuser: None, defuse_length: None, defuse_remaining: None },
+                BombSample {
+                    t: 4.5,
+                    pos: [733.87, -773.98, -399.97],
+                    state: BombState::Planted,
+                    carrier: None,
+                    site: Some("A".into()),
+                    defuser: Some("xertioN".into()),
+                    defuse_length: Some(5.0),
+                    defuse_remaining: Some(4.2),
+                },
             ],
             round: Some(RoundMeta {
                 number: Some(2),
@@ -2034,5 +2272,20 @@ mod tests {
         assert!(thinned.iter().any(|s| (s.t - 0.35).abs() < 1e-9), "hit shot #7 preserved");
         assert!(thinned.iter().any(|s| (s.t - 1.25).abs() < 1e-9), "hit shot #25 preserved");
         assert!(thinned.windows(2).all(|w| w[1].t >= w[0].t), "time order preserved");
+    }
+
+    #[test]
+    fn firearm_slot_priority_ranks_primary_above_secondary_above_utility() {
+        assert_eq!(firearm_slot_priority("awp"), 2);
+        assert_eq!(firearm_slot_priority("ak47"), 2);
+        assert_eq!(firearm_slot_priority("m4a1_silencer"), 2);
+        assert_eq!(firearm_slot_priority("mp9"), 2);
+        assert_eq!(firearm_slot_priority("galilar"), 2);
+        assert_eq!(firearm_slot_priority("usp_silencer"), 1);
+        assert_eq!(firearm_slot_priority("glock"), 1);
+        assert_eq!(firearm_slot_priority("deagle"), 1);
+        assert_eq!(firearm_slot_priority("knife_butterfly"), 0);
+        assert_eq!(firearm_slot_priority("smokegrenade"), 0);
+        assert_eq!(firearm_slot_priority("c4"), 0);
     }
 }
