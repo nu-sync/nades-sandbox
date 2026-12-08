@@ -465,7 +465,27 @@ pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize) -> Result<()> {
     let mut ms = ms.split_off(warm_up.min(frames.saturating_sub(1)));
     ms.sort_by(f64::total_cmp);
     let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
-    println!("{}", serde_json::json!({"frames": frames, "width": width, "height": height, "time": shot.time, "showing": sim::active(&s.placed, shot.time), "median_ms": at(0.5), "p95_ms": at(0.95), "max_ms": at(1.0)}));
+    let stats = s.map.last_frame_stats();
+    println!(
+        "{}",
+        serde_json::json!({
+            "frames": frames,
+            "width": width,
+            "height": height,
+            "time": shot.time,
+            "showing": sim::active(&s.placed, shot.time),
+            "median_ms": at(0.5),
+            "p95_ms": at(0.95),
+            "max_ms": at(1.0),
+            "render_stats": {
+                "submitted_draws": stats.submitted_draws,
+                "submitted_triangles": stats.submitted_triangles,
+                "culled_draws": stats.culled_draws,
+                "prepass_draws": stats.prepass_draws,
+                "smoke_samples": stats.smoke_samples,
+            }
+        })
+    );
     Ok(())
 }
 

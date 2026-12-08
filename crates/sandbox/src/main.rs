@@ -1458,6 +1458,16 @@ impl View {
                 memory: nades_render::memory::footprint().map(|value| nades_control::MemoryUsage {
                     physical_footprint_bytes: value.now, peak_physical_footprint_bytes: value.peak, graphics_ledger_bytes: value.graphics,
                 }),
+                render_stats: (self.frames > 0).then(|| {
+                    let s = self.map.last_frame_stats();
+                    nades_control::FrameRenderStats {
+                        submitted_draws: s.submitted_draws,
+                        submitted_triangles: s.submitted_triangles,
+                        culled_draws: s.culled_draws,
+                        prepass_draws: s.prepass_draws,
+                        smoke_samples: s.smoke_samples,
+                    }
+                }),
             },
         }
     }
