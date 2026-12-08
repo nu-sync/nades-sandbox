@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  headless-linux:
+    name: Headless Linux (no GUI deps + Lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: headless-linux
+
+      - name: Verify zero desktop/X11/Wayland crates in headless dependency graph
+        run: |
+          forbidden="$(cargo tree -p nades-sandbox --no-default-features --prefix none \
+            | awk '{print $1}' | sort -u \
+            | grep -iE '^(winit|egui|egui-wgpu|egui-winit|wayland-|x11|xkbcommon|smithay-|calloop|sctk-|arboard|webbrowser|accesskit)' || true)"
+          if [ -n "$forbidden" ]; then
+            echo "Unexpected GUI/windowing crates found in headless build:"
+            echo "$forbidden"
+            exit 1
+          fi
+
+      - name: Build headless nades-sandbox (--no-default-features, no X11/Wayland headers)
+        run: cargo build --release -p nades-sandbox --no-default-features
+
+      - name: Clippy headless nades-sandbox (--no-default-features)
+        run: cargo clippy --release -p nades-sandbox --no-default-features --all-targets -- -D warnings
+
+      - name: Test headless nades-sandbox (--no-default-features)
+        run: cargo test --release -p nades-sandbox --no-default-features
+
+      - name: Verify headless binary CLI guard without GUI feature
+        run: |
+          output="$(./target/release/nades-sandbox 2>&1 || true)"
+          echo "$output"
+          echo "$output" | grep -q 'without the `gui` feature'
+
+      - name: Install Mesa Lavapipe software Vulkan ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - name: Verify Lavapipe software Vulkan fallback and renderer GPU tests
+        env:
+          NADES_SANDBOX_SOFTWARE: "1"
+          NADES_TEST_REQUIRE_SOFTWARE_GPU: "1"
+        run: cargo test --release -p nades-render -- --nocapture
+
+  workspace-linux:
+    name: Workspace Linux (default GUI + tests + clippy + format)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: clippy
+
+      - name: Install just
+        uses: extractions/setup-just@v3
+
+      - name: Install Linux windowing dev headers and Lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            mesa-vulkan-drivers \
+            pkg-config
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: workspace-linux
+
+      - name: Check justfile formatting
+        run: just --fmt --check
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run workspace Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings

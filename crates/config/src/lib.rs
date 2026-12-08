@@ -233,8 +233,10 @@ mod tests {
         assert_eq!(resolve_asset(Asset::S2v, None, None, file(), None).unwrap().unwrap().path, p("/t/Source2Viewer-CLI"));
         assert_eq!(resolve_asset(Asset::Packs, None, Some(OsString::new()), None, Some(p("/default"))).unwrap().unwrap().origin, Origin::Default);
         assert_eq!(resolve_asset(Asset::Game, None, None, Some((p("/c.toml"), "[tools]\nbunx = \"b\"\n".into())), None).unwrap(), None, "no default: unset");
-        assert!(Asset::Packs.default().unwrap().ends_with("packs"));
-        assert!(!Asset::Packs.default().unwrap().to_string_lossy().contains(".cache/nades"), "no default names another project's folder");
+        let default_packs = Asset::Packs.default().unwrap();
+        assert!(default_packs.ends_with("packs"));
+        let parts: Vec<_> = default_packs.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+        assert!(!parts.windows(2).any(|w| w[0] == ".cache" && w[1] == "nades"), "no default names another project's folder: {}", default_packs.display());
     }
 
 }

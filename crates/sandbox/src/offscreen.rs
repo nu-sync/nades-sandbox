@@ -57,9 +57,7 @@ pub fn stage(scene: &Scene, (width, height): (u32, u32), arcs: Option<Option<usi
     let (pack, data) = resident::open_cached(&crate::pack_path(Some(&scene.map)))?;
     let _ = sun.send(nades_render::smoke::SmokeLight::of(data.sun.as_ref()).toward_sun.as_dvec3());
     let gpu = Gpu::new(nades_render::instance(), None)?;
-    if !gpu.capabilities.bindless {
-        bail!("{} has no texture binding arrays, which the renderer draws every material through", gpu.name());
-    }
+    gpu.check_render_capabilities()?;
     if width > gpu.device.limits().max_texture_dimension_2d || height > gpu.device.limits().max_texture_dimension_2d {
         bail!("{width}×{height} is more than the GPU draws");
     }
@@ -165,6 +163,8 @@ pub struct Shot<'a> {
     pub arcs: bool,
     pub size: (u32, u32),
     pub quality: nades_render::Quality,
+    /// Jittered smoke samples per still (1–16; defaults to 16 on hardware GPUs, 1 on software adapters).
+    pub samples: Option<u32>,
     pub tactical: bool,
     pub flash_hold_seconds: Option<f64>,
     pub show_players: Option<bool>,
@@ -213,7 +213,8 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
         .filter(|k| s.placed.get(*k).is_some_and(|(b, _)| b.throw.player.is_some()));
     s.pov = through;
     // warm up post-processing on a fresh device (S41), then render final scene + all smoke samples + present + HUD in one submission
-    let mut encoder = draw_into(&mut s, &eye, shot.time, 0.0, nades_render::smoke::ACCUMULATE, None);
+    let samples = shot.samples.unwrap_or(if s.gpu.capabilities.software { 1 } else { nades_render::smoke::ACCUMULATE });
+    let mut encoder = draw_into(&mut s, &eye, shot.time, 0.0, samples, None);
     for _ in 0..WARM_UP {
         s.map.render_post(&mut encoder, &s.targets);
     }
@@ -398,7 +399,7 @@ fn unpadded(rows: &[u8], row: usize, packed: usize) -> Vec<u8> {
 
 /// A scene's clip as a stream of frames on stdout (PNGs, packed RGBA or NV12: [`Frames`]), with JSON progress on
 /// stderr; stills, when asked for, written as PNGs.
-pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::Quality) -> Result<()> {
+pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::Quality, default_samples: Option<u32>) -> Result<()> {
     use nades_control::video::{FrameTimings, ProcessUse, Spread, StageTime, VideoRequest, VideoTimings};
     use std::time::Instant;
     let ms = |since: Instant| since.elapsed().as_secs_f64() * 1e3;
@@ -476,7 +477,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
             ((seconds * f64::from(request.fps)).round() as u32, still.path.as_str())
         })
         .collect();
-    let samples = request.samples.unwrap_or(4);
+    let samples = request.samples.or(default_samples).unwrap_or(if s.gpu.capabilities.software { 1 } else { 4 });
     let end = request.end_seconds.unwrap_or_else(|| request.start_seconds + shot.as_ref().map_or(1.0, crate::shot::Shot::seconds));
     let frames = request.frames_until(end);
     if end - request.start_seconds > 60.0 || frames > 1800 {
@@ -813,7 +814,7 @@ mod tests {
             let s = stage(&scene, (64, 36), None, nades_render::Quality::High).unwrap();
             let colliders = crate::assets::colliders(map).ok();
             assert!(colliders.is_some(), "{map} has no colliders");
-            let sun = crate::app::toward_sun(&s.map);
+            let sun = s.map.toward_sun().as_dvec3();
             let of = |b: &sim::Built| format!("{:?}", (&b.path, &b.stage, &b.volume, &b.result, b.id));
             for ((b, start), t) in s.placed.iter().zip(&scene.throws) {
                 assert_eq!(*start, t.start);

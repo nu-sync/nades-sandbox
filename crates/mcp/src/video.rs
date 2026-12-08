@@ -213,7 +213,7 @@ impl VideoJobs {
         let ffmpeg_log = std::fs::File::create(&stderr_path).map_err(|e| e.to_string())?;
         let launched = std::time::Instant::now();
         let hw_probe = (request.encoder == nades_control::video::VideoEncoder::Hardware
-            && HW_ENCODER_OK.get().is_none())
+            && HW_ENCODER.get().is_none())
         .then(|| tokio::spawn(probe_hardware_encoder()));
         let frames_as = if request.height >= nades_control::video::NV12_MIN_HEIGHT { "nv12" } else { "rgba" };
         let worker = Command::new(&config.sandbox_binary)
@@ -307,11 +307,11 @@ impl VideoJobs {
             }
             return Err(format!("Renderer exited {}: {log}", status.map_or_else(|e| e.to_string(), |s| s.to_string())));
         };
-        let use_hardware = match request.encoder {
-            nades_control::video::VideoEncoder::X264 => false,
+        let hw_encoder = match request.encoder {
+            nades_control::video::VideoEncoder::X264 => HardwareEncoder::None,
             nades_control::video::VideoEncoder::Hardware => match hw_probe {
-                Some(probe) => probe.await.unwrap_or(false),
-                None => HW_ENCODER_OK.get().copied().unwrap_or(false),
+                Some(probe) => probe.await.unwrap_or(HardwareEncoder::None),
+                None => HW_ENCODER.get().copied().unwrap_or(HardwareEncoder::None),
             },
         };
         // Sample reaped child CPU after any one-time hardware probe finishes so probe CPU is not billed to the encode.
@@ -321,68 +321,7 @@ impl VideoJobs {
         let frames_in: Stdio = output.try_into().map_err(|e| format!("Renderer stdout unavailable: {e}"))?;
         let seconds = frames as f64 / f64::from(request.fps);
         let kbits = bitrate_cap(request.max_megabytes.unwrap_or(nades_control::video::DEFAULT_MAX_MEGABYTES), seconds);
-        let out_pix_fmt = if frames_as == "nv12" { "nv12" } else { "yuv420p" };
-        let maxrate = format!("{kbits}k");
-        let bufsize = format!("{}k", kbits * 2);
-        let mut ffmpeg_args: Vec<String> = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-y".into(),
-            "-f".into(),
-            "rawvideo".into(),
-            "-pix_fmt".into(),
-            frames_as.into(),
-            "-s".into(),
-            format!("{}x{}", request.width, request.height),
-            "-framerate".into(),
-            request.fps.to_string(),
-            "-i".into(),
-            "pipe:0".into(),
-            "-an".into(),
-        ];
-        if use_hardware {
-            #[cfg(target_os = "macos")]
-            {
-                let target = format!("{}k", kbits.min(6000));
-                ffmpeg_args.extend([
-                    "-c:v".into(), "hevc_videotoolbox".into(),
-                    "-tag:v".into(), "hvc1".into(),
-                    "-b:v".into(), target,
-                    "-maxrate".into(), maxrate,
-                    "-bufsize".into(), bufsize,
-                    "-pix_fmt".into(), out_pix_fmt.into(),
-                    "-movflags".into(), "+faststart".into(),
-                ]);
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                ffmpeg_args.extend([
-                    "-c:v".into(), "h264_nvenc".into(),
-                    "-preset".into(), "p4".into(),
-                    "-rc".into(), "vbr".into(),
-                    "-cq".into(), "22".into(),
-                    "-maxrate".into(), maxrate,
-                    "-bufsize".into(), bufsize,
-                    "-pix_fmt".into(), out_pix_fmt.into(),
-                    "-movflags".into(), "+faststart".into(),
-                ]);
-            }
-        } else {
-            // x264 `faster` at CRF 19 with refs=1, subq=3, bf=2 (S41, S52)
-            ffmpeg_args.extend([
-                "-c:v".into(), "libx264".into(),
-                "-preset".into(), "faster".into(),
-                "-crf".into(), "19".into(),
-                "-refs".into(), "1".into(),
-                "-subq".into(), "3".into(),
-                "-bf".into(), "2".into(),
-                "-maxrate".into(), maxrate,
-                "-bufsize".into(), bufsize,
-                "-pix_fmt".into(), out_pix_fmt.into(),
-                "-movflags".into(), "+faststart".into(),
-            ]);
-        }
+        let ffmpeg_args = ffmpeg_encode_args(frames_as, request.width, request.height, request.fps, kbits, hw_encoder, vaapi_device_path().as_deref());
         let encoder = Command::new("ffmpeg")
             .args(&ffmpeg_args)
             .arg(&partial)
@@ -473,19 +412,132 @@ impl VideoJobs {
     }
 }
 
-/// Whether the platform hardware video encoder (`hevc_videotoolbox` on macOS, `h264_nvenc` elsewhere) is usable on
-/// this host, cached once per MCP server process.
-static HW_ENCODER_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// Selected platform hardware video encoder (`hevc_videotoolbox` on macOS, `h264_nvenc` or `h264_vaapi` on
+/// Linux, `h264_nvenc` on Windows), cached once per MCP server process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardwareEncoder {
+    None,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    VideoToolbox,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Nvenc,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Vaapi,
+}
 
-async fn probe_hardware_encoder() -> bool {
-    if let Some(&ok) = HW_ENCODER_OK.get() {
-        return ok;
+static HW_ENCODER: std::sync::OnceLock<HardwareEncoder> = std::sync::OnceLock::new();
+
+const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+
+/// Returns the VAAPI DRM render node path on Linux (`NADES_VAAPI_DEVICE` or `/dev/dri/renderD128`).
+fn vaapi_device_path() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(
+            std::env::var("NADES_VAAPI_DEVICE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_VAAPI_DEVICE.into()),
+        )
     }
-    #[cfg(target_os = "macos")]
-    let codec = "hevc_videotoolbox";
-    #[cfg(not(target_os = "macos"))]
-    let codec = "h264_nvenc";
-    let ok = Command::new("ffmpeg")
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = DEFAULT_VAAPI_DEVICE;
+        None
+    }
+}
+
+fn ffmpeg_encode_args(
+    frames_as: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    kbits: u64,
+    encoder: HardwareEncoder,
+    vaapi_device: Option<&str>,
+) -> Vec<String> {
+    let out_pix_fmt = if frames_as == "nv12" { "nv12" } else { "yuv420p" };
+    let maxrate = format!("{kbits}k");
+    let bufsize = format!("{}k", kbits * 2);
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    if encoder == HardwareEncoder::Vaapi {
+        args.extend(["-vaapi_device".into(), vaapi_device.unwrap_or(DEFAULT_VAAPI_DEVICE).into()]);
+    }
+    args.extend([
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        frames_as.into(),
+        "-s".into(),
+        format!("{width}x{height}"),
+        "-framerate".into(),
+        fps.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+        "-an".into(),
+    ]);
+    match encoder {
+        HardwareEncoder::VideoToolbox => {
+            let target = format!("{}k", kbits.min(6000));
+            args.extend([
+                "-c:v".into(), "hevc_videotoolbox".into(),
+                "-tag:v".into(), "hvc1".into(),
+                "-b:v".into(), target,
+                "-maxrate".into(), maxrate,
+                "-bufsize".into(), bufsize,
+                "-pix_fmt".into(), out_pix_fmt.into(),
+                "-movflags".into(), "+faststart".into(),
+            ]);
+        }
+        HardwareEncoder::Nvenc => {
+            args.extend([
+                "-c:v".into(), "h264_nvenc".into(),
+                "-preset".into(), "p4".into(),
+                "-rc".into(), "vbr".into(),
+                "-cq".into(), "22".into(),
+                "-maxrate".into(), maxrate,
+                "-bufsize".into(), bufsize,
+                "-pix_fmt".into(), out_pix_fmt.into(),
+                "-movflags".into(), "+faststart".into(),
+            ]);
+        }
+        HardwareEncoder::Vaapi => {
+            let target = format!("{}k", kbits.min(8000));
+            args.extend([
+                "-vf".into(), "format=nv12,hwupload".into(),
+                "-c:v".into(), "h264_vaapi".into(),
+                "-b:v".into(), target,
+                "-maxrate".into(), maxrate,
+                "-bufsize".into(), bufsize,
+                "-movflags".into(), "+faststart".into(),
+            ]);
+        }
+        HardwareEncoder::None => {
+            // x264 `faster` at CRF 19 with refs=1, subq=3, bf=2 (S41, S52)
+            args.extend([
+                "-c:v".into(), "libx264".into(),
+                "-preset".into(), "faster".into(),
+                "-crf".into(), "19".into(),
+                "-refs".into(), "1".into(),
+                "-subq".into(), "3".into(),
+                "-bf".into(), "2".into(),
+                "-maxrate".into(), maxrate,
+                "-bufsize".into(), bufsize,
+                "-pix_fmt".into(), out_pix_fmt.into(),
+                "-movflags".into(), "+faststart".into(),
+            ]);
+        }
+    }
+    args
+}
+
+async fn probe_ffmpeg_codec(codec: &str) -> bool {
+    Command::new("ffmpeg")
         .args([
             "-hide_banner",
             "-loglevel",
@@ -508,8 +560,79 @@ async fn probe_hardware_encoder() -> bool {
         .kill_on_drop(true)
         .status()
         .await
-        .is_ok_and(|s| s.success());
-    *HW_ENCODER_OK.get_or_init(|| ok)
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_vaapi_encoder(device: &str) -> bool {
+    if !std::path::Path::new(device).exists() {
+        return false;
+    }
+    Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-vaapi_device",
+            device,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=64x64:d=0.04",
+            "-vf",
+            "format=nv12,hwupload",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "h264_vaapi",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+async fn probe_hardware_encoder() -> HardwareEncoder {
+    if let Some(&encoder) = HW_ENCODER.get() {
+        return encoder;
+    }
+    let detected = {
+        #[cfg(target_os = "macos")]
+        {
+            if probe_ffmpeg_codec("hevc_videotoolbox").await {
+                HardwareEncoder::VideoToolbox
+            } else {
+                HardwareEncoder::None
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if probe_ffmpeg_codec("h264_nvenc").await {
+                HardwareEncoder::Nvenc
+            } else if let Some(dev) = vaapi_device_path()
+                && probe_vaapi_encoder(&dev).await
+            {
+                HardwareEncoder::Vaapi
+            } else {
+                HardwareEncoder::None
+            }
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+        {
+            if probe_ffmpeg_codec("h264_nvenc").await {
+                HardwareEncoder::Nvenc
+            } else {
+                HardwareEncoder::None
+            }
+        }
+    };
+    *HW_ENCODER.get_or_init(|| detected)
 }
 
 /// The CPU time, user and system, of every child process this one has reaped.
@@ -535,10 +658,34 @@ fn bitrate_cap(megabytes: f64, seconds: f64) -> u64 {
 
 #[cfg(test)]
 mod size {
+    use super::{HardwareEncoder, ffmpeg_encode_args};
+
     #[test]
     fn a_lineup_video_keeps_under_its_size() {
         // 25 MB over a 27.5 s lineup: about 6.7 Mbit/s
         assert_eq!(super::bitrate_cap(25.0, 27.5), 6690);
         assert_eq!(super::bitrate_cap(1.0, 60.0), 500);
+    }
+
+    #[test]
+    fn ffmpeg_args_select_vaapi_nvenc_videotoolbox_and_x264() {
+        let vaapi = ffmpeg_encode_args("nv12", 1280, 720, 30, 6000, HardwareEncoder::Vaapi, Some("/dev/dri/renderD128"));
+        let dev_idx = vaapi.iter().position(|a| a == "-vaapi_device").expect("vaapi_device flag");
+        let in_idx = vaapi.iter().position(|a| a == "-i").expect("input flag");
+        assert!(dev_idx < in_idx, "vaapi_device must precede -i: {vaapi:?}");
+        assert_eq!(vaapi[dev_idx + 1], "/dev/dri/renderD128");
+        assert!(vaapi.windows(2).any(|w| w == ["-vf", "format=nv12,hwupload"]));
+        assert!(vaapi.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+
+        let nvenc = ffmpeg_encode_args("nv12", 1920, 1080, 60, 6690, HardwareEncoder::Nvenc, None);
+        assert!(nvenc.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        assert!(!nvenc.iter().any(|a| a == "-vaapi_device"));
+
+        let vt = ffmpeg_encode_args("nv12", 1920, 1080, 60, 6690, HardwareEncoder::VideoToolbox, None);
+        assert!(vt.windows(2).any(|w| w == ["-c:v", "hevc_videotoolbox"]));
+
+        let x264 = ffmpeg_encode_args("rgba", 640, 360, 30, 4000, HardwareEncoder::None, None);
+        assert!(x264.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(x264.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
     }
 }

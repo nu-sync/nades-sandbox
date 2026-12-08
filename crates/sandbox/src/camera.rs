@@ -2,17 +2,21 @@
 //! faster, E and Q up and down), the right mouse button held to look.
 
 use glam::{Quat, Vec3};
+#[cfg(any(feature = "gui", test))]
 use nades_control::CameraPose;
 use nades_render::View;
+#[cfg(feature = "gui")]
 use winit::keyboard::KeyCode;
 
 pub struct Camera {
     pub position: Vec3,
     rotation: Quat,
     fov_degrees: f32,
+    #[cfg(any(feature = "gui", test))]
     angles: [f32; 2],
     near: f32,
     far: f32,
+    #[cfg(any(feature = "gui", test))]
     eye_height: f32,
 }
 
@@ -32,20 +36,26 @@ impl Camera {
         };
         let (p, q) = (list("position"), list("quaternion_xyzw"));
         let rotation = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
-        let forward = rotation * Vec3::NEG_Z;
-        let source_forward = Vec3::new(forward.z, forward.x, forward.y);
-        Self {
-            position: Vec3::new(p[0], p[1], p[2]),
-            rotation,
-            angles: [
+        #[cfg(any(feature = "gui", test))]
+        let angles = {
+            let forward = rotation * Vec3::NEG_Z;
+            let source_forward = Vec3::new(forward.z, forward.x, forward.y);
+            [
                 (-source_forward.z)
                     .atan2(source_forward.truncate().length())
                     .to_degrees(),
                 source_forward.y.atan2(source_forward.x).to_degrees(),
-            ],
+            ]
+        };
+        Self {
+            position: Vec3::new(p[0], p[1], p[2]),
+            rotation,
+            #[cfg(any(feature = "gui", test))]
+            angles,
             fov_degrees: number(&json["vertical_fov_degrees"]),
             near: number(&json["near"]),
             far: number(&json["far"]),
+            #[cfg(any(feature = "gui", test))]
             eye_height: 64.0,
         }
     }
@@ -61,6 +71,7 @@ impl Camera {
         }
     }
 
+    #[cfg(any(feature = "gui", test))]
     pub fn set_pose(&mut self, pose: &CameraPose) {
         self.angles = [pose.pitch_degrees, normalize_yaw(pose.yaw_degrees)];
         let view = View::from_setpos(
@@ -78,12 +89,14 @@ impl Camera {
     }
 
     /// The CS2 camera: the eye (Hammer units), its angles and vertical field of view.
+    #[cfg(feature = "gui")]
     pub fn cs(&self) -> nades_scene::camera::View {
         let p = self.pose();
         let eye = glam::DVec3::new(p.position[0].into(), p.position[1].into(), f64::from(p.position[2]) + f64::from(p.eye_height_units));
         nades_scene::camera::View { eye, pitch: p.pitch_degrees.into(), yaw: p.yaw_degrees.into(), fov: p.vertical_fov_degrees.into() }
     }
 
+    #[cfg(any(feature = "gui", test))]
     pub fn pose(&self) -> CameraPose {
         let source =
             Vec3::new(self.position.z, self.position.x, self.position.y) / nades_render::view::INCH;
@@ -97,6 +110,7 @@ impl Camera {
     }
 }
 
+#[cfg(any(feature = "gui", test))]
 fn normalize_yaw(yaw: f32) -> f32 {
     if (-180.0..180.0).contains(&yaw) {
         yaw
@@ -106,6 +120,7 @@ fn normalize_yaw(yaw: f32) -> f32 {
 }
 
 /// What the fly camera's controls hold.
+#[cfg(feature = "gui")]
 #[derive(Default)]
 pub struct Fly {
     /// forward, back, left, right, up, down
@@ -115,9 +130,12 @@ pub struct Fly {
 }
 
 /// Metres per second (CS2 runs at 250 units a second, 6.35 m), and radians per point of mouse travel.
+#[cfg(feature = "gui")]
 const SPEED: f32 = 6.35;
+#[cfg(feature = "gui")]
 const LOOK: f32 = 0.0025;
 
+#[cfg(feature = "gui")]
 impl Fly {
     pub fn key(&mut self, code: KeyCode, down: bool) {
         let at = match code {
@@ -250,6 +268,7 @@ mod tests {
         assert!((near.z / near.w - 1.0).abs() < 1e-4 && (far.z / far.w).abs() < 1e-4);
     }
 
+    #[cfg(feature = "gui")]
     #[test]
     fn flying_forward_moves_along_the_view_and_looking_keeps_the_horizon_level() {
         let mut camera = Camera::bench();

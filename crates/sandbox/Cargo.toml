@@ -10,14 +10,18 @@ publish.workspace = true
 name = "nades-sandbox"
 path = "src/main.rs"
 
+[features]
+default = ["gui"]
+gui = ["dep:winit", "dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:base64"]
+
 [dependencies]
 nades-render.workspace = true
 nades-pack.workspace = true
 wgpu.workspace = true
-winit.workspace = true
-egui = { workspace = true, features = ["default_fonts"] }
-egui-wgpu.workspace = true
-egui-winit.workspace = true
+winit = { workspace = true, optional = true }
+egui = { workspace = true, features = ["default_fonts"], optional = true }
+egui-wgpu = { workspace = true, optional = true }
+egui-winit = { workspace = true, optional = true }
 anyhow.workspace = true
 glam.workspace = true
 serde_json.workspace = true
@@ -30,7 +34,7 @@ nades-physics.workspace = true
 nades-effects.workspace = true
 serde.workspace = true
 rayon.workspace = true
-base64 = "0.23"
+base64 = { version = "0.23", optional = true }
 memmap2.workspace = true
 
 [target.'cfg(unix)'.dependencies]

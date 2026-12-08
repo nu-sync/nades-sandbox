@@ -31,12 +31,16 @@ pub struct Orbit {
 }
 
 /// OrbitControls' bounds as the web view sets them.
+#[cfg(any(feature = "gui", test))]
 const MIN_DISTANCE: f64 = 80.0;
+#[cfg(any(feature = "gui", test))]
 const MAX_DISTANCE: f64 = 5000.0;
+#[cfg(any(feature = "gui", test))]
 const MAX_POLAR: f64 = std::f64::consts::PI * 0.55;
 
 impl Orbit {
     /// Opening on `from` (the thrower's view), circling `target` once dragged.
+    #[cfg(any(feature = "gui", test))]
     pub fn new(target: DVec3, from: CsView) -> Self {
         let mut orbit = Self { target, opened: Some(from), distance: 0.0, azimuth: 0.0, polar: 0.0 };
         orbit.take(from.eye);
@@ -45,6 +49,7 @@ impl Orbit {
     }
 
     /// The spherical coordinates of `eye` about the target, within the bounds.
+    #[cfg(any(feature = "gui", test))]
     fn take(&mut self, eye: DVec3) {
         let d = eye - self.target;
         self.distance = d.length().clamp(MIN_DISTANCE, MAX_DISTANCE);
@@ -58,6 +63,7 @@ impl Orbit {
     }
 
     /// Turns by a drag of (dx, dy) points across a view `height` points tall (a full height is a full turn).
+    #[cfg(any(feature = "gui", test))]
     pub fn drag(&mut self, dx: f64, dy: f64, height: f64) {
         if let Some(opened) = self.opened {
             self.take(opened.eye);
@@ -68,6 +74,7 @@ impl Orbit {
     }
 
     /// Nearer for a positive scroll, further for a negative one.
+    #[cfg(any(feature = "gui", test))]
     pub fn zoom(&mut self, steps: f64) {
         if let Some(opened) = self.opened {
             self.take(opened.eye);

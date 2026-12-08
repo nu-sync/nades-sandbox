@@ -1,7 +1,9 @@
 //! A map's colliders (its pack's Collider and GrenadeCollider sections: the map's own physics, and a BVH over each),
 //! built once per map on a thread of its own after the first frame. The simulator's flights and effects wait for them.
 
+#[cfg(feature = "gui")]
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(feature = "gui")]
 use std::time::Instant;
 
 use nades_scene::collider::Collider;
@@ -15,12 +17,15 @@ pub struct Colliders {
 }
 
 /// The colliders being built: None until the build is done, then the colliders (None when the map has none).
+#[cfg(feature = "gui")]
 type Slot = Mutex<Option<Option<Arc<Colliders>>>>;
 
 /// A map's colliders, once built.
+#[cfg(feature = "gui")]
 #[derive(Clone, Default)]
 pub struct SharedCollider(Arc<(Slot, Condvar)>);
 
+#[cfg(feature = "gui")]
 impl SharedCollider {
     /// Builds `map`'s colliders on their own thread, from its pack.
     pub fn build(map: String, wake: impl Fn() + Send + 'static) -> Self {

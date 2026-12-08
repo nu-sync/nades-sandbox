@@ -31,14 +31,60 @@ pub struct Capabilities {
     pub mappable_primary: bool,
     /// GPU timestamps, for per-pass timings.
     pub timestamps: bool,
+    /// Software/CPU fallback adapter (e.g. Mesa Lavapipe on headless Linux, WARP on Windows).
+    pub software: bool,
 }
 
 #[derive(Debug, Error)]
 pub enum GpuError {
     #[error("no GPU adapter: {0}")]
     Adapter(#[from] wgpu::RequestAdapterError),
+    #[error("no hardware or software GPU adapter found (hardware: {hardware}; software fallback: {software}). On headless Linux, install a Vulkan ICD or Mesa Lavapipe (`mesa-vulkan-drivers`).")]
+    NoAdapter {
+        hardware: wgpu::RequestAdapterError,
+        software: wgpu::RequestAdapterError,
+    },
     #[error("the GPU refused the device: {0}")]
     Device(#[from] wgpu::RequestDeviceError),
+    #[error("GPU adapter {adapter} ({backend:?}, {device_type:?}) is missing required rendering features: {missing}. {hint}")]
+    MissingCapabilities {
+        adapter: String,
+        backend: wgpu::Backend,
+        device_type: wgpu::DeviceType,
+        missing: String,
+        hint: &'static str,
+    },
+}
+
+/// Options controlling GPU adapter selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuOptions {
+    /// Request a software/CPU fallback adapter (`force_fallback_adapter: true`, e.g. Mesa Lavapipe) directly.
+    pub force_software: bool,
+}
+
+static FORCE_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the process-wide software-adapter override (used by `--software`).
+pub fn set_force_software(force: bool) {
+    FORCE_SOFTWARE.store(force, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether software-adapter mode is enabled via [`set_force_software`] or `NADES_SANDBOX_SOFTWARE=1`.
+pub fn force_software_enabled() -> bool {
+    FORCE_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)
+        || parse_env_bool(std::env::var("NADES_SANDBOX_SOFTWARE").ok().as_deref())
+}
+
+fn parse_env_bool(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+impl GpuOptions {
+    /// Reads adapter selection options from process-wide flags (`--software`) and `NADES_SANDBOX_SOFTWARE`.
+    pub fn from_env() -> Self {
+        Self { force_software: force_software_enabled() }
+    }
 }
 
 pub struct Gpu {
@@ -49,7 +95,7 @@ pub struct Gpu {
     pub capabilities: Capabilities,
 }
 
-/// The instance: Metal on macOS, DX12 or Vulkan on Windows. None of them needs the display handle (GL would).
+/// The instance: Metal on macOS, DX12 or Vulkan on Windows, Vulkan on Linux. None of them needs the display handle (GL would).
 pub fn instance() -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::PRIMARY;
@@ -60,12 +106,48 @@ impl Gpu {
     /// The high-performance adapter (that can present to `surface`, when there is one: on Metal every adapter
     /// presents, so the device need not wait for the window), and a device with the adapter's own limits (big
     /// textures and buffers) and every wanted feature it has.
+    ///
+    /// Automatically falls back to a software adapter (`force_fallback_adapter: true`, e.g. Mesa Lavapipe on
+    /// GPU-less Linux containers) when no hardware adapter is available, or selects the software adapter directly
+    /// when `--software` or `NADES_SANDBOX_SOFTWARE=1` is set.
     pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self, GpuError> {
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: surface,
-            ..Default::default()
-        }))?;
+        Self::new_with_options(instance, surface, GpuOptions::from_env())
+    }
+
+    /// Like [`Gpu::new`], with explicit [`GpuOptions`].
+    pub fn new_with_options(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, options: GpuOptions) -> Result<Self, GpuError> {
+        let adapter = if options.force_software {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: surface,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))?
+        } else {
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: surface,
+                force_fallback_adapter: false,
+                ..Default::default()
+            })) {
+                Ok(adapter) => adapter,
+                Err(hardware) => {
+                    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        compatible_surface: surface,
+                        force_fallback_adapter: true,
+                        ..Default::default()
+                    }))
+                    .map_err(|software| GpuError::NoAdapter { hardware, software })?;
+                    let info = adapter.get_info();
+                    eprintln!(
+                        "nades-render: no hardware GPU adapter found; falling back to software adapter {} ({:?})",
+                        info.name, info.backend
+                    );
+                    adapter
+                }
+            }
+        };
         let bindless = wgpu::Features::TEXTURE_BINDING_ARRAY | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
         // BC volumes: the light probes' atlases
         let wanted = wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS | wgpu::Features::TIMESTAMP_QUERY | bindless;
@@ -76,13 +158,22 @@ impl Gpu {
             required_limits: adapter.limits(),
             ..Default::default()
         }))?;
+        let info = adapter.get_info();
         let capabilities = Capabilities {
             bc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             bindless: features.contains(bindless),
             mappable_primary: features.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS),
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
+            software: info.device_type == wgpu::DeviceType::Cpu,
         };
         Ok(Self { instance, adapter, device, queue, capabilities })
+    }
+
+    /// Checks that the adapter exposes the features required to render packed maps (`TEXTURE_BINDING_ARRAY`
+    /// with non-uniform indexing, and `TEXTURE_COMPRESSION_BC`), returning an actionable error if any are missing.
+    pub fn check_render_capabilities(&self) -> Result<(), GpuError> {
+        let info = self.adapter.get_info();
+        check_capabilities(self.capabilities, &info.name, info.backend, info.device_type)
     }
 
     /// The adapter's name, e.g. "Apple M5 Max".
@@ -94,6 +185,31 @@ impl Gpu {
     pub fn wait_idle(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
+}
+
+fn check_capabilities(capabilities: Capabilities, adapter: &str, backend: wgpu::Backend, device_type: wgpu::DeviceType) -> Result<(), GpuError> {
+    let mut missing = Vec::new();
+    if !capabilities.bindless {
+        missing.push("TEXTURE_BINDING_ARRAY / non-uniform texture indexing (per-material texture bind array)");
+    }
+    if !capabilities.bc {
+        missing.push("TEXTURE_COMPRESSION_BC (BC1-BC7/BC6H packed map textures)");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let hint = if device_type == wgpu::DeviceType::Cpu {
+        "On headless Linux, install Mesa Lavapipe (`mesa-vulkan-drivers` >= 22.0) or run on a Vulkan-capable GPU."
+    } else {
+        "Update your Vulkan/Metal/DX12 driver, or retry with `--software` / `NADES_SANDBOX_SOFTWARE=1` on a host with Mesa Lavapipe."
+    };
+    Err(GpuError::MissingCapabilities {
+        adapter: adapter.to_string(),
+        backend,
+        device_type,
+        missing: missing.join("; "),
+        hint,
+    })
 }
 
 /// Waits until the GPU has run everything submitted so far, without holding wgpu's device lock ([`Submitted`]).
@@ -208,5 +324,59 @@ impl EarlyFrame {
     /// Shows the frame; call once the GPU has finished drawing it.
     pub fn present(self) {
         (self.present)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_bool_parser_handles_truthy_and_falsy_values() {
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_env_bool(Some(truthy)), "{truthy}");
+        }
+        for falsy in ["", "0", "false", "no", "off", "2"] {
+            assert!(!parse_env_bool(Some(falsy)), "{falsy}");
+        }
+        assert!(!parse_env_bool(None));
+    }
+
+    #[test]
+    fn capability_check_reports_missing_bindless_and_bc_clearly() {
+        let full = Capabilities { bc: true, bindless: true, mappable_primary: false, timestamps: false, software: true };
+        check_capabilities(full, "llvmpipe (LLVM 19.1.1, 256 bits)", wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu).unwrap();
+
+        let no_bindless = Capabilities { bindless: false, ..full };
+        let err = check_capabilities(no_bindless, "llvmpipe", wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu).unwrap_err().to_string();
+        assert!(err.contains("TEXTURE_BINDING_ARRAY"), "{err}");
+        assert!(!err.contains("TEXTURE_COMPRESSION_BC"), "{err}");
+        assert!(err.contains("mesa-vulkan-drivers"), "{err}");
+
+        let no_bc = Capabilities { bc: false, ..full };
+        let err = check_capabilities(no_bc, "TestGPU", wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu).unwrap_err().to_string();
+        assert!(err.contains("TEXTURE_COMPRESSION_BC"), "{err}");
+        assert!(!err.contains("TEXTURE_BINDING_ARRAY"), "{err}");
+        assert!(err.contains("NADES_SANDBOX_SOFTWARE=1"), "{err}");
+
+        let neither = Capabilities { bc: false, bindless: false, ..full };
+        let err = check_capabilities(neither, "MinimalICD", wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu).unwrap_err().to_string();
+        assert!(err.contains("TEXTURE_BINDING_ARRAY") && err.contains("TEXTURE_COMPRESSION_BC"), "{err}");
+    }
+
+    #[test]
+    fn software_fallback_adapter_meets_render_capabilities_when_required() {
+        let required = parse_env_bool(std::env::var("NADES_TEST_REQUIRE_SOFTWARE_GPU").ok().as_deref());
+        let gpu = match Gpu::new_with_options(instance(), None, GpuOptions { force_software: true }) {
+            Ok(gpu) => gpu,
+            Err(e) if !required => {
+                eprintln!("skipping software adapter check (no software adapter on host): {e}");
+                return;
+            }
+            Err(e) => panic!("expected software fallback adapter (NADES_TEST_REQUIRE_SOFTWARE_GPU=1): {e}"),
+        };
+        gpu.check_render_capabilities().expect("software adapter must expose bindless + BC textures");
+        assert!(gpu.capabilities.bindless);
+        assert!(gpu.capabilities.bc);
     }
 }

@@ -3,16 +3,22 @@
 //! frame the other packed maps are opened in the background, one at a time and only while the next one fits, so that
 //! picking any of them is a swap: the window shows it in the next frame.
 
+#[cfg(feature = "gui")]
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "gui")]
 use std::sync::Arc;
+#[cfg(feature = "gui")]
 use std::sync::mpsc::Receiver;
+#[cfg(feature = "gui")]
 use std::time::Instant;
 
 use anyhow::Result;
 use nades_pack::Pack;
 use nades_pack::scene::Scene;
+#[cfg(feature = "gui")]
 use nades_render::map::{FrameEffects, Map, SharedPipelines, Targets};
+#[cfg(feature = "gui")]
 use nades_render::{Quality, QualityConfig, View};
 
 /// The packs opened in this process, kept mapped for as long as it runs: the GPU reads their own pages, and opening a
@@ -35,6 +41,7 @@ pub fn open_cached(path: &Path) -> Result<(&'static Pack, Scene)> {
 /// from the middle of its draws. The window draws meanwhile: the textures go up a little at a time
 /// ([`Map::new_paced`]), and the thread waits for the GPU without holding wgpu's device lock, which the window's
 /// present takes ([`nades_render::Submitted`]).
+#[cfg(feature = "gui")]
 #[allow(clippy::too_many_arguments)]
 pub fn load(
     device: &wgpu::Device,
@@ -73,12 +80,14 @@ pub fn load(
 /// Draws `map` twice offscreen at the window's usual size. A map's first two frames cost the GPU 30–100 ms more than
 /// the rest (the driver's work on first use, mostly whatever the camera; S21): paid here, not in the frame that shows
 /// it.
+#[cfg(feature = "gui")]
 pub fn warm(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, view: &View) {
     draw_offscreen(device, queue, map, view, &FrameEffects::default(), 2, true);
 }
 
 /// Draws `map` `frames` times offscreen from `view` with `effects`, at the window's usual size; `wait` for each on the
 /// GPU, without holding wgpu's device lock (a loader thread does; the window's thread does not).
+#[cfg(feature = "gui")]
 pub fn draw_offscreen(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, view: &View, effects: &FrameEffects, frames: u32, wait: bool) {
     let (width, height) = crate::app::view_size(crate::WINDOW, crate::EXPECTED_SCALE);
     let targets = map.targets(device, queue, width, height);
@@ -106,6 +115,7 @@ pub fn draw_offscreen(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, vie
 /// command buffer, Apple's driver left the memory it draws the map's triangles in (≈220 MB on de_cache, S20) to the
 /// window's first frame instead of the second warm-up frame, and that frame waited 8–10 ms for the GPU instead of 4–6
 /// (the driver's own choice, undocumented: the first frame's footprint shows where it went).
+#[cfg(feature = "gui")]
 #[allow(clippy::too_many_arguments)]
 pub fn warm_frame(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, targets: &Targets, view: &View, effects: &FrameEffects, k: u32, output: &wgpu::TextureView) -> wgpu::SubmissionIndex {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
@@ -131,6 +141,7 @@ pub fn warm_frame(device: &wgpu::Device, queue: &wgpu::Queue, map: &Map, targets
 }
 
 /// A camera in the middle of the map's draws, looking across it: where a map with no camera of its own is warmed from.
+#[cfg(feature = "gui")]
 fn middle(scene: &Scene) -> View {
     let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
     for d in &scene.draws {
@@ -147,6 +158,7 @@ fn middle(scene: &Scene) -> View {
 /// window's thread stood in for at a load of ≈40, the window's worst wait for the lock while the six other maps opened
 /// was 80–124 ms in the utility class and 4.5–18 ms in this one (3 runs each), and the opening took 2.6–4.9 s against
 /// 0.52–0.76 s.
+#[cfg(feature = "gui")]
 fn background_priority() {
     #[cfg(target_os = "macos")]
     // SAFETY: sets the calling thread's own scheduling class
@@ -157,12 +169,14 @@ fn background_priority() {
 
 /// How much a pack's map is expected to hold on the GPU before it is opened: its file, and a tenth more for what the
 /// GPU allocates above the blocks (Metal: 3–15%).
+#[cfg(any(feature = "gui", test))]
 pub fn expected_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| m.len() + m.len() / 10)
 }
 
 /// Of the maps kept (name, bytes held, when last shown), the ones to let go, least recently shown first, so that
 /// `needed` more fits within `budget`.
+#[cfg(any(feature = "gui", test))]
 pub fn to_let_go<'a>(kept: impl IntoIterator<Item = (&'a str, u64, u64)>, needed: u64, budget: u64) -> Vec<String> {
     let mut kept: Vec<(&str, u64, u64)> = kept.into_iter().collect();
     kept.sort_by_key(|&(_, _, used)| used);
@@ -179,6 +193,7 @@ pub fn to_let_go<'a>(kept: impl IntoIterator<Item = (&'a str, u64, u64)>, needed
 }
 
 /// A map kept on the GPU while another is shown.
+#[cfg(feature = "gui")]
 struct Kept {
     name: String,
     map: Map,
@@ -187,6 +202,7 @@ struct Kept {
 }
 
 /// The maps kept on the GPU beside the shown one, and the one being opened in the background.
+#[cfg(feature = "gui")]
 pub struct Resident {
     /// What the maps may hold on the GPU together, the shown one included.
     pub budget: u64,
@@ -206,6 +222,7 @@ pub struct Resident {
     pub quality: QualityConfig,
 }
 
+#[cfg(feature = "gui")]
 impl Resident {
     pub fn new(budget: u64) -> Self {
         Self { budget, kept: Vec::new(), tick: 0, queue: VecDeque::new(), loading: None, opened: Vec::new(), cameras: Default::default(), shared: None, quality: Quality::default().config() }
@@ -320,6 +337,7 @@ impl Resident {
 
 /// The budget the maps share: `--budget-mb`, else `NADES_SANDBOX_BUDGET_MB`, else what the GPU allows
 /// ([`nades_render::memory::budget`]).
+#[cfg(feature = "gui")]
 pub fn budget(gpu: &nades_render::Gpu, asked_mb: Option<u64>) -> u64 {
     let asked = asked_mb.or_else(|| std::env::var("NADES_SANDBOX_BUDGET_MB").ok().and_then(|v| v.parse().ok())).map(|mb| mb << 20);
     nades_render::memory::budget(asked, nades_render::memory::recommended_working_set(&gpu.device))

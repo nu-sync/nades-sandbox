@@ -45,6 +45,7 @@ pub fn pack_path(map: Option<&str>) -> PathBuf {
 }
 
 /// The maps with packs in the packs folder.
+#[cfg(any(feature = "gui", test))]
 pub fn packed_maps() -> Vec<String> {
     let mut maps: Vec<String> = std::fs::read_dir(packs())
         .map(|dir| dir.filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".pack").map(str::to_string)).collect())

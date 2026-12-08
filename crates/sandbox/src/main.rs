@@ -32,45 +32,68 @@
 //!   before the next, and prints the median and 95th percentile per frame after the first 30: the steady frame where
 //!   no window can be shown.
 
+#[cfg(feature = "gui")]
 mod app;
 mod assets;
+#[cfg(feature = "gui")]
 mod bench;
 mod camera;
 mod clock;
 mod offscreen;
 mod collider;
+#[cfg(feature = "gui")]
 mod control;
 mod hud;
 mod resident;
+#[cfg(feature = "gui")]
 mod scene;
+#[cfg(feature = "gui")]
 mod shell;
 mod shot;
 mod lineup;
 mod sim;
+#[cfg(feature = "gui")]
 mod state;
 mod views;
 
+#[cfg(feature = "gui")]
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "gui")]
 use std::sync::Arc;
+#[cfg(feature = "gui")]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use std::collections::VecDeque;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use camera::{Camera, Fly};
+#[cfg(feature = "gui")]
 use base64::Engine as _;
-use nades_control::{AppCommand, AppMessage, AppState, ControlError, ControlOutput, FrameMetrics, Viewport};
+use camera::Camera;
+#[cfg(feature = "gui")]
+use camera::Fly;
+#[cfg(feature = "gui")]
 use control::{Control, UserEvent};
+#[cfg(feature = "gui")]
+use nades_control::{AppCommand, AppMessage, AppState, ControlError, ControlOutput, FrameMetrics, Viewport};
 use nades_pack::Pack;
-use nades_render::map::{FrameEffects, Map, Targets};
+#[cfg(feature = "gui")]
+use nades_render::map::Targets;
+use nades_render::map::{FrameEffects, Map};
 use nades_render::{Gpu, View as Eye};
+#[cfg(feature = "gui")]
 use winit::application::ApplicationHandler;
+#[cfg(feature = "gui")]
 use winit::dpi::LogicalSize;
+#[cfg(feature = "gui")]
 use winit::event::{DeviceEvent, MouseButton, WindowEvent};
+#[cfg(feature = "gui")]
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+#[cfg(feature = "gui")]
 use winit::keyboard::PhysicalKey;
+#[cfg(feature = "gui")]
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+#[cfg(feature = "gui")]
 const TITLE: &str = "nades sandbox";
 /// Where nothing is drawn: CS2's loading-screen grey (linear), as in M0 and the Bevy shell.
 const CLEAR: wgpu::Color = wgpu::Color { r: 0.035, g: 0.040, b: 0.050, a: 1.0 };
@@ -86,6 +109,7 @@ const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 const WARM_UP_FRAMES: usize = 30;
 /// How long the timed benches wait for the window to give a frame to draw into before they stop: a hidden or covered
 /// window gives none.
+#[cfg(feature = "gui")]
 const BENCH_PATIENCE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -115,6 +139,8 @@ struct Args {
     budget_mb: Option<u64>,
     packs: Option<PathBuf>,
     quality: Option<nades_render::Quality>,
+    samples: Option<u32>,
+    software: bool,
     debug: Option<nades_render::map::DebugView>,
     tactical: bool,
     flash_hold_seconds: Option<f64>,
@@ -133,12 +159,26 @@ pub(crate) fn render_quality(q: nades_control::Quality) -> nades_render::Quality
     }
 }
 
+#[cfg(feature = "gui")]
 pub(crate) fn control_quality(q: nades_render::Quality) -> nades_control::Quality {
     match q {
         nades_render::Quality::Low => nades_control::Quality::Low,
         nades_render::Quality::Medium => nades_control::Quality::Medium,
         nades_render::Quality::High => nades_control::Quality::High,
         nades_render::Quality::Ultra => nades_control::Quality::Ultra,
+    }
+}
+
+fn env_samples() -> Result<Option<u32>> {
+    match std::env::var("NADES_SANDBOX_SAMPLES") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let n: u32 = raw.trim().parse().map_err(|_| anyhow!("invalid NADES_SANDBOX_SAMPLES '{raw}': expected integer 1-16"))?;
+            if !(1..=16).contains(&n) {
+                bail!("invalid NADES_SANDBOX_SAMPLES '{raw}': must be in 1-16");
+            }
+            Ok(Some(n))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -187,7 +227,21 @@ fn args() -> Result<Args> {
             "--hud" => args.show_hud = Some(true),
             "--no-hud" => args.show_hud = Some(false),
             "--frame-active" => args.frame_active = true,
-            "--ui" => shell::set_shown(true),
+            "--ui" => {
+                #[cfg(feature = "gui")]
+                shell::set_shown(true);
+                #[cfg(not(feature = "gui"))]
+                bail!("--ui requires the `gui` feature (rebuild without `--no-default-features`)");
+            }
+            "--software" => args.software = true,
+            "--samples" => {
+                args.samples = Some(
+                    it.next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|n| (1..=16).contains(n))
+                        .context("--samples needs an integer in 1–16")?,
+                );
+            }
             "--render-video" => args.video_request = Some(it.next().context("--render-video needs a request file")?.into()),
             "--control-stdio" => args.control_stdio = true,
             "--instance-id" => args.instance_id = Some(it.next().context("--instance-id needs an ID")?),
@@ -248,12 +302,16 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = args()?;
+    if args.software {
+        nades_render::set_force_software(true);
+    }
     if let Some(debug) = args.debug {
         nades_render::map::DebugView::set_default(debug);
     }
     assets::set_packs(args.packs.as_deref())?;
     let cli_or_env_quality = args.quality.or(env_quality()?);
     let default_quality = cli_or_env_quality.unwrap_or_default();
+    let default_samples = args.samples.or(env_samples()?);
     if args.control_stdio { clock::enable_logs(); }
     if let Some(request) = &args.video_request {
         // how the frames leave: PNGs, or for an encoder packed RGBA, or the NV12 it would make of that (S51)
@@ -262,7 +320,7 @@ fn run() -> Result<()> {
             Ok(_) => offscreen::Frames::Rgba,
             Err(_) => offscreen::Frames::Png,
         };
-        return offscreen::render_video(request, format, default_quality);
+        return offscreen::render_video(request, format, default_quality, default_samples);
     }
     if let (true, Some(scene)) = (args.report, &args.scene) {
         return offscreen::simulate(scene);
@@ -281,6 +339,7 @@ fn run() -> Result<()> {
                 arcs: false,
                 size,
                 quality: default_quality,
+                samples: default_samples,
                 tactical: args.tactical,
                 flash_hold_seconds: args.flash_hold_seconds,
                 show_players: args.show_players,
@@ -305,6 +364,7 @@ fn run() -> Result<()> {
             arcs: args.arcs,
             size: args.size.unwrap_or((1138, 640)),
             quality: default_quality,
+            samples: default_samples,
             tactical: args.tactical,
             flash_hold_seconds: args.flash_hold_seconds,
             show_players: args.show_players,
@@ -320,6 +380,29 @@ fn run() -> Result<()> {
     if let Some(frames) = args.bench_offscreen {
         return bench_offscreen(&args, default_quality, frames);
     }
+    #[cfg(not(feature = "gui"))]
+    {
+        let gui_flag = [
+            (args.control_stdio, "--control-stdio"),
+            (args.exit_after_first_frame, "--exit-after-first-frame"),
+            (args.screenshot.is_some(), "--screenshot"),
+            (args.bench_frames.is_some(), "--bench-frames"),
+            (args.bench_maps.is_some(), "--bench-maps"),
+            (args.budget_mb.is_some(), "--budget-mb"),
+        ]
+        .into_iter()
+        .find_map(|(used, flag)| used.then_some(flag));
+        if let Some(flag) = gui_flag {
+            bail!("{flag} requires the `gui` feature (rebuild without `--no-default-features`)");
+        }
+        bail!("this headless build of nades-sandbox was compiled without the `gui` feature; pass --render, --render-video, --report, or --bench-offscreen (or rebuild with default features for the interactive window)");
+    }
+    #[cfg(feature = "gui")]
+    run_gui(args, cli_or_env_quality)
+}
+
+#[cfg(feature = "gui")]
+fn run_gui(args: Args, cli_or_env_quality: Option<nades_render::Quality>) -> Result<()> {
     // the map and the camera the last run left, unless told otherwise (benches start from the bench camera)
     let bench = args.screenshot.is_some() || args.bench_frames.is_some();
     let remembered = state::load().filter(|_| !bench);
@@ -381,6 +464,7 @@ fn run() -> Result<()> {
 
 /// What the loader thread hands the window: the GPU with the map on it, the targets for the size the window is
 /// expected to have, and egui's renderer.
+#[cfg(feature = "gui")]
 struct Loaded {
     gpu: Gpu,
     map: Map,
@@ -397,13 +481,12 @@ fn open_pack(path: &Path) -> Result<(&'static Pack, nades_pack::scene::Scene)> {
     Ok((pack, scene))
 }
 
+#[cfg(feature = "gui")]
 fn load(instance: wgpu::Instance, path: &Path, eye: Option<Eye>, quality: nades_render::Quality) -> Result<Loaded> {
     let (pack, scene) = open_pack(path)?;
     clock::mark("load:pack");
     let gpu = Gpu::new(instance, None)?;
-    if !gpu.capabilities.bindless {
-        bail!("{} has no texture binding arrays, which the renderer draws every material through", gpu.name());
-    }
+    gpu.check_render_capabilities()?;
     clock::mark("load:device");
     let shared_tex = assets::shared_textures();
     if scene.has_shared_textures() && shared_tex.is_none() {
@@ -431,9 +514,7 @@ fn render_offscreen(args: &Args, quality: nades_render::Quality, out: &Path) -> 
     let (pack, scene) = open_pack(&pack_path(args.map.as_deref()))?;
     clock::mark("load:pack");
     let gpu = Gpu::new(nades_render::instance(), None)?;
-    if !gpu.capabilities.bindless {
-        bail!("{} has no texture binding arrays, which the renderer draws every material through", gpu.name());
-    }
+    gpu.check_render_capabilities()?;
     let shared_tex = assets::shared_textures();
     if scene.has_shared_textures() && shared_tex.is_none() {
         bail!("map uses shared textures, but {} is missing (run `nades-pack --shared-textures`)", nades_config::shared_textures_pack(assets::packs()).display());
@@ -489,6 +570,7 @@ fn bench_offscreen(args: &Args, quality: nades_render::Quality, frames: usize) -
     let (width, height) = args.size.unwrap_or(((WINDOW.0 * EXPECTED_SCALE) as u32, (WINDOW.1 * EXPECTED_SCALE) as u32));
     let (pack, scene) = open_pack(&pack_path(args.map.as_deref()))?;
     let gpu = Gpu::new(nades_render::instance(), None)?;
+    gpu.check_render_capabilities()?;
     let shared_tex = assets::shared_textures();
     let map = Map::new_with_quality(&gpu.device, &gpu.queue, pack, &scene, shared_tex, SURFACE_FORMAT, quality.config(), &|_| {});
     let targets = map.targets(&gpu.device, &gpu.queue, width, height);
@@ -605,6 +687,7 @@ fn write_png(gpu: &Gpu, buffer: &wgpu::Buffer, width: u32, height: u32, path: &P
     std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
+#[cfg(feature = "gui")]
 fn encode_png(gpu: &Gpu, buffer: &wgpu::Buffer, width: u32, height: u32, order: [usize; 3]) -> Result<Vec<u8>> {
     png_of(&read_rgb(gpu, buffer, width, order)?, width, height)
 }
@@ -734,6 +817,7 @@ fn png_of(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
 
 /// egui with the shell laid out once at the usual Retina scale: its fonts parsed, the glyphs it shows rasterized and
 /// their atlas on the GPU before the window exists. (Another scale only costs the first frame that work again.)
+#[cfg(feature = "gui")]
 fn warm_egui(gpu: &Gpu, painter: &mut egui_wgpu::Renderer, name: &str) -> egui::Context {
     let context = egui::Context::default();
     context.set_theme(egui::Theme::Dark);
@@ -756,6 +840,7 @@ fn warm_egui(gpu: &Gpu, painter: &mut egui_wgpu::Renderer, name: &str) -> egui::
 /// Draws a whole frame off screen and waits for it, while AppKit is still making the window: the first frame on
 /// screen then finds the GPU's first-use work (the pack's pages mapped for it, the pipelines' first runs, the texture
 /// copies) done.
+#[cfg(feature = "gui")]
 fn warm_up(gpu: &Gpu, map: &Map, targets: &Targets, eye: &Eye) {
     let (width, height) = targets.size();
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -776,6 +861,7 @@ fn warm_up(gpu: &Gpu, map: &Map, targets: &Targets, eye: &Eye) {
     }
 }
 
+#[cfg(feature = "gui")]
 struct App {
     args: Args,
     instance: wgpu::Instance,
@@ -801,6 +887,7 @@ struct App {
     hidden_since: Option<Instant>,
 }
 
+#[cfg(feature = "gui")]
 impl App {
     /// `--exit-after-first-frame` reports once the map can be on screen: its first frame presented and the window
     /// visible, in either order.
@@ -858,6 +945,7 @@ impl App {
     }
 }
 
+#[cfg(feature = "gui")]
 impl App {
     fn detach(&mut self, event_loop: &ActiveEventLoop) {
         let ready = self.ready_sent;
@@ -964,6 +1052,7 @@ impl App {
     }
 }
 
+#[cfg(feature = "gui")]
 impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
@@ -1134,6 +1223,7 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 /// The window and what draws into it.
+#[cfg(feature = "gui")]
 struct View {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -1170,6 +1260,7 @@ struct View {
     finish_frames: bool,
 }
 
+#[cfg(feature = "gui")]
 #[derive(PartialEq)]
 struct ViewSignature {
     map: String,
@@ -1180,6 +1271,7 @@ struct ViewSignature {
     window_size: (u32, u32),
 }
 
+#[cfg(feature = "gui")]
 impl ViewSignature {
     fn observe(self, previous: &mut Option<Self>, revision: &mut u64) {
         if previous.as_ref().is_some_and(|previous| previous != &self) { *revision += 1; }
@@ -1187,6 +1279,7 @@ impl ViewSignature {
     }
 }
 
+#[cfg(feature = "gui")]
 impl View {
     fn new(event_loop: &ActiveEventLoop, instance: &wgpu::Instance, loader: JoinHandle<Result<Loaded>>, args: &Args, mut app: app::Sandbox) -> Result<Self> {
         let attributes = Window::default_attributes().with_title(TITLE).with_inner_size(LogicalSize::new(WINDOW.0, WINDOW.1));
@@ -1501,11 +1594,13 @@ impl View {
 
 /// What a frame draws into: the surface's next texture, or for a new window's first frame, its layer's
 /// ([`nades_render::EarlyFrame`]).
+#[cfg(feature = "gui")]
 enum Frame {
     Surface(wgpu::SurfaceTexture),
     Early(nades_render::EarlyFrame),
 }
 
+#[cfg(feature = "gui")]
 impl Frame {
     fn texture(&self) -> &wgpu::Texture {
         match self {
@@ -1516,11 +1611,13 @@ impl Frame {
 }
 
 /// Where a frame's time goes on the window's thread: each part's ms, in order.
+#[cfg(feature = "gui")]
 struct Laps {
     last: Instant,
     parts: Vec<(&'static str, f64)>,
 }
 
+#[cfg(feature = "gui")]
 impl Laps {
     fn new() -> Self {
         Self { last: Instant::now(), parts: Vec::new() }
@@ -1570,7 +1667,7 @@ mod rgb_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui"))]
 mod control_view_tests {
     use super::*;
 
