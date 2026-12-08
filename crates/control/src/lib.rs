@@ -122,6 +122,21 @@ pub struct Viewport {
     pub visible: bool,
 }
 
+/// Per-frame dynamic render counters from the last submitted frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FrameRenderStats {
+    /// Map draw calls submitted after frustum culling (sky + forward + transparent).
+    pub submitted_draws: u32,
+    /// Map triangles submitted in shaded passes (excluding depth prepass).
+    pub submitted_triangles: u64,
+    /// Map draw calls skipped by frustum culling (forward + transparent).
+    pub culled_draws: u32,
+    /// Opaque/mask draw calls submitted in the depth+normal prepass.
+    pub prepass_draws: u32,
+    /// Jittered volumetric smoke composite samples rendered on the last frame.
+    pub smoke_samples: u32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct FrameMetrics {
     /// CPU wall time preparing and submitting frames; not GPU time or refresh interval.
@@ -132,6 +147,9 @@ pub struct FrameMetrics {
     /// None when GPU timestamp measurement is unavailable.
     pub gpu_ms: Option<f64>,
     pub memory: Option<MemoryUsage>,
+    /// Per-frame dynamic draw, culling, triangle, and smoke-sample counts from the last rendered frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_stats: Option<FrameRenderStats>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

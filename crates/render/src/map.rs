@@ -554,6 +554,57 @@ impl SharedPipelines {
     }
 }
 
+/// Dynamic per-frame render counters recorded during [`Map::render_scene`] and [`Map::render_composite_samples`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// Map draw calls actually submitted after frustum culling (sky + forward + transparent).
+    pub submitted_draws: u32,
+    /// Map triangles submitted in shaded passes (excluding depth prepass).
+    pub submitted_triangles: u64,
+    /// Map draw calls skipped by frustum culling (forward + transparent).
+    pub culled_draws: u32,
+    /// Opaque/mask draw calls submitted in the depth+normal prepass.
+    pub prepass_draws: u32,
+    /// Jittered volumetric smoke composite samples rendered on the last frame.
+    pub smoke_samples: u32,
+}
+
+/// Lock-free storage for the last frame's [`FrameStats`] on [`Map`].
+#[derive(Default)]
+struct FrameStatsCell {
+    submitted_draws: std::sync::atomic::AtomicU32,
+    submitted_triangles: std::sync::atomic::AtomicU64,
+    culled_draws: std::sync::atomic::AtomicU32,
+    prepass_draws: std::sync::atomic::AtomicU32,
+    smoke_samples: std::sync::atomic::AtomicU32,
+}
+
+impl FrameStatsCell {
+    fn store_scene(&self, submitted_draws: u32, submitted_triangles: u64, culled_draws: u32, prepass_draws: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.submitted_draws.store(submitted_draws, Relaxed);
+        self.submitted_triangles.store(submitted_triangles, Relaxed);
+        self.culled_draws.store(culled_draws, Relaxed);
+        self.prepass_draws.store(prepass_draws, Relaxed);
+        self.smoke_samples.store(0, Relaxed);
+    }
+
+    fn store_smoke_samples(&self, samples: u32) {
+        self.smoke_samples.store(samples, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn load(&self) -> FrameStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        FrameStats {
+            submitted_draws: self.submitted_draws.load(Relaxed),
+            submitted_triangles: self.submitted_triangles.load(Relaxed),
+            culled_draws: self.culled_draws.load(Relaxed),
+            prepass_draws: self.prepass_draws.load(Relaxed),
+            smoke_samples: self.smoke_samples.load(Relaxed),
+        }
+    }
+}
+
 pub struct Map {
     /// This map's own number in the process: targets made for one map are not another's.
     pub id: u64,
@@ -596,6 +647,7 @@ pub struct Map {
     pub composite: Composite,
     /// The shown throw's flight, bursts, viewmodel, and fire.
     pub throw: ThrowLayer,
+    frame_stats: FrameStatsCell,
 }
 
 /// A point light an effect puts on the map, in Hammer units (three.js's PointLight in the web view).
@@ -1589,7 +1641,13 @@ impl Map {
             animated_effects,
             composite,
             throw,
+            frame_stats: FrameStatsCell::default(),
         }
+    }
+
+    /// Dynamic draw, culling, triangle, and smoke-sample counters from the most recently encoded frame.
+    pub fn last_frame_stats(&self) -> FrameStats {
+        self.frame_stats.load()
     }
 
     /// Whether any effects, water, or scrolling emissive material on this map animates over time.
@@ -1867,6 +1925,8 @@ impl Map {
         }
 
         let hdr_draw_view = targets.scene_msaa_view.as_ref().unwrap_or(&targets.scene_resolved_view);
+        let (mut submitted_draws, mut submitted_triangles, mut culled_draws, mut prepass_draws) = (0u32, 0u64, 0u32, 0u32);
+        let draw_tris = |d: &DrawItem| (d.indices.len() as u64 / 3) * (d.slots.len() as u64);
 
         // Pass 1: Sky & 3D Skybox into HDR target (matching active MSAA sample count).
         {
@@ -1903,6 +1963,8 @@ impl Map {
                         bound_fmt = Some(d.format);
                     }
                     pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+                    submitted_draws += 1;
+                    submitted_triangles += draw_tris(d);
                 }
             }
         }
@@ -1938,6 +2000,8 @@ impl Map {
                     bound_fmt = Some(d.format);
                 }
                 pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+                submitted_draws += 1;
+                submitted_triangles += draw_tris(d);
             }
         }
 
@@ -1976,6 +2040,7 @@ impl Map {
                         bound_fmt = Some(d.format);
                     }
                     pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+                    prepass_draws += 1;
                 }
             }
 
@@ -2022,6 +2087,7 @@ impl Map {
             let (mut bound_key, mut bound_fmt) = (None, None);
             for d in self.opaque_draws.iter().chain(&self.blend_draws) {
                 if !frustum.intersects(d.center, d.half) {
+                    culled_draws += 1;
                     continue;
                 }
                 if bound_key != Some(d.key) {
@@ -2033,6 +2099,8 @@ impl Map {
                     bound_fmt = Some(d.format);
                 }
                 pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+                submitted_draws += 1;
+                submitted_triangles += draw_tris(d);
             }
             if debug == DebugView::Shaded {
                 self.throw.draw_scene(&mut pass);
@@ -2084,6 +2152,7 @@ impl Map {
                 let (mut bound_key, mut bound_fmt) = (None, None);
                 for d in self.water_glass_draws.iter().chain(&self.effect_draws) {
                     if !frustum.intersects(d.center, d.half) {
+                        culled_draws += 1;
                         continue;
                     }
                     if bound_key != Some(d.key) {
@@ -2095,12 +2164,17 @@ impl Map {
                         bound_fmt = Some(d.format);
                     }
                     pass.draw_indexed(d.indices.clone(), 0, d.slots.clone());
+                    submitted_draws += 1;
+                    submitted_triangles += draw_tris(d);
                 }
             }
             if draw_throw_effects_now {
                 self.throw.draw_effects(&mut pass, &targets.throw);
             }
+        } else if debug == DebugView::Shaded {
+            culled_draws += (self.water_glass_draws.len() + self.effect_draws.len()) as u32;
         }
+        self.frame_stats.store_scene(submitted_draws, submitted_triangles, culled_draws, prepass_draws);
     }
 
     /// The composite: the resolved scene [`Map::render_scene`] left, through the smoke's `accumulated`-th
@@ -2114,10 +2188,12 @@ impl Map {
     pub fn render_composite_samples(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, targets: &Targets, view: &View, start_accumulated: u32, samples: u32) {
         if !self.composite.any() || !self.composite.has_noise() {
             targets.use_hdr.set(false);
+            self.frame_stats.store_smoke_samples(0);
             return;
         }
         let size = targets.size();
         let samples = samples.clamp(1, crate::smoke::ACCUMULATE);
+        self.frame_stats.store_smoke_samples(samples);
         self.composite.prepare_samples(queue, view, size, samples);
         for k in 0..samples {
             self.composite.encode_sample(
@@ -3008,5 +3084,27 @@ mod tests {
         let _smoke = crate::smoke::SharedSmoke::new(&gpu.device);
         let _throw_1x = crate::throw::SharedThrow::new(&gpu.device, &gpu.queue, 1);
         let _throw_4x = crate::throw::SharedThrow::new(&gpu.device, &gpu.queue, 4);
+    }
+
+    #[test]
+    fn frame_stats_cell_roundtrips_scene_and_smoke_samples() {
+        let cell = FrameStatsCell::default();
+        assert_eq!(cell.load(), FrameStats::default());
+        cell.store_scene(120, 45_000, 30, 95);
+        cell.store_smoke_samples(4);
+        assert_eq!(
+            cell.load(),
+            FrameStats {
+                submitted_draws: 120,
+                submitted_triangles: 45_000,
+                culled_draws: 30,
+                prepass_draws: 95,
+                smoke_samples: 4,
+            }
+        );
+        // Next scene pass resets smoke_samples until composite runs
+        cell.store_scene(80, 20_000, 70, 60);
+        assert_eq!(cell.load().smoke_samples, 0);
+        assert_eq!(cell.load().culled_draws, 70);
     }
 }
