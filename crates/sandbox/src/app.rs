@@ -588,6 +588,7 @@ impl Sandbox {
                 xray_players: false,
                 show_hud: false,
                 show_tracers,
+                pov_scope_overlay: true,
             },
         ))
     }

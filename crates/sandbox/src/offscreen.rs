@@ -179,6 +179,8 @@ pub struct Shot<'a> {
     pub show_tracers: Option<bool>,
     pub show_weapons: Option<bool>,
     pub show_roster: Option<bool>,
+    pub pov_flash_overlay: Option<bool>,
+    pub pov_scope_overlay: Option<bool>,
     pub frame_active: bool,
     pub out: &'a Path,
 }
@@ -220,6 +222,8 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     let show_tracers = shot.show_tracers.unwrap_or(shot.tactical || !scene.shots.is_empty());
     let show_weapons = shot.show_weapons.unwrap_or(true);
     let show_roster = shot.show_roster.unwrap_or(show_hud && spectate_idx.is_none());
+    let pov_flash_overlay = shot.pov_flash_overlay.unwrap_or(true);
+    let pov_scope_overlay = shot.pov_scope_overlay.unwrap_or(true);
     s.frame_options = sim::FrameOptions {
         accumulated: 0,
         lineup_flash: None,
@@ -230,6 +234,7 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
         xray_players,
         show_hud,
         show_tracers,
+        pov_scope_overlay,
     };
     for (i, (b, start)) in s.placed.iter().enumerate() {
         println!("{}", report(i, b, *start));
@@ -238,7 +243,7 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
         Some((setpos, [pitch, yaw], height)) => Eye::from_setpos(setpos, pitch, yaw, height),
         None if spectate_idx.is_some() => {
             let idx = spectate_idx.expect("spectate index");
-            let cam = sim::views::spectate(&scene.players, idx, shot.time).context("spectated player has no samples at this time")?;
+            let cam = sim::views::spectate_with_scope(&scene.players, idx, shot.time, pov_scope_overlay).context("spectated player has no samples at this time")?;
             views::of(&cam)
         }
         None if shot.frame_active || (s.placed.is_empty() && !scene.players.is_empty()) => {
@@ -246,14 +251,21 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
         }
         None => view_camera(&s, shot.view.unwrap_or(ViewName::Orbit), k, shot.time)?,
     };
-    if let Some(fov) = shot.fov {
-        eye.fov_y = fov.to_radians();
-    }
     // through a tracked player's eye (throw POV) or a spectated world player's eye
     let through_throw = (shot.setpos.is_none() && shot.view == Some(ViewName::Player))
         .then_some(k)
         .filter(|k| s.placed.get(*k).is_some_and(|(b, _)| b.throw.player.is_some()));
     let through_spectate = (shot.setpos.is_none()).then_some(spectate_idx).flatten();
+    if pov_scope_overlay
+        && shot.fov.is_none()
+        && let Some(throw_idx) = through_throw
+        && let Some((_, _, sample)) = sim::pov_world_sample(sim::PovTarget::Throw(throw_idx), &s.placed, &scene.players, shot.time)
+    {
+        eye.fov_y = (sim::pov_fov(&sample, true) as f32).to_radians();
+    }
+    if let Some(fov) = shot.fov {
+        eye.fov_y = fov.to_radians();
+    }
     s.pov = through_throw.map(sim::PovTarget::Throw).or_else(|| through_spectate.map(sim::PovTarget::Spectate));
     // warm up post-processing on a fresh device (S41), then render final scene + all smoke samples + present + HUD in one submission
     let samples = shot.samples.unwrap_or(if s.gpu.capabilities.software { 1 } else { nades_render::smoke::ACCUMULATE });
@@ -263,7 +275,7 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
     }
     let active = sim::active(&s.placed, shot.time);
     let rects = if let Some(k) = through_throw {
-        let mut r = sim::hud(&s.placed, k, shot.time, shot.size, true);
+        let mut r = sim::player_hud(&s.placed, &scene.players, k, shot.time, shot.size, true, pov_flash_overlay, pov_scope_overlay);
         if show_hud && !scene.kills.is_empty() {
             crate::hud::killfeed(&mut r, &scene.kills, shot.time, shot.size);
         }
@@ -283,6 +295,8 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
                 show_roster,
                 spectate_player: Some(idx),
                 crosshair: true,
+                pov_flash_overlay,
+                pov_scope_overlay,
             },
         )
     } else if show_hud || show_roster || (show_players && !scene.players.is_empty()) {
@@ -300,6 +314,8 @@ pub fn render(shot: Shot<'_>) -> Result<()> {
                 show_roster,
                 spectate_player: None,
                 crosshair: false,
+                pov_flash_overlay: false,
+                pov_scope_overlay: false,
             },
         )
     } else {
@@ -331,6 +347,7 @@ pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize) -> Result<()> {
     let xray_players = shot.xray_players.unwrap_or(shot.tactical && spectate_idx.is_none());
     let show_hud = shot.show_hud.unwrap_or(shot.tactical || scene.round.is_some() || !scene.kills.is_empty());
     let show_tracers = shot.show_tracers.unwrap_or(shot.tactical || !scene.shots.is_empty());
+    let pov_scope_overlay = shot.pov_scope_overlay.unwrap_or(true);
     s.frame_options = sim::FrameOptions {
         accumulated: 0,
         lineup_flash: None,
@@ -341,12 +358,13 @@ pub fn bench(shot: Shot<'_>, frames: usize, warm_up: usize) -> Result<()> {
         xray_players,
         show_hud,
         show_tracers,
+        pov_scope_overlay,
     };
     let mut eye = match shot.setpos {
         Some((setpos, [pitch, yaw], height)) => Eye::from_setpos(setpos, pitch, yaw, height),
         None if spectate_idx.is_some() => {
             let idx = spectate_idx.expect("spectate index");
-            let cam = sim::views::spectate(&scene.players, idx, shot.time).context("spectated player has no samples at this time")?;
+            let cam = sim::views::spectate_with_scope(&scene.players, idx, shot.time, pov_scope_overlay).context("spectated player has no samples at this time")?;
             views::of(&cam)
         }
         None if shot.frame_active || (s.placed.is_empty() && !scene.players.is_empty()) => {
@@ -523,6 +541,8 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
     let show_tracers = request.show_tracers_enabled();
     let show_weapons = request.show_weapons_enabled();
     let show_roster = request.show_roster_enabled();
+    let pov_flash_overlay = request.pov_flash_overlay_enabled();
+    let pov_scope_overlay = request.pov_scope_overlay_enabled();
     s.frame_options = sim::FrameOptions {
         accumulated: 0,
         lineup_flash: None,
@@ -533,6 +553,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         xray_players,
         show_hud,
         show_tracers,
+        pov_scope_overlay,
     };
     mark("stage: the map on the GPU, the throws simulated", &mut setup);
     for (i, (b, start)) in s.placed.iter().enumerate() {
@@ -543,12 +564,12 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
     // sight's tree is still building (it ends about 50 ms after the staging, S55). The sight's thread then plans the
     // shot against it and audits it, and the frames take that plan once it is ready, at the latest from the release on
     let initial_collider = (!lineup).then_some(s.collider.as_ref()).flatten();
-    let mut shot = (!request.shot.is_empty()).then(|| crate::shot::Shot::new(&request.shot, &s.placed, &request.scene.players, request.start_seconds, initial_collider));
+    let mut shot = (!request.shot.is_empty()).then(|| crate::shot::Shot::new(&request.shot, &s.placed, &request.scene.players, request.start_seconds, initial_collider).with_pov_scope_overlay(pov_scope_overlay));
     let mut sighting = sight.map(|sight| {
         let (moves, placed, players, start, fps) = (request.shot.clone(), s.placed.clone(), request.scene.players.clone(), request.start_seconds, f64::from(request.fps));
         std::thread::spawn(move || -> Sighted {
             let sight = sight.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)).map_err(|e| eprintln!("sight: {e:#} (the shot keeps clear of the map's physics only)")).ok();
-            let planned = sight.as_ref().map(|sight| crate::shot::Shot::new(&moves, &placed, &players, start, Some(sight)));
+            let planned = sight.as_ref().map(|sight| crate::shot::Shot::new(&moves, &placed, &players, start, Some(sight)).with_pov_scope_overlay(pov_scope_overlay));
             let audit = planned.as_ref().zip(sight.as_ref()).map(|(shot, sight)| shot.audit(sight, fps));
             (planned, audit)
         })
@@ -743,10 +764,20 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
             }
             (None, None) if top_spectate.is_some() => {
                 let idx = top_spectate.expect("spectate index");
-                let cam = sim::views::spectate(&request.scene.players, idx, t).context("spectated player has no samples at this time")?;
+                let cam = sim::views::spectate_with_scope(&request.scene.players, idx, t, pov_scope_overlay).context("spectated player has no samples at this time")?;
                 views::of(&cam)
             }
-            (None, None) => view_camera(&s, view, request.throw.unwrap_or(0), t)?,
+            (None, None) => {
+                let throw_idx = request.throw.unwrap_or(0);
+                let mut eye = view_camera(&s, view, throw_idx, t)?;
+                if view == ViewName::Player
+                    && pov_scope_overlay
+                    && let Some((_, _, sample)) = sim::pov_world_sample(sim::PovTarget::Throw(throw_idx), &s.placed, &request.scene.players, t)
+                {
+                    eye.fov_y = (sim::pov_fov(&sample, true) as f32).to_radians();
+                }
+                eye
+            }
         };
         // through a tracked player's eye (throw POV) or a spectated world player's eye;
         // spectate POV defaults xray_players to false unless explicitly enabled on the request
@@ -771,7 +802,7 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
         s.frame_options.xray_players = frame_xray;
         let rects = match s.pov {
             Some(sim::PovTarget::Throw(k)) => {
-                let mut r = sim::hud(&s.placed, k, t, (width, height), true);
+                let mut r = sim::player_hud(&s.placed, &request.scene.players, k, t, (width, height), true, pov_flash_overlay, pov_scope_overlay);
                 if show_hud && !request.scene.kills.is_empty() {
                     crate::hud::killfeed(&mut r, &request.scene.kills, t, (width, height));
                 }
@@ -791,6 +822,8 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
                     show_roster: frame_roster,
                     spectate_player: Some(idx),
                     crosshair: true,
+                    pov_flash_overlay,
+                    pov_scope_overlay,
                 },
             ),
             None if show_hud || frame_roster || (show_players && !request.scene.players.is_empty()) => sim::tactical_hud(
@@ -807,6 +840,8 @@ pub fn render_video(path: &Path, format: Frames, default_quality: nades_render::
                     show_roster: frame_roster,
                     spectate_player: None,
                     crosshair: false,
+                    pov_flash_overlay: false,
+                    pov_scope_overlay: false,
                 },
             ),
             None => Vec::new(),
@@ -943,7 +978,9 @@ type Sighted = (Option<crate::shot::Shot>, Option<crate::lineup::Audit>);
 /// map's physics, as before), and the audit, a JSON line on stderr for the MCP.
 fn sighted(thread: std::thread::JoinHandle<Sighted>, s: &Staged, shot: &mut Option<crate::shot::Shot>, request: &nades_control::video::VideoRequest) -> Result<()> {
     let (planned, audit) = thread.join().map_err(|_| anyhow!("the sight collider's thread panicked"))?;
-    *shot = Some(planned.unwrap_or_else(|| crate::shot::Shot::new(&request.shot, &s.placed, &request.scene.players, request.start_seconds, s.collider.as_ref())));
+    *shot = Some(planned.unwrap_or_else(|| {
+        crate::shot::Shot::new(&request.shot, &s.placed, &request.scene.players, request.start_seconds, s.collider.as_ref()).with_pov_scope_overlay(request.pov_scope_overlay_enabled())
+    }));
     if let Some(audit) = audit {
         print_audit(&audit);
     }

@@ -674,6 +674,7 @@ impl Demo {
 
         let mut world_keys: Option<WorldKeys> = None;
         let mut weapon_def_keys: HashMap<i32, Option<u64>> = HashMap::new();
+        let mut weapon_zoom_keys: HashMap<i32, Option<u64>> = HashMap::new();
         let mut players: HashMap<PlayerKey, WorldPlayerAccum> = HashMap::new();
         let mut seen_controllers: HashMap<PlayerKey, (String, Side)> = HashMap::new();
         let mut bomb_samples: Vec<BombSample> = Vec::new();
@@ -807,10 +808,18 @@ impl Demo {
                     0.0
                 };
 
-                let weapon = if alive {
-                    pawn.get_handle(keys.weapon)
-                        .and_then(|h| ctx.entities().get_by_handle(h))
-                        .and_then(|w| resolve_weapon_name(ctx, w, &mut weapon_def_keys))
+                let active_weapon = if alive {
+                    pawn.get_handle(keys.weapon).and_then(|h| ctx.entities().get_by_handle(h))
+                } else {
+                    None
+                };
+                let weapon = active_weapon.and_then(|w| resolve_weapon_name(ctx, w, &mut weapon_def_keys));
+                let scoped = alive && pawn.get_bool(keys.is_scoped);
+                let fov = if scoped {
+                    let cam_fov = pawn.get_i64(keys.camera_fov);
+                    let raw_fov = if (5..=85).contains(&cam_fov) { cam_fov } else { pawn.get_i64(keys.camera_fov_start) };
+                    let zoom_level = active_weapon.and_then(|w| resolve_weapon_zoom(ctx, w, &mut weapon_zoom_keys));
+                    resolve_scope_fov(scoped, weapon, raw_fov, zoom_level)
                 } else {
                     None
                 };
@@ -847,7 +856,9 @@ impl Demo {
                     || (flashed > entry.prev_flashed + 0.05)
                     || (alive && entry.prev_weapon != weapon)
                     || (alive && entry.prev_primary_weapon != primary_weapon)
-                    || (alive && entry.prev_utility != utility);
+                    || (alive && entry.prev_utility != utility)
+                    || (alive && entry.prev_scoped != scoped)
+                    || (alive && entry.prev_fov != fov);
 
                 let stride_hit = if is_spectate_candidate { is_spectate_stride } else { is_stride };
                 let want_emit = state_changed || (alive && stride_hit) || (!alive && tick == window_end_tick);
@@ -864,6 +875,8 @@ impl Demo {
                         weapon: weapon.map(str::to_string),
                         primary_weapon: primary_weapon.map(str::to_string),
                         utility,
+                        scoped,
+                        fov,
                     });
                 }
                 entry.prev_alive = Some(alive);
@@ -872,6 +885,8 @@ impl Demo {
                 entry.prev_weapon = weapon;
                 entry.prev_primary_weapon = primary_weapon;
                 entry.prev_utility = utility;
+                entry.prev_scoped = scoped;
+                entry.prev_fov = fov;
             }
 
             // ── Bomb ──
@@ -1074,6 +1089,8 @@ impl Demo {
                     weapon: None,
                     primary_weapon: None,
                     utility: PlayerUtility::default(),
+                    scoped: false,
+                    fov: None,
                 });
                 players.insert(key, accum);
             }
@@ -1421,6 +1438,38 @@ fn resolve_player_loadout(
     (best_gun.map(|(n, _)| n), util)
 }
 
+/// Resolve an active weapon entity's networked sniper `m_zoomLevel` (0 unzoomed, 1 single-zoom, 2 double-zoom).
+fn resolve_weapon_zoom(ctx: &awpy::Context, w: &awpy::Entity, cache: &mut HashMap<i32, Option<u64>>) -> Option<i64> {
+    let key = *cache
+        .entry(w.class_id)
+        .or_insert_with(|| ctx.serializers().get(w.class_name.as_ref()).and_then(|s| s.resolve_field_key("m_zoomLevel")));
+    key.map(|_| w.get_i64(key)).filter(|&z| z > 0)
+}
+
+/// Converts CS2's 4:3 horizontal FOV (`m_iFOV`: 90° unzoomed, 40° 1× sniper, 10° AWP / 15° Scout 2×, 45° AUG/SG)
+/// into the vertical FOV in degrees used by `nades-sandbox` (`73.74°`, `30.54°`, `7.51°`, `11.28°`, `34.52°`).
+pub fn vertical_fov_from_cs2(horiz_4x3_deg: f64) -> f32 {
+    let v = 2.0 * ((horiz_4x3_deg.to_radians() * 0.5).tan() * 0.75).atan().to_degrees();
+    round_f32(v as f32, 2)
+}
+
+/// Resolves an optional zoomed vertical FOV in degrees from CS2's networked `m_bIsScoped`,
+/// `m_pCameraServices.m_iFOV` (4:3 horizontal degrees), and active weapon `m_zoomLevel`.
+/// Returns `None` when unzoomed so Scene v3 JSON stays compact.
+fn resolve_scope_fov(scoped: bool, weapon: Option<&str>, camera_fov: i64, zoom_level: Option<i64>) -> Option<f32> {
+    if !scoped {
+        return None;
+    }
+    if (5..=85).contains(&camera_fov) {
+        return Some(vertical_fov_from_cs2(camera_fov as f64));
+    }
+    match zoom_level {
+        Some(1) => Some(vertical_fov_from_cs2(if matches!(weapon, Some("aug" | "sg556")) { 45.0 } else { 40.0 })),
+        Some(level) if level >= 2 => Some(vertical_fov_from_cs2(if weapon == Some("awp") { 10.0 } else { 15.0 })),
+        _ => None,
+    }
+}
+
 /// Sampling stride for world player & moving bomb tracks: every 4 ticks = 16 Hz at 64-tick (S30).
 const WORLD_STRIDE: i32 = 4;
 /// Minimum seconds between consecutive non-hit spray bullets from the same shooter (thins high-RPM bursts).
@@ -1689,6 +1738,8 @@ fn downsample_world_samples(samples: &mut Vec<WorldPlayerSample>, min_dt: f64) {
                 || prev.weapon != s.weapon
                 || prev.primary_weapon != s.primary_weapon
                 || prev.utility != s.utility
+                || prev.scoped != s.scoped
+                || prev.fov != s.fov
                 || (s.flashed > 0.0 && prev.flashed == 0.0)
                 || (s.flashed == 0.0 && prev.flashed > 0.0)
                 || (s.flashed > prev.flashed + 0.05);
@@ -1751,6 +1802,8 @@ struct WorldPlayerAccum {
     prev_weapon: Option<&'static str>,
     prev_primary_weapon: Option<&'static str>,
     prev_utility: PlayerUtility,
+    prev_scoped: bool,
+    prev_fov: Option<f32>,
 }
 
 impl WorldPlayerAccum {
@@ -1767,6 +1820,8 @@ impl WorldPlayerAccum {
             prev_weapon: None,
             prev_primary_weapon: None,
             prev_utility: PlayerUtility::default(),
+            prev_scoped: false,
+            prev_fov: None,
         }
     }
 }
@@ -1789,6 +1844,9 @@ struct WorldKeys {
     has_defuser: Option<u64>,
     is_defusing: Option<u64>,
     flash_duration: Option<u64>,
+    is_scoped: Option<u64>,
+    camera_fov: Option<u64>,
+    camera_fov_start: Option<u64>,
     ctrl_steamid: Option<u64>,
     ctrl_name: Option<u64>,
     ctrl_team: Option<u64>,
@@ -1837,6 +1895,9 @@ impl WorldKeys {
             has_defuser: pawn("m_pItemServices.m_bHasDefuser"),
             is_defusing: pawn("m_bIsDefusing"),
             flash_duration: pawn("m_flFlashDuration"),
+            is_scoped: pawn("m_bIsScoped"),
+            camera_fov: pawn("m_pCameraServices.m_iFOV"),
+            camera_fov_start: pawn("m_pCameraServices.m_iFOVStart"),
             ctrl_steamid: of("CCSPlayerController", "m_steamID"),
             ctrl_name: of("CCSPlayerController", "m_iszPlayerName"),
             ctrl_team: of("CCSPlayerController", "m_iTeamNum"),
@@ -2168,6 +2229,8 @@ mod tests {
                         weapon: Some("m4a1_silencer".into()),
                         primary_weapon: Some("m4a1_silencer".into()),
                         utility: PlayerUtility { smokes: 1, flashes: 2, hes: 0, mollies: 1, decoys: 0, has_kit: true },
+                        scoped: false,
+                        fov: None,
                     },
                     WorldPlayerSample {
                         t: 0.0625,
@@ -2181,6 +2244,8 @@ mod tests {
                         weapon: None,
                         primary_weapon: None,
                         utility: PlayerUtility::default(),
+                        scoped: false,
+                        fov: None,
                     },
                 ],
             }],
@@ -2390,12 +2455,36 @@ mod tests {
                 weapon: Some(if i >= 10 { "awp" } else { "knife" }.into()),
                 primary_weapon: None,
                 utility: PlayerUtility::default(),
+                scoped: i >= 12,
+                fov: (i >= 12).then_some(30.53),
             })
             .collect();
         downsample_world_samples(&mut samples, 4.0 / 64.0);
-        // Preserves start (0), health drop (5), weapon switch (10), and end (16), while thinning intermediate ticks
+        // Preserves start (0), health drop (5), weapon switch (10), scope onset (12), and end (16), while thinning intermediate ticks
         let ticks: Vec<i32> = samples.iter().map(|s| (s.t * 64.0).round() as i32).collect();
-        assert!(ticks.contains(&0) && ticks.contains(&5) && ticks.contains(&10) && ticks.contains(&16), "{ticks:?}");
-        assert!(samples.len() <= 8, "thinned from 17 samples to {}", samples.len());
+        assert!(ticks.contains(&0) && ticks.contains(&5) && ticks.contains(&10) && ticks.contains(&12) && ticks.contains(&16), "{ticks:?}");
+        assert!(samples.len() <= 9, "thinned from 17 samples to {}", samples.len());
+    }
+
+    #[test]
+    fn scope_fov_converts_cs2_4x3_and_zoom_levels_accurately() {
+        assert!((vertical_fov_from_cs2(90.0) - 73.74).abs() < 0.02);
+        assert!((vertical_fov_from_cs2(40.0) - 30.54).abs() < 0.02);
+        assert!((vertical_fov_from_cs2(15.0) - 11.28).abs() < 0.02);
+        assert!((vertical_fov_from_cs2(10.0) - 7.51).abs() < 0.02);
+
+        // Unscoped always emits None
+        assert_eq!(resolve_scope_fov(false, Some("awp"), 40, Some(1)), None);
+        // Direct m_iFOV wins when valid (5..=85)
+        assert_eq!(resolve_scope_fov(true, Some("awp"), 40, Some(1)), Some(30.54));
+        assert_eq!(resolve_scope_fov(true, Some("awp"), 10, Some(2)), Some(7.51));
+        assert_eq!(resolve_scope_fov(true, Some("ssg08"), 15, Some(2)), Some(11.28));
+        // Falls back to m_zoomLevel when m_iFOV is 0 or 90
+        assert_eq!(resolve_scope_fov(true, Some("awp"), 0, Some(1)), Some(30.54));
+        assert_eq!(resolve_scope_fov(true, Some("awp"), 90, Some(2)), Some(7.51));
+        assert_eq!(resolve_scope_fov(true, Some("ssg08"), 0, Some(2)), Some(11.28));
+        assert_eq!(resolve_scope_fov(true, Some("aug"), 0, Some(1)), Some(34.52));
+        // Neither m_iFOV nor zoom_level available -> None (renderer uses default single-zoom)
+        assert_eq!(resolve_scope_fov(true, Some("awp"), 0, None), None);
     }
 }

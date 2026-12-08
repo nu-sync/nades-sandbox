@@ -438,6 +438,12 @@ pub struct VideoParams {
     /// Whether to draw left/right team roster strips with HP, weapon, utility dots, and defuse kit (defaults to `show_hud`).
     #[serde(default)]
     pub show_roster: Option<bool>,
+    /// Whether to composite the first-person flash-blind whiteout overlay in POV views (default true in POV; disabled in non-POV).
+    #[serde(default)]
+    pub pov_flash_overlay: Option<bool>,
+    /// Whether to apply sniper scope zoom FOV and circular scope mask in POV views (default true in POV; disabled in non-POV).
+    #[serde(default)]
+    pub pov_scope_overlay: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -895,6 +901,8 @@ impl NadesMcp {
             show_tracers: None,
             show_weapons: None,
             show_roster: None,
+            pov_flash_overlay: None,
+            pov_scope_overlay: None,
         };
         let mut status = match self.backend.video_start(request, Some(output)).await {
             Ok(status) => status,
@@ -977,6 +985,8 @@ impl NadesMcp {
             show_tracers: params.show_tracers,
             show_weapons: params.show_weapons,
             show_roster: params.show_roster,
+            pov_flash_overlay: params.pov_flash_overlay,
+            pov_scope_overlay: params.pov_scope_overlay,
         };
         match self.backend.video_start(request, params.output.map(std::path::PathBuf::from)).await {
             Ok(v) => success(v),

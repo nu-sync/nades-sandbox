@@ -23,6 +23,8 @@ pub struct Shot {
     overviews: Vec<Option<Ring>>,
     /// Resolved player indices in `scene.players` for `Spectate` moves.
     spectated: Vec<Option<usize>>,
+    /// Whether scoped POV cameras zoom FOV (enabled by default in POV, disabled by `pov_scope_overlay: false`).
+    pov_scope_overlay: bool,
     clip_start: f64,
     /// The camera each move began from, once it has.
     began: Vec<Option<CsView>>,
@@ -96,7 +98,13 @@ impl Shot {
             spectated.push(spectate_idx);
             at += seconds;
         }
-        Self { began: vec![None; laid.len()], moves: laid, sequences, overviews, spectated, clip_start, last: None }
+        Self { began: vec![None; laid.len()], moves: laid, sequences, overviews, spectated, pov_scope_overlay: true, clip_start, last: None }
+    }
+
+    /// Configures whether first-person POV moves (`Spectate`, `Player`) apply zoomed FOV while scoped.
+    pub fn with_pov_scope_overlay(mut self, enabled: bool) -> Self {
+        self.pov_scope_overlay = enabled;
+        self
     }
 
     /// Its lineup moves' frames checked against what the map draws, in the clip's seconds.
@@ -193,7 +201,7 @@ impl Shot {
         let (from, _, m) = self.moves[k].clone();
         let overview_ring = self.overviews[k];
         let spectate_idx = self.spectated[k];
-        let began = *self.began[k].get_or_insert_with(|| self.last.unwrap_or_else(|| first_camera(&m, overview_ring, spectate_idx, placed, players, clip_start + from, collider)));
+        let began = *self.began[k].get_or_insert_with(|| self.last.unwrap_or_else(|| first_camera(&m, overview_ring, spectate_idx, placed, players, clip_start + from, collider, self.pov_scope_overlay)));
         let u = elapsed - from;
         let t = clip_start + elapsed;
         let smooth_orbit = |ring: Ring, seconds: f64, degrees: f64, last: Option<CsView>| -> CsView {
@@ -244,10 +252,16 @@ impl Shot {
             ShotMove::Thrower { throw, .. } => placed[throw].0.stage.thrower,
             ShotMove::Player { throw, .. } => {
                 let (b, start) = &placed[throw];
-                b.player_at(*start, t).map_or(b.stage.thrower, |p| sim::views::eye(&p))
+                let mut cam = b.player_at(*start, t).map_or(b.stage.thrower, |p| sim::views::eye(&p));
+                if self.pov_scope_overlay
+                    && let Some((_, _, sample)) = sim::pov_world_sample(sim::PovTarget::Throw(throw), placed, players, t)
+                {
+                    cam.fov = sim::pov_fov(&sample, true);
+                }
+                cam
             }
             ShotMove::Spectate { .. } => spectate_idx
-                .and_then(|idx| sim::views::spectate(players, idx, t))
+                .and_then(|idx| sim::views::spectate_with_scope(players, idx, t, self.pov_scope_overlay))
                 .unwrap_or(CsView { eye: DVec3::Z * 64.0, pitch: 0.0, yaw: 0.0, fov: vertical_fov() }),
             ShotMove::Hold { camera, .. } => {
                 let eye = DVec3::new(camera.position[0].into(), camera.position[1].into(), f64::from(camera.position[2]) + f64::from(camera.eye_height_units));
@@ -290,7 +304,8 @@ pub fn aim_lead(track: &nades_control::scene::PlayerTrack) -> f64 {
 }
 
 /// Where a shot that opens on `m` starts from: an orbit's own start, else its throw's thrower.
-fn first_camera(m: &ShotMove, overview: Option<Ring>, spectate_idx: Option<usize>, placed: &[Placed], players: &[ScenePlayer], t: f64, collider: Option<&Collider>) -> CsView {
+#[allow(clippy::too_many_arguments)]
+fn first_camera(m: &ShotMove, overview: Option<Ring>, spectate_idx: Option<usize>, placed: &[Placed], players: &[ScenePlayer], t: f64, collider: Option<&Collider>, pov_scope_overlay: bool) -> CsView {
     match m {
         ShotMove::Hold { camera, .. } => CsView {
             eye: DVec3::new(camera.position[0].into(), camera.position[1].into(), f64::from(camera.position[2]) + f64::from(camera.eye_height_units)),
@@ -310,7 +325,7 @@ fn first_camera(m: &ShotMove, overview: Option<Ring>, spectate_idx: Option<usize
         .initial(collider),
         ShotMove::Overview { .. } => overview.map_or(CsView { eye: DVec3::Z * 300.0, pitch: 45.0, yaw: 0.0, fov: vertical_fov() }, |r| r.initial(collider)),
         ShotMove::Spectate { .. } => spectate_idx
-            .and_then(|idx| sim::views::spectate(players, idx, t))
+            .and_then(|idx| sim::views::spectate_with_scope(players, idx, t, pov_scope_overlay))
             .unwrap_or(CsView { eye: DVec3::Z * 64.0, pitch: 0.0, yaw: 0.0, fov: vertical_fov() }),
         other => placed.get(other.throw().unwrap_or(0)).map_or(CsView { eye: DVec3::Z * 64.0, pitch: 0.0, yaw: 0.0, fov: vertical_fov() }, |(b, _)| b.stage.thrower),
     }
@@ -725,6 +740,8 @@ mod tests {
                     weapon: None,
                     primary_weapon: None,
                     utility: PlayerUtility::default(),
+                    scoped: false,
+                    fov: None,
                 }],
             },
             ScenePlayer {
@@ -742,6 +759,8 @@ mod tests {
                     weapon: None,
                     primary_weapon: None,
                     utility: PlayerUtility::default(),
+                    scoped: false,
+                    fov: None,
                 }],
             },
         ];
@@ -778,6 +797,8 @@ mod tests {
             weapon: Some("m4a1_silencer".into()),
             primary_weapon: None,
             utility: PlayerUtility::default(),
+            scoped: false,
+            fov: None,
         };
         let players = vec![
             ScenePlayer {

@@ -304,6 +304,12 @@ pub struct WorldPlayerSample {
     /// Carried grenades and defuse kit snapshot, omitted when empty/default.
     #[serde(default, skip_serializing_if = "PlayerUtility::is_empty")]
     pub utility: PlayerUtility,
+    /// Whether the player is scoped in (`m_bIsScoped`, default false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scoped: bool,
+    /// Recorded camera vertical FOV in degrees (5.0–120.0) when zoomed or overridden; `None` uses CS2's default 73.74°.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fov: Option<f32>,
 }
 
 /// A player tracked on the map across the scene (version 3).
@@ -343,6 +349,11 @@ impl ScenePlayer {
         let mix = |x: f64, y: f64| x + (y - x) * w;
         let turn = (b.yaw - a.yaw + 540.0).rem_euclid(360.0) - 180.0;
         let yaw = (a.yaw + turn * w + 180.0).rem_euclid(360.0) - 180.0;
+        let flashed = if a.flashed > 0.0 && b.flashed <= a.flashed {
+            (a.flashed - (t - a.t) as f32).max(b.flashed).max(0.0)
+        } else {
+            a.flashed
+        };
         Some(WorldPlayerSample {
             t,
             feet: std::array::from_fn(|i| mix(a.feet[i], b.feet[i])),
@@ -351,10 +362,12 @@ impl ScenePlayer {
             yaw,
             alive: a.alive,
             health: a.health,
-            flashed: a.flashed,
+            flashed,
             weapon: a.weapon.clone(),
             primary_weapon: a.primary_weapon.clone(),
             utility: a.utility,
+            scoped: a.scoped,
+            fov: a.fov,
         })
     }
 
@@ -377,10 +390,11 @@ impl ScenePlayer {
                 && s.weapon.as_ref().is_none_or(|w| w.chars().count() <= 64)
                 && s.primary_weapon.as_ref().is_none_or(|w| w.chars().count() <= 64)
                 && s.utility.valid()
+                && s.fov.is_none_or(|f| f.is_finite() && (5.0..=120.0).contains(&f))
         };
         if !self.samples.iter().all(sample_ok) {
             return Err(invalid(
-                "A scene player's samples are finite: t in 0–200 s, feet within ±65536, eye 0–96, pitch within ±90°, flashed 0–10 s, weapon/primary_weapon at most 64 characters, carried grenade counts 0–4.",
+                "A scene player's samples are finite: t in 0–200 s, feet within ±65536, eye 0–96, pitch within ±90°, flashed 0–10 s, weapon/primary_weapon at most 64 characters, carried grenade counts 0–4, fov 5–120°.",
             ));
         }
         if self.samples.windows(2).any(|w| w[1].t <= w[0].t) {
@@ -1696,6 +1710,8 @@ mod tests {
             weapon: weapon.map(str::to_string),
             primary_weapon: None,
             utility: PlayerUtility::default(),
+            scoped: false,
+            fov: None,
         };
         let player = ScenePlayer {
             name: "donk".into(),
@@ -1978,6 +1994,8 @@ mod tests {
             weapon: Some("ak47".into()),
             primary_weapon: None,
             utility: PlayerUtility::default(),
+            scoped: false,
+            fov: None,
         };
         let bare_json = serde_json::to_string(&bare).unwrap();
         assert!(!bare_json.contains("utility") && !bare_json.contains("primary_weapon"), "empty fields omitted: {bare_json}");
@@ -1994,6 +2012,8 @@ mod tests {
             weapon: Some("knife_butterfly".into()),
             primary_weapon: Some("m4a1_silencer".into()),
             utility: PlayerUtility { smokes: 1, flashes: 2, hes: 1, mollies: 1, decoys: 0, has_kit: true },
+            scoped: false,
+            fov: None,
         };
         let loaded_json = serde_json::to_string(&loaded).unwrap();
         assert!(loaded_json.contains("\"primary_weapon\":\"m4a1_silencer\""));
@@ -2069,6 +2089,8 @@ mod tests {
                     weapon: None,
                     primary_weapon: None,
                     utility: PlayerUtility { flashes: 9, ..PlayerUtility::default() },
+                    scoped: false,
+                    fov: None,
                 }],
             }],
             ..Scene::new("de_inferno")
@@ -2111,7 +2133,7 @@ mod tests {
         let mk = |name: &str, side: Side| ScenePlayer {
             name: name.into(),
             side,
-            samples: vec![WorldPlayerSample { t: 0.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, alive: true, health: 100, flashed: 0.0, weapon: None, primary_weapon: None, utility: PlayerUtility::default() }],
+            samples: vec![WorldPlayerSample { t: 0.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, alive: true, health: 100, flashed: 0.0, weapon: None, primary_weapon: None, utility: PlayerUtility::default(), scoped: false, fov: None }],
         };
         let scene = Scene {
             players: vec![
@@ -2150,5 +2172,65 @@ mod tests {
         assert_eq!(scene.resolve_player_str("m0n").unwrap(), 3);
         assert_eq!(scene.resolve_player_str("99").unwrap_err().code, "invalid_player");
         assert_eq!(Scene::new("de_mirage").resolve_player_str("0").unwrap_err().code, "invalid_player");
+    }
+
+    #[test]
+    fn world_player_scoped_fov_and_flash_decay_validate_and_roundtrip() {
+        // Legacy Scene v3 JSON without `scoped` or `fov` parses cleanly with defaults.
+        let legacy = Scene::parse(
+            r#"{"format":"nades-sandbox-scene","version":3,"map":"de_mirage","players":[{"name":"ZywOo","side":"ct","samples":[{"t":1.0,"feet":[0,0,0],"pitch":0,"yaw":0,"weapon":"awp"}]}]}"#,
+        )
+        .unwrap();
+        let s0 = &legacy.players[0].samples[0];
+        assert!(!s0.scoped && s0.fov.is_none());
+        // Default `scoped: false` and `fov: None` are omitted on serialization.
+        let json_default = legacy.to_json();
+        assert!(!json_default.contains("\"scoped\"") && !json_default.contains("\"fov\""));
+
+        // Scoped sniper samples round-trip with `scoped` and `fov`, and `at()` decays `flashed` smoothly
+        // without pre-flashing before onset while snapping discrete `scoped`/`fov`.
+        let scoped_scene = Scene {
+            players: vec![ScenePlayer {
+                name: "ZywOo".into(),
+                side: Side::Ct,
+                samples: vec![
+                    WorldPlayerSample { t: 0.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, alive: true, health: 100, flashed: 0.0, weapon: Some("awp".into()), primary_weapon: None, utility: PlayerUtility::default(), scoped: false, fov: None },
+                    WorldPlayerSample { t: 1.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, alive: true, health: 100, flashed: 3.0, weapon: Some("awp".into()), primary_weapon: None, utility: PlayerUtility::default(), scoped: true, fov: Some(30.53) },
+                    WorldPlayerSample { t: 2.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, alive: true, health: 100, flashed: 2.0, weapon: Some("awp".into()), primary_weapon: None, utility: PlayerUtility::default(), scoped: true, fov: Some(7.51) },
+                ],
+            }],
+            ..Scene::new("de_mirage")
+        }
+        .validated()
+        .unwrap();
+        let roundtrip = Scene::parse(&scoped_scene.to_json()).unwrap();
+        assert_eq!(roundtrip, scoped_scene);
+        // Before flash onset (0.0 -> 1.0): stays 0.0, unzoomed
+        let pre = roundtrip.players[0].at(0.5).unwrap();
+        assert_eq!((pre.flashed, pre.scoped, pre.fov), (0.0, false, None));
+        // During decay (1.0 -> 2.0): flashed smoothly decays from 3.0 to 2.5 at t=1.5; scoped/fov snap to t=1.0
+        let mid = roundtrip.players[0].at(1.5).unwrap();
+        assert!((mid.flashed - 2.5).abs() < 1e-4, "flashed={}", mid.flashed);
+        assert_eq!((mid.scoped, mid.fov), (true, Some(30.53)));
+        // Double-zoom at t=2.0
+        let dbl = roundtrip.players[0].at(2.0).unwrap();
+        assert_eq!((dbl.scoped, dbl.fov), (true, Some(7.51)));
+
+        // Out-of-bounds or non-finite `fov` and unknown fields are rejected.
+        for bad_fov in [Some(4.9), Some(120.1), Some(f32::NAN), Some(f32::INFINITY)] {
+            let bad = Scene {
+                players: vec![ScenePlayer {
+                    name: "ZywOo".into(),
+                    side: Side::Ct,
+                    samples: vec![WorldPlayerSample { t: 0.0, feet: [0.0; 3], eye: 64.0, pitch: 0.0, yaw: 0.0, alive: true, health: 100, flashed: 0.0, weapon: Some("awp".into()), primary_weapon: None, utility: PlayerUtility::default(), scoped: true, fov: bad_fov }],
+                }],
+                ..Scene::new("de_mirage")
+            };
+            assert_eq!(bad.validated().unwrap_err().code, "invalid_scene", "fov={bad_fov:?}");
+        }
+        assert_eq!(
+            Scene::parse(r#"{"format":"nades-sandbox-scene","version":3,"map":"de_mirage","players":[{"name":"ZywOo","side":"ct","samples":[{"t":0.0,"feet":[0,0,0],"pitch":0,"yaw":0,"unknown_field":1}]}]}"#).unwrap_err().code,
+            "invalid_scene"
+        );
     }
 }
